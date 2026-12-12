@@ -13,3 +13,6 @@ backups/
 *.sqlite*
 *.pem
 *.key
+
+*.tar.gz
+*.zip
