@@ -526,7 +526,7 @@ def _orders(account: str, history: bool = False, operation: str = "") -> Canonic
         for (symbol, side), items in groups.items():
             qty = sum((_dec(item["remaining_qty"]) for item in items), Decimal("0"))
             notional = sum((_dec(item["price"]) * _dec(item["remaining_qty"]) for item in items), Decimal("0"))
-            order_groups.append(CanonicalOrderGroup(symbol=symbol, side=side, order_count=len(items), total_size=_text(qty), vwap=_text(notional / qty) if qty else "", min_price="", max_price="", display_type="LIMIT"))
+            order_groups.append(CanonicalOrderGroup(symbol=symbol, side=side, order_count=len(items), total_size=_text(qty), vwap=_text(notional / qty) if qty else "", min_price=_text(min(_dec(item["price"]) for item in items)), max_price=_text(max(_dec(item["price"]) for item in items)), display_type="LIMIT"))
         return make_success(operation, name, account, open_order_count=len(rows) if not history else None, order_groups=order_groups if not history else None, data={"orders": rows, "source": "hyperliquid_spot"})
     except Exception as exc:
         return _error(operation, account, "SPOT_ORDERS_FAILED", str(exc))

@@ -179,6 +179,28 @@ def _format_spot_number(value: Decimal) -> str:
     return _thousands(text)
 
 
+def _format_spot_vwap(value: Any) -> str:
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount <= 0:
+            return "—"
+        places = max(4, 3 - amount.adjusted())
+        text = format(amount, f",.{places}f")
+        return text.rstrip("0").rstrip(".")
+    except (InvalidOperation, ValueError, TypeError):
+        return "—"
+
+
+def _format_spot_order_value(value: Any) -> str:
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite():
+            return "—"
+        return _format_spot_number(amount)
+    except (InvalidOperation, ValueError, TypeError):
+        return "—"
+
+
 def _display_pair_from_symbol(symbol: str) -> str:
     sym = str(symbol or "").upper().replace("/", "")
     for quote in ("USDT", "USDC", "FDUSD", "BTC", "ETH", "MX", "USD"):
@@ -2376,12 +2398,20 @@ class TradeSpotWizard:
                 order_count = getattr(group, "order_count", "?")
                 total_size = getattr(group, "total_size", "")
                 base_asset, quote_asset = units_by_symbol.get(symbol.upper().replace("/", ""), ("", ""))
-                volume = f"{total_size} {base_asset}".rstrip() if base_asset else str(total_size)
-                line = f"• {symbol} {side}: {order_count} orders {volume}".rstrip()
-                vwap = str(getattr(group, "vwap", "") or "")
-                if vwap and quote_asset:
-                    line += f" | VWAP: {vwap} {quote_asset}"
-                lines.append(line)
+                dot = {"BUY": "🔵", "SELL": "🔴"}.get(side.upper(), "•")
+                order_type = str(getattr(group, "display_type", "") or "")
+                volume = _format_spot_order_value(total_size)
+                low = _format_spot_order_value(getattr(group, "min_price", None))
+                high = _format_spot_order_value(getattr(group, "max_price", None))
+                vwap = _format_spot_vwap(getattr(group, "vwap", None))
+
+                lines.extend([
+                    "",
+                    f"{dot} {symbol} {side.upper()} {order_type}".rstrip(),
+                    f"{order_count} orders · total size {volume} {base_asset}".rstrip(),
+                    f"Price Range: {low} → {high} {quote_asset}".rstrip(),
+                    f"VWAP: {vwap} {quote_asset}".rstrip(),
+                ])
             if isinstance(raw_orders, list) and not groups:
                 for item in raw_orders[:20]:
                     lines.append(f"• {item}")

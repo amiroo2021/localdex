@@ -24,6 +24,16 @@ from plugins.trade.wizard import (
     handle_trade_text,
 )
 
+from plugins.trade import wizard as perpetual_wizard
+from plugins.trade import tradespot_wizard as spot_wizard
+from plugins.trade.tradespot_wizard import (
+    handle_tradespot_command,
+    handle_tradespot_callback,
+    handle_tradespot_text,
+)
+
+ACTIVE_WIZARDS = {}
+
 config = dotenv_values(ROOT / ".env")
 
 TOKEN = (config.get("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -53,11 +63,33 @@ def authorized(update):
     )
 
 
+def activate_wizard(message, mode):
+    key = perpetual_wizard._chat_key_from_message(message)
+    perpetual_wizard._WIZARD.reset(key)
+    spot_wizard._WIZARD.reset(key)
+    ACTIVE_WIZARDS[key] = mode
+    return key
+
+
 async def trade(update, context):
     if not authorized(update):
         return
 
+    activate_wizard(update.message, "trade")
+
     await handle_trade_command(
+        LocalDexAdapter(context.bot),
+        update.message,
+    )
+
+
+async def tradespot(update, context):
+    if not authorized(update):
+        return
+
+    activate_wizard(update.message, "tradespot")
+
+    await handle_tradespot_command(
         LocalDexAdapter(context.bot),
         update.message,
     )
@@ -70,21 +102,36 @@ async def callback(update, context):
         await query.answer("Unauthorized", show_alert=True)
         return
 
-    await handle_trade_callback(
-        LocalDexAdapter(context.bot),
-        query,
-        query.data,
-    )
+    mode = query.data.split(":", 1)[0]
+    key = perpetual_wizard._chat_key_from_message(query.message)
+
+    if ACTIVE_WIZARDS.get(key) != mode:
+        await query.answer(
+            "Inactive session. Open /" + mode + " again.",
+            show_alert=True,
+        )
+        return
+
+    adapter = LocalDexAdapter(context.bot)
+
+    if mode == "tradespot":
+        await handle_tradespot_callback(adapter, query, query.data)
+    elif mode == "trade":
+        await handle_trade_callback(adapter, query, query.data)
 
 
 async def text(update, context):
     if not authorized(update):
         return
 
-    await handle_trade_text(
-        LocalDexAdapter(context.bot),
-        update.message,
-    )
+    key = perpetual_wizard._chat_key_from_message(update.message)
+    mode = ACTIVE_WIZARDS.get(key)
+    adapter = LocalDexAdapter(context.bot)
+
+    if mode == "tradespot":
+        await handle_tradespot_text(adapter, update.message)
+    elif mode == "trade":
+        await handle_trade_text(adapter, update.message)
 
 
 def main():
@@ -102,8 +149,9 @@ def main():
     )
 
     app.add_handler(CommandHandler("trade", trade))
+    app.add_handler(CommandHandler("tradespot", tradespot))
     app.add_handler(
-        CallbackQueryHandler(callback, pattern=r"^trade:")
+        CallbackQueryHandler(callback, pattern=r"^(trade|tradespot):")
     )
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, text)
