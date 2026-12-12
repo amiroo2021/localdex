@@ -16,3 +16,4 @@ backups/
 
 *.tar.gz
 *.zip
+/azverse_journal/
