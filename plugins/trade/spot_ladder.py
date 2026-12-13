@@ -115,31 +115,16 @@ def _quantize_up(value: Decimal, increment: Decimal) -> Decimal:
 
 
 def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    """Smallest child at START, largest at END.
+    """Use shared distribution mathematics while preserving spot validation."""
+    from .ladder_math import ladder_distribution_weights
 
-    Uniform returns equal weights. half_gaussian returns
-    ``exp(-((3 * (count-1-i) / (count-1))²) / 2)``. i=0 (START) ⇒ z=3 ⇒
-    weight ≈ 0.011 (smallest); i=count-1 (END) ⇒ z=0 ⇒ weight = 1 (largest).
-    Matches `ladder_math.ladder_distribution_weights` used by other agents.
-    """
     if order_count <= 0:
         return []
     key = str(distribution or "").strip().lower()
     if key not in _VALID_DISTRIBUTIONS:
         raise ValueError(f"INVALID_DISTRIBUTION:{distribution}")
-    if key == "uniform":
-        return [Decimal("1")] * order_count
-    if order_count == 1:
-        return [Decimal("1")]
-    import math
 
-    span = Decimal(order_count - 1)
-    weights: List[Decimal] = []
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
+    return ladder_distribution_weights(order_count, key)
 
 
 def _price_grid(

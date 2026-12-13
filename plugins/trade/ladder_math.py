@@ -17,14 +17,19 @@ def ladder_distribution_weights(order_count: int, distribution: str) -> List[Dec
     distribution_key = str(distribution or "").strip().lower()
     if distribution_key == "uniform":
         return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
+    if distribution_key not in {"half_gaussian", "gaussian"}:
         raise ValueError("UNSUPPORTED_DISTRIBUTION")
     if order_count == 1:
         return [Decimal("1")]
     weights: List[Decimal] = []
     span = Decimal(order_count - 1)
     for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
+        if distribution_key == "half_gaussian":
+            # START = smallest; END = largest, for BUY and SELL.
+            z = Decimal("3") * (span - Decimal(index)) / span
+        else:
+            # Symmetric full Gaussian, sigma=1, range [-3, +3].
+            z = Decimal("3") * Decimal(2 * index - (order_count - 1)) / span
         weight = math.exp(-(float(z) ** 2) / 2.0)
         weights.append(Decimal(str(weight)))
     return weights
@@ -45,7 +50,8 @@ def allocate_ladder_sizes(
 ) -> Tuple[List[Decimal], Decimal]:
     if increment <= 0:
         raise ValueError("INVALID_INCREMENT")
-    total_units = int((total_volume / increment).to_integral_value(rounding=ROUND_HALF_UP))
+    # Never allocate more underlying asset than requested.
+    total_units = int((total_volume / increment).to_integral_value(rounding=ROUND_DOWN))
     if total_units < order_count:
         raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
     weights = ladder_distribution_weights(order_count, distribution)
@@ -63,6 +69,28 @@ def allocate_ladder_sizes(
         order_indices = sorted(range(order_count), key=lambda index: (remainders[index], -index), reverse=True)
         for index in order_indices[:residual]:
             allocation[index] += 1
+    # Preserve every requested child when precision would otherwise
+    # produce zero-volume orders.
+    if any(units == 0 for units in allocation):
+        remaining = total_units - order_count
+        raw_units = [
+            Decimal(remaining) * weight / total_weight
+            for weight in weights
+        ]
+        floors = [
+            int(unit.to_integral_value(rounding=ROUND_DOWN))
+            for unit in raw_units
+        ]
+        allocation = [1 + units for units in floors]
+        residual = total_units - sum(allocation)
+        order_indices = sorted(
+            range(order_count),
+            key=lambda i: (raw_units[i] - Decimal(floors[i]), -i),
+            reverse=True,
+        )
+        for index in order_indices[:residual]:
+            allocation[index] += 1
+
     sizes = [Decimal(units) * increment for units in allocation]
     return sizes, Decimal(total_units) * increment
 
@@ -132,7 +160,7 @@ def build_ladder_children(
     children: List[dict] = []
     for price, size in zip(prices, sizes):
         if size <= 0:
-            continue
+            raise ValueError("INVALID_ZERO_VOLUME_CHILD")
         children.append(
             {
                 "price": format(price.normalize(), "f"),
