@@ -1,8 +1,18 @@
 """Standalone LocalDex Telegram bot — no Hermes or AI."""
 
 import re
+import os
+import json
+import asyncio
+from functools import wraps
 import logging
-from paths import env_file
+from paths import (
+    env_file,
+    data_dir,
+    atomic_write_text,
+    read_private_text,
+)
+from telegram import BotCommand
 
 from dotenv import dotenv_values
 from telegram.ext import (
@@ -29,6 +39,154 @@ from plugins.trade.tradespot_wizard import (
 )
 
 ACTIVE_WIZARDS = {}
+
+RESTART_EXIT_CODE = 75
+RESTART_REQUESTED = False
+ACTIVE_OPERATIONS = 0
+
+
+def restart_marker():
+    return data_dir() / "telegram-restart.json"
+
+
+def managed_by_systemd():
+    invocation = os.environ.get("INVOCATION_ID", "")
+    return bool(re.fullmatch(r"[0-9a-fA-F]{32}", invocation))
+
+
+async def restart(update, context):
+    global RESTART_REQUESTED
+
+    if not authorized(update):
+        return
+
+    if not managed_by_systemd():
+        await update.message.reply_text(
+            "Restart unavailable: bot is not running "
+            "under a recognized systemd invocation."
+        )
+        return
+
+    if RESTART_REQUESTED:
+        await update.message.reply_text(
+            "Restart already requested."
+        )
+        return
+
+    if ACTIVE_OPERATIONS:
+        await update.message.reply_text(
+            "Restart postponed: trading operation active. "
+            "Please try again shortly."
+        )
+        return
+
+    current = asyncio.current_task()
+    pending = [
+        task for task in asyncio.all_tasks()
+        if task is not current
+        and not task.done()
+        and not task.get_name().startswith(
+            ("Application:", "Updater:")
+        )
+        and task.get_name() != "localdex-restart-notification"
+    ]
+
+    if pending:
+        await update.message.reply_text(
+            "Restart postponed: background work is active. "
+            "Please try again shortly."
+        )
+        return
+
+    try:
+        atomic_write_text(
+            restart_marker(),
+            json.dumps({
+                "chat_id": update.effective_chat.id,
+                "user_id": update.effective_user.id,
+                "invocation_id": os.environ["INVOCATION_ID"],
+            }),
+        )
+    except Exception:
+        logging.exception("Cannot save restart marker")
+        await update.message.reply_text(
+            "Restart refused: unable to save restart state."
+        )
+        return
+
+    RESTART_REQUESTED = True
+
+    try:
+        await update.message.reply_text(
+            "🔄 Restarting Telegram trading service...\\n"
+            "Existing exchange orders and positions "
+            "will remain unchanged."
+        )
+    finally:
+        context.application.stop_running()
+
+
+async def post_init(app):
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("trade", "Perpetual trading"),
+            BotCommand("tradespot", "Spot trading"),
+            BotCommand("restart", "Restart trading service"),
+        ])
+    except Exception:
+        logging.exception("Telegram command registration failed")
+
+    async def notify_when_running():
+        for _ in range(300):
+            if app.running and app.updater.running:
+                await post_start(app)
+                return
+            await asyncio.sleep(0.1)
+
+    asyncio.create_task(
+        notify_when_running(),
+        name="localdex-restart-notification",
+    )
+
+
+async def post_start(app):
+    marker = restart_marker()
+
+    if not marker.exists():
+        return
+
+    try:
+        payload = json.loads(read_private_text(marker))
+
+        user_id = int(payload["user_id"])
+        chat_id = int(payload["chat_id"])
+
+        if user_id not in ALLOWED_USERS or chat_id != user_id:
+            marker.unlink(missing_ok=True)
+            return
+
+        invocation = os.environ.get("INVOCATION_ID", "")
+
+        if not managed_by_systemd():
+            return
+
+        if invocation == payload.get("invocation_id"):
+            return
+
+        await app.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "🟢 Telegram trading service restarted "
+                "successfully.\\n"
+                "Open /trade or /tradespot to continue."
+            ),
+        )
+
+        marker.unlink(missing_ok=True)
+
+    except Exception:
+        logging.exception("Restart notification failed")
+
 
 config = dotenv_values(env_file(), interpolate=False)
 
@@ -130,6 +288,25 @@ async def text(update, context):
         await handle_trade_text(adapter, update.message)
 
 
+
+def tracked_operation(handler):
+    @wraps(handler)
+    async def wrapped(update, context):
+        global ACTIVE_OPERATIONS
+
+        if RESTART_REQUESTED:
+            return
+
+        ACTIVE_OPERATIONS += 1
+
+        try:
+            return await handler(update, context)
+        finally:
+            ACTIVE_OPERATIONS -= 1
+
+    return wrapped
+
+
 def main():
     if not TOKEN:
         raise RuntimeError("Telegram bot token missing")
@@ -141,20 +318,25 @@ def main():
         Application.builder()
         .token(TOKEN)
         .concurrent_updates(False)
+        .post_init(post_init)
         .build()
     )
 
-    app.add_handler(CommandHandler("trade", trade))
-    app.add_handler(CommandHandler("tradespot", tradespot))
+    app.add_handler(CommandHandler("trade", tracked_operation(trade)))
+    app.add_handler(CommandHandler("tradespot", tracked_operation(tradespot)))
+    app.add_handler(CommandHandler("restart", restart))
     app.add_handler(
-        CallbackQueryHandler(callback, pattern=r"^(trade|tradespot):")
+        CallbackQueryHandler(tracked_operation(callback), pattern=r"^(trade|tradespot):")
     )
     app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, text)
+        MessageHandler(filters.TEXT & ~filters.COMMAND, tracked_operation(text))
     )
 
     print("LocalDex starting...")
     app.run_polling(drop_pending_updates=True)
+
+    if RESTART_REQUESTED:
+        raise SystemExit(RESTART_EXIT_CODE)
 
 
 if __name__ == "__main__":

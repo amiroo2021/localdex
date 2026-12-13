@@ -92,6 +92,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONNOUSERSITE=1
 ExecStart={quote_systemd(str(python), executable=True)} -u {quote_systemd(str(bot))}
 Restart=on-failure
+RestartForceExitStatus=75
 RestartSec=10
 TimeoutStopSec=180
 UMask=0077

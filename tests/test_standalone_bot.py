@@ -484,6 +484,7 @@ def test_startup_handler_registration(bot, monkeypatch):
 
     builder.token.return_value = builder
     builder.concurrent_updates.return_value = builder
+    builder.post_init.return_value = builder
     builder.build.return_value = application
 
     monkeypatch.setattr(
@@ -502,12 +503,14 @@ def test_startup_handler_registration(bot, monkeypatch):
         for call in application.add_handler.call_args_list
     ]
 
-    assert len(handlers) == 4
+    assert len(handlers) == 5
+    assert handlers[2].callback is bot.restart
+    assert handlers[2].commands == frozenset({"restart"})
 
     assert handlers[0].commands == frozenset({"trade"})
     assert handlers[1].commands == frozenset({"tradespot"})
-    assert handlers[2].callback is bot.callback
-    assert handlers[3].callback is bot.text
+    assert handlers[3].callback.__wrapped__ is bot.callback
+    assert handlers[4].callback.__wrapped__ is bot.text
 
     application.run_polling.assert_called_once_with(
         drop_pending_updates=True
