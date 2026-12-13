@@ -14,7 +14,7 @@ from plugins.trade.ladder_math import (
 
 from plugins.trade.ladder_math import (
     compute_ladder_with_min_notional,
-    _ladder_distribution_weights as spot_weights,
+    ladder_distribution_weights as spot_weights,
 )
 
 
