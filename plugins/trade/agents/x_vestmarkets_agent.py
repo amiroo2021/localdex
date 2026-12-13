@@ -2554,34 +2554,16 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
     )
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    """Return per-child weights summing (approximately) to 1.0.
+def _ladder_distribution_weights(
+    order_count: int,
+    distribution: str,
+) -> List[Decimal]:
+    """Delegate distribution mathematics to the shared engine."""
+    from ..ladder_math import ladder_distribution_weights
 
-    Same shape as the other agents' helpers — ``uniform`` is a flat
-    ``1/N`` vector, ``half_gaussian`` is the half-Gaussian ``σ=1``
-    truncated to ``z∈[0,3]``. ``z=0`` is at the largest weight
-    (last child, the highest price on a SELL ladder = best exit for
-    a SELL); ``z=3`` is at the smallest weight (first child, the
-    worst exit). Identical math to ``x_hyperliquid_agent``,
-    ``x_apex_agent``, ``x_pacifica_agent``, etc. — kept in lockstep
-    so the wizard sees the same VWAP across exchanges.
-    """
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    span = Decimal(order_count - 1)
-    weights: List[Decimal] = []
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
+    return ladder_distribution_weights(
+        order_count, distribution
+    )
 
 
 def _ladder_quantize_to_increment(value: Decimal, increment: Decimal) -> Decimal:
@@ -2683,33 +2665,27 @@ def _ladder_build_prices(
     order_count: int,
     price_increment: Decimal,
 ) -> List[Decimal]:
-    """Lay out ladder prices evenly between start/end, snap to ticks.
+    """Generate valid in-range prices, preserving duplicate ticks."""
+    from ..ladder_math import build_ladder_prices
 
-    Enforces monotonicity after tick quantization (which can collapse
-    adjacent prices to the same tick). Direction follows start→end
-    irrespective of side — the side-specific orientation (BUY = start
-    above end; SELL = start below end) is the caller's responsibility.
-    """
     if order_count <= 0:
         return []
-    if order_count == 1:
-        return [_ladder_quantize_to_increment(
-            (start_price + end_price) / Decimal("2"), price_increment
-        )]
-    step = (end_price - start_price) / Decimal(order_count - 1)
-    raw_prices = [
-        start_price + step * Decimal(index) for index in range(order_count)
-    ]
-    prices = [_ladder_quantize_to_increment(p, price_increment) for p in raw_prices]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
+
+    if (
+        not price_increment.is_finite()
+        or price_increment <= 0
+    ):
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    return build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=price_increment,
+        rounding="nearest",
+        single_order="midpoint",
+        allow_duplicate_prices=True,
+    )
 
 
 def _ladder_allocate_sizes(
@@ -2718,47 +2694,130 @@ def _ladder_allocate_sizes(
     size_increment: Decimal,
     distribution: str,
 ) -> Tuple[List[Decimal], Decimal]:
-    """Allocate ``total_volume`` across ``order_count`` children by weight.
+    """Allocate quantities without exceeding the requested volume."""
+    from ..ladder_math import allocate_ladder_sizes
 
-    Each child's size is rounded DOWN to ``size_increment`` (so the kept
-    total never exceeds the requested volume); the residual whole-unit
-    count is distributed to the children with the largest fractional
-    remainders. Returns ``(sizes, kept_volume)``.
-    """
-    if size_increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    total_units = int(
-        (total_volume / size_increment).to_integral_value(rounding=ROUND_HALF_UP)
+    if (
+        not size_increment.is_finite()
+        or size_increment <= 0
+    ):
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    if (
+        not total_volume.is_finite()
+        or total_volume <= 0
+    ):
+        raise ValueError("INVALID_TOTAL_VOLUME")
+
+    return allocate_ladder_sizes(
+        total_volume=total_volume,
+        order_count=order_count,
+        increment=size_increment,
+        distribution=distribution,
     )
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
+
+
+def _build_vest_ladder_children(
+    *,
+    start_price: Decimal,
+    end_price: Decimal,
+    order_count: int,
+    total_volume: Decimal,
+    side: str,
+    distribution: str,
+    price_increment: Decimal,
+    size_increment: Decimal,
+    min_qty: Decimal = Decimal("0"),
+    min_notional: Decimal = Decimal("0"),
+) -> Tuple[List[Dict[str, Any]], Decimal]:
+    """Build and validate every child before signing or submission."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if not 1 <= order_count <= LADDER_MAX_ORDERS_PER_INSTRUMENT:
         raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [
-        Decimal(total_units) * weight / total_weight for weight in weights
-    ]
-    base_units = [
-        int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units
-    ]
-    residual = total_units - sum(base_units)
-    remainders = [
-        raw_units[index] - Decimal(base_units[index]) for index in range(order_count)
-    ]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(
-            range(order_count),
-            key=lambda index: (remainders[index], -index),
-            reverse=True,
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (
+            start_price,
+            end_price,
+            total_volume,
+            price_increment,
+            size_increment,
         )
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * size_increment for units in allocation]
-    return sizes, Decimal(total_units) * size_increment
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
+
+    if not all(
+        value.is_finite() and value >= 0
+        for value in (min_qty, min_notional)
+    ):
+        raise ValueError("INVALID_MARKET_CONSTRAINT")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if side == "buy" and end_price >= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    if side == "sell" and end_price <= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    min_qty = max(min_qty, size_increment)
+
+    prices = _ladder_build_prices(
+        start_price,
+        end_price,
+        order_count,
+        price_increment,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=size_increment,
+        distribution=distribution,
+        min_qty=min_qty,
+        min_notional=min_notional,
+    )
+
+    if len(prices) != order_count or len(sizes) != order_count:
+        raise ValueError("INVALID_LADDER_CHILD_COUNT")
+
+    kept_volume = sum(sizes, Decimal("0"))
+
+    if kept_volume > total_volume:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    children = []
+
+    for price, size in zip(prices, sizes):
+        if not min(start_price, end_price) <= price <= max(
+            start_price, end_price
+        ):
+            raise ValueError("PRICE_OUTSIDE_LADDER_RANGE")
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=price_increment,
+            size_increment=size_increment,
+            min_qty=min_qty,
+            min_notional=min_notional,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        children.append({
+            "price_text": _decimal_text(price),
+            "size_text": _decimal_text(size),
+        })
+
+    return children, kept_volume
 
 
 def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
@@ -2782,7 +2841,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
        ``distribution`` (e.g. ``half_gaussian``), ``order_count``,
        ``total_volume``, ``start_price``, ``end_price``. We resolve
        the instrument, derive ``price_increment`` / ``size_increment``
-       from the catalog, run the shared Half-Gaussian / uniform
+       from the catalog, run the shared Uniform / Half Gaussian / Full Gaussian
        expansion (same math as ``x_hyperliquid_agent`` /
        ``x_apex_agent`` / etc.), and submit the children in canonical
        order. ``distribution`` (new, optional, kept for
@@ -2834,15 +2893,23 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         children: List[Dict[str, Any]] = []
         for child in children_raw:
             if not isinstance(child, dict):
-                continue
+                return make_failure(
+                    operation="ladder",
+                    exchange=name,
+                    account=account,
+                    code="INVALID_CHILD",
+                    message="Every ladder child must be an object.",
+                )
             price_text = str(child.get("price") or "").strip()
             size_text = str(child.get("size") or "").strip()
             price_decimal = _decimal_or_none(price_text)
             size_decimal = _decimal_or_none(size_text)
             if (
                 price_decimal is None
+                or not price_decimal.is_finite()
                 or price_decimal <= 0
                 or size_decimal is None
+                or not size_decimal.is_finite()
                 or size_decimal <= 0
             ):
                 return make_failure(
@@ -2875,9 +2942,9 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
         )
     else:
-        # --- Path 2: distribution expansion (canonical Half-Gaussian / uniform) ---
+        # --- Path 2: shared distribution expansion ---
         distribution = str(request.get("distribution") or "half_gaussian").strip().lower()
-        if distribution not in {"half_gaussian", "uniform"}:
+        if distribution not in {"half_gaussian", "uniform", "gaussian"}:
             return make_failure(
                 operation="ladder",
                 exchange=name,
@@ -2885,7 +2952,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 code="UNSUPPORTED_DISTRIBUTION",
                 message=(
                     f"Ladder distribution {distribution!r} is not supported; "
-                    "use half_gaussian or uniform."
+                    "use uniform, half_gaussian or gaussian."
                 ),
             )
 
@@ -2915,7 +2982,11 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
 
         total_volume = _decimal_or_none(request.get("total_volume") or request.get("volume"))
-        if total_volume is None or total_volume <= 0:
+        if (
+            total_volume is None
+            or not total_volume.is_finite()
+            or total_volume <= 0
+        ):
             return make_failure(
                 operation="ladder",
                 exchange=name,
@@ -2925,7 +2996,14 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
         start_price = _decimal_or_none(request.get("start_price"))
         end_price = _decimal_or_none(request.get("end_price"))
-        if start_price is None or end_price is None:
+        if (
+            start_price is None
+            or end_price is None
+            or not start_price.is_finite()
+            or not end_price.is_finite()
+            or start_price <= 0
+            or end_price <= 0
+        ):
             return make_failure(
                 operation="ladder",
                 exchange=name,
@@ -2981,37 +3059,31 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
         row = matches[0]
         resolved_symbol = str(row.get("symbol") or requested_symbol).strip()
-        price_decimals_raw = row.get("price_decimals")
-        size_decimals_raw = row.get("size_decimals")
-        price_decimals = (
-            int(price_decimals_raw)
-            if isinstance(price_decimals_raw, int)
-            else (
-                int(str(price_decimals_raw).strip())
-                if price_decimals_raw is not None
-                else None
+
+        try:
+            price_decimals = int(
+                str(row["price_decimals"]).strip()
             )
-        )
-        size_decimals = (
-            int(size_decimals_raw)
-            if isinstance(size_decimals_raw, int)
-            else (
-                int(str(size_decimals_raw).strip())
-                if size_decimals_raw is not None
-                else None
+
+            size_decimals = int(
+                str(row["size_decimals"]).strip()
             )
-        )
-        if price_decimals is None or size_decimals is None:
+
+            if price_decimals < 0 or size_decimals < 0:
+                raise ValueError("Negative precision")
+
+        except (ValueError, TypeError, KeyError):
             return make_failure(
                 operation="ladder",
                 exchange=name,
                 account=account,
                 code="INSTRUMENT_PRECISION_UNKNOWN",
                 message=(
-                    f"Vest catalog row for {resolved_symbol!r} is missing "
-                    "price_decimals or size_decimals."
+                    "Vest catalog has missing or invalid "
+                    "price/size precision."
                 ),
             )
+
         # Vest's ``/exchangeInfo`` row carries both ``priceDecimals``
         # and ``tickSizes``. The venue enforces the **max** of the two
         # as the minimum valid price increment — the priceDecimals
@@ -3019,21 +3091,52 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         # 0.01 but the actual venue tick is 0.25; submitting 30870.41
         # is rejected). ``_vest_price_increment_from_row`` returns the
         # correct combined increment.
-        price_increment = _vest_price_increment_from_row(row)
-        size_increment = Decimal(10) ** -size_decimals
 
         try:
-            prices = _ladder_build_prices(
-                start_price, end_price, order_count, price_increment
-            )
-            sizes, kept_volume = _ladder_allocate_sizes(
-                total_volume=total_volume,
+            price_increment = _vest_price_increment_from_row(row)
+            size_increment = Decimal(10) ** -size_decimals
+
+            def optional_constraint(*keys):
+                values = [Decimal("0")]
+
+                for key in keys:
+                    raw = row.get(key)
+
+                    if raw is None:
+                        continue
+
+                    value = Decimal(str(raw))
+
+                    if not value.is_finite() or value < 0:
+                        raise ValueError("INVALID_MARKET_CONSTRAINT")
+
+                    values.append(value)
+
+                return max(values)
+
+            children, kept_volume = _build_vest_ladder_children(
+                start_price=start_price,
+                end_price=end_price,
                 order_count=order_count,
-                size_increment=size_increment,
+                total_volume=total_volume,
+                side=requested_side,
                 distribution=distribution,
+                price_increment=price_increment,
+                size_increment=size_increment,
+                min_qty=optional_constraint(
+                    "minimum_size", "min_qty"
+                ),
+                min_notional=optional_constraint(
+                    "minimum_notional", "min_notional"
+                ),
             )
-        except ValueError as exc:
+
+        except (ValueError, ArithmeticError, TypeError, AttributeError) as exc:
             code = str(exc) or "INVALID_LADDER_REQUEST"
+
+            if not code.replace("_", "").isalnum():
+                code = "INVALID_LADDER_REQUEST"
+
             return make_failure(
                 operation="ladder",
                 exchange=name,
@@ -3042,31 +3145,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 message=f"Ladder preflight rejected the request: {code}.",
             )
 
-        # Drop any child that quantized to size=0 (size_increment >
-        # total_volume / N would produce that). The kept child count
-        # is what we submit; the wizard reports ``omitted_order_count``
-        # so the operator sees the discrepancy.
-        children = []
-        omitted_zero_size = 0
-        for price, size in zip(prices, sizes):
-            if size <= 0:
-                omitted_zero_size += 1
-                continue
-            children.append(
-                {
-                    "price_text": _decimal_text(price),
-                    "size_text": _decimal_text(size),
-                }
-            )
-        if not children:
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=account,
-                code="INVALID_LADDER_REQUEST",
-                message="Ladder produced no children after quantization.",
-            )
-        requested_volume_text = _decimal_text(kept_volume)
+        requested_volume_text = _decimal_text(total_volume)
 
     # --- Common submission loop (single-order primitive per child) ------
     try:
