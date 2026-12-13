@@ -2784,84 +2784,202 @@ def _to_scaled_int(value: Decimal, places: int) -> int:
     return int(scaled)
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
+def _ladder_distribution_weights(
+    order_count: int,
+    distribution: str,
+) -> List[Decimal]:
+    """Compatibility wrapper for shared distribution math."""
+    from ..ladder_math import ladder_distribution_weights
+
+    return ladder_distribution_weights(
+        order_count, distribution
+    )
+
+
+def _build_ladder_prices(
+    start_price: Decimal,
+    end_price: Decimal,
+    order_count: int,
+    price_decimals: int,
+) -> List[Decimal]:
+    """Generate exchange-precision prices using shared math."""
+    from ..ladder_math import build_ladder_prices
+
     if order_count <= 0:
         return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
+
+    if price_decimals < 0:
+        raise ValueError("INVALID_PRICE_PRECISION")
+
+    return build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=Decimal("1").scaleb(
+            -price_decimals
+        ),
+        rounding="down",
+        single_order="midpoint",
+        allow_duplicate_prices=True,
+    )
+
+
+def _allocate_ladder_sizes(
+    total_volume: Decimal,
+    order_count: int,
+    size_decimals: int,
+    distribution: str,
+) -> tuple[List[Decimal], Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from ..ladder_math import allocate_ladder_sizes
+
+    if size_decimals < 0:
+        raise ValueError("INVALID_SIZE_PRECISION")
+
+    if not total_volume.is_finite() or total_volume <= 0:
+        raise ValueError("INVALID_TOTAL_VOLUME")
+
+    return allocate_ladder_sizes(
+        total_volume=total_volume,
+        order_count=order_count,
+        increment=Decimal("1").scaleb(-size_decimals),
+        distribution=distribution,
+    )
+
+
+def _build_lighter_ladder_children(
+    *,
+    side: str,
+    distribution: str,
+    order_count: int,
+    total_volume: Decimal,
+    start_price: Decimal,
+    end_price: Decimal,
+    size_decimals: int,
+    price_decimals: int,
+    min_base_amount: Optional[Decimal],
+    min_quote_amount: Optional[Decimal] = None,
+) -> tuple[List[Dict[str, Decimal]], Decimal, int]:
+    """Plan Lighter children with centralized ladder math.
+
+    Preserve exact child count, exchange precision,
+    requested volume ceiling and distribution shape.
+    Reject impossible plans before submission.
+    """
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    side = str(side or "").strip().lower()
+    distribution = str(
+        distribution or ""
+    ).strip().lower()
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if distribution not in {
+        "uniform", "half_gaussian", "gaussian"
+    }:
         raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
 
-
-def _build_ladder_prices(start_price: Decimal, end_price: Decimal, order_count: int, price_decimals: int) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    if order_count == 1:
-        return [_quantize_down((start_price + end_price) / Decimal("2"), price_decimals)]
-    step = (end_price - start_price) / Decimal(order_count - 1)
-    prices = [_quantize_down(start_price + (step * Decimal(index)), price_decimals) for index in range(order_count)]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
-
-
-def _allocate_ladder_sizes(total_volume: Decimal, order_count: int, size_decimals: int, distribution: str) -> tuple[List[Decimal], Decimal]:
-    increment = Decimal("1").scaleb(-max(0, size_decimals))
-    total_units = int((total_volume / increment).to_integral_value(rounding=ROUND_HALF_UP))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
+    if (
+        isinstance(order_count, bool)
+        or not isinstance(order_count, int)
+        or order_count <= 0
+    ):
         raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(range(order_count), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * increment for units in allocation]
-    return sizes, Decimal(total_units) * increment
 
+    if not all(
+        value.is_finite() and value > 0
+        for value in (
+            total_volume, start_price, end_price
+        )
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
 
-def _build_lighter_ladder_children(*, side: str, distribution: str, order_count: int, total_volume: Decimal, start_price: Decimal, end_price: Decimal, size_decimals: int, price_decimals: int, min_base_amount: Optional[Decimal]) -> tuple[List[Dict[str, Decimal]], Decimal, int]:
-    prices = _build_ladder_prices(start_price, end_price, order_count, price_decimals)
-    sizes, submitted_volume = _allocate_ladder_sizes(total_volume, order_count, size_decimals, distribution)
-    children: List[Dict[str, Decimal]] = []
-    omitted_below_minimum = 0
+    if side == "buy" and end_price >= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    if side == "sell" and end_price <= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    if size_decimals < 0 or price_decimals < 0:
+        raise ValueError("INVALID_INSTRUMENT_PRECISION")
+
+    size_increment = Decimal("1").scaleb(
+        -size_decimals
+    )
+
+    price_increment = Decimal("1").scaleb(
+        -price_decimals
+    )
+
+    minimum = (
+        min_base_amount
+        if min_base_amount is not None
+        else Decimal("0")
+    )
+
+    min_notional = (
+        min_quote_amount
+        if min_quote_amount is not None
+        else Decimal("0")
+    )
+
+    prices = _build_ladder_prices(
+        start_price,
+        end_price,
+        order_count,
+        price_decimals,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=size_increment,
+        distribution=distribution,
+        min_qty=minimum,
+        min_notional=min_notional,
+    )
+
+    if (
+        len(prices) != order_count
+        or len(sizes) != order_count
+    ):
+        raise ValueError("LADDER_ORDER_COUNT_MISMATCH")
+
+    children = []
+
     for price, size in zip(prices, sizes):
-        if size <= 0:
-            continue
-        if min_base_amount is not None and size < min_base_amount:
-            omitted_below_minimum += 1
-            continue
-        if children and children[-1]["price"] == price:
-            children[-1]["size"] = children[-1]["size"] + size
-            continue
-        children.append({"price": price, "size": size})
-    kept_volume = sum((child["size"] for child in children), Decimal("0"))
-    return children, kept_volume, omitted_below_minimum
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=price_increment,
+            size_increment=size_increment,
+            min_qty=minimum,
+            min_notional=min_notional,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        children.append({
+            "price": price,
+            "size": size,
+        })
+
+    submitted_volume = sum(
+        (child["size"] for child in children),
+        Decimal("0"),
+    )
+
+    if submitted_volume > total_volume:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    # No silent omission or duplicate-price merging.
+    return children, submitted_volume, 0
 
 
 def _submit_cancel_order(
@@ -5428,6 +5546,9 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             size_decimals=size_decimals,
             price_decimals=price_decimals,
             min_base_amount=min_base_amount,
+            min_quote_amount=_decimal_or_none(
+                market.get("min_quote_amount")
+            ),
         )
     except ValueError as exc:
         code = str(exc) or "INVALID_LADDER_REQUEST"
