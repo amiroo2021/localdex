@@ -19,7 +19,6 @@ import base64
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import threading
@@ -308,13 +307,33 @@ def _metadata_full() -> Dict[str, Any]:
 
 def _contract_rules(contract_id: str) -> Tuple[Decimal, Decimal, Decimal]:
     for row in _metadata_full().get("contractList", []):
-        if str(row.get("contractId")) == str(contract_id):
-            return (
-                Decimal(str(row.get("tickSize") or "0.01")),
-                Decimal(str(row.get("stepSize") or "0.1")),
-                Decimal(str(row.get("minOrderSize") or row.get("stepSize") or "0.1")),
+        if str(row.get("contractId")) != str(contract_id):
+            continue
+
+        try:
+            tick = Decimal(str(row.get("tickSize")))
+            increment = Decimal(str(row.get("stepSize")))
+            raw_min = row.get("minOrderSize")
+            minimum = (
+                increment
+                if raw_min is None or raw_min == ""
+                else Decimal(str(raw_min))
             )
-    return Decimal("0.01"), Decimal("0.1"), Decimal("0.1")
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError("INVALID_CONTRACT_RULES") from exc
+
+        if not tick.is_finite() or tick <= 0:
+            raise ValueError("INVALID_PRICE_INCREMENT")
+
+        if not increment.is_finite() or increment <= 0:
+            raise ValueError("INVALID_SIZE_INCREMENT")
+
+        if not minimum.is_finite() or minimum < 0:
+            raise ValueError("INVALID_MINIMUM_SIZE")
+
+        return tick, increment, max(minimum, increment)
+
+    raise ValueError("CONTRACT_RULES_UNAVAILABLE")
 
 
 def _money(value: Any) -> str:
@@ -1118,43 +1137,111 @@ def _position_action(request: Dict[str, Any]) -> CanonicalResponse:
 # Ladder
 # ---------------------------------------------------------------------------
 
-def _ladder_prices(start: Decimal, end: Decimal, count: int, tick: Decimal) -> List[Decimal]:
-    if count == 1:
-        raw = [start]
-    else:
-        raw = [start + (end - start) * Decimal(i) / Decimal(count - 1) for i in range(count)]
-    return [value.quantize(tick) for value in raw]
+def _ladder_children(
+    request: Mapping[str, Any],
+    tick: Decimal,
+    increment: Decimal,
+    min_size: Decimal,
+) -> List[Tuple[Decimal, Decimal]]:
+    """Build EdgeX children using centralized ladder mathematics."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        build_ladder_prices,
+    )
 
+    try:
+        raw_count = Decimal(str(request.get("order_count")))
+        total = Decimal(str(request.get("total_volume")))
+        start = Decimal(str(request.get("start_price")))
+        end = Decimal(str(request.get("end_price")))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("INVALID_LADDER_REQUEST") from exc
 
-def _ladder_sizes(total: Decimal, count: int, increment: Decimal, distribution: str,
-                  min_size: Decimal = Decimal("0")) -> List[Decimal]:
-    key = str(distribution or "").strip().lower().replace(" ", "_")
-    if key == "uniform":
-        weights = [Decimal(1)] * count
-    elif key == "half_gaussian":
-        if count == 1:
-            weights = [Decimal(1)]
-        else:
-            span = Decimal(count - 1)
-            weights = [
-                Decimal(str(math.exp(-(float(Decimal("3") * (span - Decimal(i)) / span) ** 2) / 2)))
-                for i in range(count)
-            ]
-    else:
-        raise ValueError(f"Unsupported ladder distribution: {distribution}")
-    minimum_units = int((min_size / increment).to_integral_value())
-    total_units = int((total / increment).to_integral_value())
-    if total_units < minimum_units * count:
-        raise ValueError("Total volume is too small for the exchange minimum on every ladder child")
-    distributable = total_units - minimum_units * count
-    raw = [Decimal(distributable) * w / sum(weights) for w in weights]
-    allocated = [minimum_units + int(x) for x in raw]
-    residual = total_units - sum(allocated)
-    remainders = [raw[i] - int(raw[i]) for i in range(count)]
-    order = sorted(range(count), key=lambda i: (remainders[i], -i), reverse=True)
-    for i in order[:residual]:
-        allocated[i] += 1
-    return [Decimal(x) * increment for x in allocated]
+    if not all(
+        value.is_finite() and value > 0
+        for value in (raw_count, total, start, end)
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
+
+    if raw_count != raw_count.to_integral_value():
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    count = int(raw_count)
+
+    if count > _EDGEX_MAX_ACTIVE_ORDERS_PER_ACCOUNT:
+        raise ValueError("LADDER_OPEN_ORDER_CAP")
+
+    side = str(request.get("side") or "").strip().lower()
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if count > 1:
+        if side == "buy" and end >= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+        if side == "sell" and end <= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+
+    distribution = str(
+        request.get("distribution") or "uniform"
+    ).strip().lower().replace(" ", "_")
+
+    if distribution not in {
+        "uniform", "half_gaussian", "gaussian"
+    }:
+        raise ValueError("UNSUPPORTED_DISTRIBUTION")
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    if not increment.is_finite() or increment <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    if not min_size.is_finite() or min_size < 0:
+        raise ValueError("INVALID_MINIMUM_SIZE")
+
+    minimum = max(min_size, increment)
+
+    prices = build_ladder_prices(
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        price_increment=tick,
+        rounding="nearest",
+        single_order="start",
+        allow_duplicate_prices=True,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=increment,
+        distribution=distribution,
+        min_qty=minimum,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("INVALID_LADDER_CHILD_COUNT")
+
+    if sum(sizes) > total:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    children = list(zip(prices, sizes))
+
+    for price, size in children:
+        if price <= 0 or size <= 0:
+            raise ValueError("INVALID_LADDER_CHILD")
+
+        if price % tick != 0:
+            raise ValueError("INVALID_CHILD_PRICE_INCREMENT")
+
+        if size % increment != 0:
+            raise ValueError("INVALID_CHILD_SIZE_INCREMENT")
+
+        if size < minimum:
+            raise ValueError("CHILD_BELOW_MINIMUM_SIZE")
+
+    return children
 
 
 def _canonical_order_id(row: Mapping[str, Any]) -> str:
@@ -1208,23 +1295,43 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
     resolved = _resolve_contract(request.get("symbol"))
     side = str(request.get("side") or "").lower()
     try:
-        count = int(request.get("order_count"))
-        total = Decimal(str(request.get("total_volume")))
-        start = Decimal(str(request.get("start_price")))
-        end = Decimal(str(request.get("end_price")))
-        if not creds or not creds.get("signer_key") or not resolved or side not in {"buy", "sell"} or count < 1:
+        if not creds or not creds.get("signer_key") or not resolved or side not in {"buy", "sell"}:
             raise ValueError("Invalid ladder parameters")
+
         cid, symbol = resolved
         tick, size_increment, min_size = _contract_rules(cid)
-        prices = _ladder_prices(start, end, count, tick)
-        distribution = str(request.get("distribution") or "uniform")
-        sizes = _ladder_sizes(total, count, size_increment, distribution, min_size)
+
+        children = _ladder_children(
+            request, tick, size_increment, min_size
+        )
+
+        count = len(children)
+        total = Decimal(str(request.get("total_volume")))
+        distribution = str(
+            request.get("distribution") or "uniform"
+        ).strip().lower().replace(" ", "_")
+
+        prices = [price for price, size in children]
+        sizes = [size for price, size in children]
 
         # Preflight: account-wide open-order cap (EdgeX hard limit 200).
         try:
-            existing_open = len(_active_orders(creds) or [])
-        except Exception:  # noqa: BLE001
-            existing_open = 0
+            active_rows = _active_orders(creds)
+            if not isinstance(active_rows, list):
+                raise ValueError("Invalid active-order response")
+            existing_open = len(active_rows)
+        except Exception as exc:  # noqa: BLE001
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=creds["account"],
+                code="LADDER_PREFLIGHT_FAILED",
+                message=(
+                    "Unable to verify account open-order capacity. "
+                    "No ladder children submitted. "
+                    + sanitize_error_message(str(exc))
+                ),
+            )
         room = max(0, _EDGEX_MAX_ACTIVE_ORDERS_PER_ACCOUNT - existing_open)
         if count > room:
             return make_failure(
@@ -1281,8 +1388,24 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             break
                         except Exception as exc:  # noqa: BLE001
                             last_exc = exc
+                            error_text = str(exc).lower()
+                            ambiguous = (
+                                isinstance(exc, (TimeoutError, ConnectionError))
+                                or any(token in error_text for token in (
+                                    "timeout",
+                                    "timed out",
+                                    "connection reset",
+                                    "connection aborted",
+                                    "broken pipe",
+                                    "disconnect",
+                                    "502",
+                                    "503",
+                                    "504",
+                                ))
+                            )
                             if (
-                                _edgex_is_rate_limited(exc)
+                                not ambiguous
+                                and _edgex_is_rate_limited(exc)
                                 and attempt < _EDGEX_LADDER_RATE_LIMIT_MAX_RETRIES
                             ):
                                 await asyncio.sleep(
@@ -1299,17 +1422,30 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             "ok": False,
                             "reason": stop_local,
                             "stopped_at_child": child_i,
+                            "rate_limited": (
+                                not ambiguous
+                                and _edgex_is_rate_limited(last_exc)
+                            ),
+                            "status_unknown": (
+                                ambiguous
+                                or not _edgex_is_rate_limited(last_exc)
+                            ),
                         })
                         break
-                    oid = _edgex_extract_order_id(raw)
+                    try:
+                        oid = _edgex_extract_order_id(raw)
+                    except Exception:
+                        oid = None
+
+                    if oid and any(
+                        str(child["order_id"]) == str(oid)
+                        for child in submitted_local
+                    ):
+                        oid = None
                     if not oid:
-                        stop_local = sanitize_error_message(
-                            str(
-                                (raw or {}).get("msg")
-                                or (raw or {}).get("message")
-                                or raw
-                                or "no order id"
-                            )
+                        stop_local = (
+                            "Missing, invalid or duplicate order ID; "
+                            "submission outcome unknown."
                         )
                         batches_local.append({
                             "batch_index": batch_idx,
@@ -1318,6 +1454,7 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             "ok": False,
                             "reason": stop_local,
                             "stopped_at_child": child_i,
+                            "status_unknown": True,
                         })
                         break
                     submitted_local.append({
@@ -1351,15 +1488,41 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 verified, _verified_ids = _verify_ladder_submission(creds, cid, side, submitted_children)
             except Exception:  # noqa: BLE001
                 verified = False
-        # Large ladders: if all children got ids, treat as success even when
-        # open-order pagination can't re-match every row in one verify pass.
-        if (
-            not verified
-            and stop_reason is None
-            and len(submitted_children) == count
-            and count >= 50
-        ):
-            verified = True
+        accepted_count = len(ids)
+
+        uncertain_count = sum(
+            1 for batch in batches
+            if batch.get("status_unknown")
+        )
+
+        rate_limited = any(
+            batch.get("rate_limited")
+            for batch in batches
+        )
+
+        rejected_count = (
+            1 if rate_limited and not uncertain_count else 0
+        )
+
+        not_attempted_count = max(
+            0,
+            count - accepted_count
+            - uncertain_count - rejected_count,
+        )
+
+        if verified and accepted_count == count:
+            status = "success"
+        elif uncertain_count:
+            status = "uncertain"
+        elif accepted_count == count:
+            status = "submitted"
+        elif accepted_count:
+            status = "partial"
+        elif rate_limited:
+            status = "rate_limited"
+        else:
+            status = "failed"
+
         reported_child_order_ids: List[str | int] = list(ids)
         result = CanonicalLadderResult(
             symbol=symbol, side=side, distribution=distribution,
@@ -1367,27 +1530,65 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
             requested_volume=str(total), submitted_volume=str(submitted),
             batch_count=len(batches) or (1 if ids else 0),
             verified=verified,
-            partial=(len(ids) != count) or (not verified and stop_reason is not None),
-            status=("success" if verified and len(ids) == count else "partial" if ids else "failed"),
-            accepted_child_count=len(ids),
+            partial=0 < accepted_count < count,
+            status=status,
+            accepted_child_count=accepted_count,
+            uncertain_child_count=uncertain_count,
+            rejected_child_count=rejected_count,
+            not_attempted_child_count=not_attempted_count,
             child_order_ids=reported_child_order_ids,
             batches=batches or None,
-            rate_limited=bool(stop_reason and "rate" in str(stop_reason).lower()) or None,
+            rate_limited=rate_limited or None,
             exchange_reason=stop_reason,
         )
-        if verified and len(ids) == count:
+        if status == "success":
             return make_success(
-                operation="ladder", exchange=name, account=creds["account"], ladder=result,
+                operation="ladder",
+                exchange=name,
+                account=creds["account"],
+                ladder=result,
             )
-        code = "LADDER_PARTIAL" if ids else "LADDER_FAILED"
-        if stop_reason and "rate" in stop_reason.lower():
+
+        if status == "submitted":
+            return make_success(
+                operation="ladder",
+                exchange=name,
+                account=creds["account"],
+                ladder=result,
+                data={
+                    "verification_delayed": True,
+                    "retry_safe": False,
+                    "message": (
+                        "All children acknowledged; "
+                        "independent verification incomplete. "
+                        "Check orders and fills before retrying."
+                    ),
+                },
+            )
+
+        if uncertain_count:
+            code = "LADDER_SUBMISSION_UNCERTAIN"
+        elif rate_limited:
             code = "LADDER_RATE_LIMITED"
+        elif accepted_count:
+            code = "LADDER_PARTIAL"
+        else:
+            code = "LADDER_FAILED"
+
         message = stop_reason or (
-            f"Ladder submitted {len(ids)}/{count} children"
-            + ("; verification incomplete" if ids and not verified else "")
+            f"Ladder acknowledged {accepted_count}/{count} children"
         )
+
+        if accepted_count or uncertain_count:
+            message += (
+                "; do not resubmit the entire ladder. "
+                "Reconcile existing orders and fills first."
+            )
+
         return make_failure(
-            operation="ladder", exchange=name, account=creds["account"],
+            operation="ladder",
+            exchange=name,
+            account=creds["account"],
             code=code,
             message=message,
             ladder=result,

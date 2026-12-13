@@ -664,9 +664,9 @@ class TradeWizard:
             return self._handle_ladder_side(chat_key, suffix)
         if state.state == "ladder_confirm":
             return self._handle_ladder_confirm(chat_key, suffix)
-        if state.state == "ladder_submitting" and state.exchange in {"pacifica", "lighter", "aftermath"}:
+        if state.state == "ladder_submitting" and state.exchange in {"pacifica", "lighter", "aftermath", "edgex"}:
             # A duplicate Telegram Confirm must not create a second ladder.
-            venue = {"pacifica": "Pacifica", "lighter": "Lighter"}.get(state.exchange or "", "Aftermath")
+            venue = {"pacifica": "Pacifica", "lighter": "Lighter", "edgex": "EdgeX"}.get(state.exchange or "", "Aftermath")
             return Screen(text=f"{venue} ladder already submitting; wait for its result.",
                           buttons=[], state="ladder_submitting")
         if state.state == "ladder_result":
@@ -2916,6 +2916,16 @@ class TradeWizard:
         if suffix != "confirm" and suffix != "resume":
             return self._render_ladder_confirm(chat_key)
         state = self._state_for(chat_key)
+        if suffix == "resume" and state.exchange == "edgex":
+            return Screen(
+                text=(
+                    "EdgeX ladder resume is not supported. "
+                    "Check existing orders and fills before "
+                    "creating another ladder."
+                ),
+                buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                state=state.state,
+            )
         if suffix == "resume":
             incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else state.ladder
             unknown = int((incomplete or {}).get("unknown_order_count") or 0)
@@ -2967,14 +2977,14 @@ class TradeWizard:
             request["total_volume_underlying"] = state.ladder.get("total_volume_underlying")
             request["volume_unit"] = state.ladder.get("qty_unit") or ""
             request["contract_size"] = state.ladder.get("contract_size") or ""
-        if state.exchange in {"pacifica", "lighter", "aftermath"}:
+        if state.exchange in {"pacifica", "lighter", "aftermath", "edgex"}:
             # Mark before calling the blocking desk: concurrent Confirm
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
         try:
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
-            if state.exchange in {"pacifica", "lighter", "aftermath"}:
+            if state.exchange in {"pacifica", "lighter", "aftermath", "edgex"}:
                 state.state = "ladder_result"
             raise
         state.state = "ladder_result"
@@ -3005,6 +3015,51 @@ class TradeWizard:
             )
             if not response.success:
                 lines.extend(_render_error_lines(response.error, "Ladder submission failed."))
+        elif response.exchange == "edgex" and ladder_obj is not None:
+            if ladder_obj.verified:
+                headline = "☑ Ladder Successfully Placed"
+            elif ladder_obj.status == "submitted":
+                headline = "⚠️ Ladder Submitted — Verification Incomplete"
+            elif ladder_obj.uncertain_child_count:
+                headline = "⚠️ Ladder Submission Outcome Uncertain"
+            elif ladder_obj.accepted_child_count:
+                headline = "⚠️ Ladder Partially Placed"
+            else:
+                headline = "⚠️ Ladder Submission Stopped"
+
+            lines.extend([
+                "",
+                headline,
+                f"Status: {ladder_obj.status}",
+                f"Requested orders: {ladder_obj.requested_order_count}",
+                f"Acknowledged orders: {ladder_obj.accepted_child_count or 0}",
+                f"Rejected orders: {ladder_obj.rejected_child_count or 0}",
+                f"Uncertain orders: {ladder_obj.uncertain_child_count or 0}",
+                f"Not attempted: {ladder_obj.not_attempted_child_count or 0}",
+                f"Requested volume: {ladder_obj.requested_volume}",
+                f"Acknowledged volume: {ladder_obj.submitted_volume}",
+                f"Verified: {'Yes' if ladder_obj.verified else 'No'}",
+            ])
+
+            if ladder_obj.rate_limited:
+                lines.append("Exchange rate limit reached.")
+
+            if not ladder_obj.verified and (
+                ladder_obj.accepted_child_count
+                or ladder_obj.uncertain_child_count
+            ):
+                lines.append(
+                    "Do not resubmit the entire ladder. "
+                    "Check existing orders and fills first."
+                )
+
+            if not response.success:
+                lines.extend(
+                    _render_error_lines(
+                        response.error,
+                        "Ladder submission stopped."
+                    )
+                )
         elif response.exchange == "pacifica" and ladder_obj is not None:
             lines.extend([
                 "",
