@@ -729,7 +729,7 @@ class TradeSpotWizard:
         return Screen(f"🟦 {pair} — Ladder\n\nSelect distribution:", rows, "ladder_distribution")
 
     def _compute_ladder_plan(self, state: SpotWizardState) -> Optional[Dict[str, Any]]:
-        from plugins.trade.spot_ladder import compute_ladder, plan_as_dict
+        from plugins.trade.ladder_math import compute_ladder, plan_as_dict
 
         item = state.selected_instrument or {}
         try:

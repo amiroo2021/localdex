@@ -2436,7 +2436,7 @@ def _cancel_orders(account: str, request: Mapping[str, Any]) -> CanonicalRespons
 
 def plan_ladder(request: Mapping[str, Any]) -> CanonicalResponse:
     """Validate and plan a MEXC Spot ladder without placing orders."""
-    from ..spot_ladder import compute_ladder, plan_as_dict
+    from ..ladder_math import compute_ladder, plan_as_dict
 
     account = str(request.get("account") or "")
     try:

@@ -182,7 +182,7 @@ def _cloid_from_client_order_id(client_order_id: str) -> Optional[Any]:
 # --------------------------------------------------------------------------
 def plan_ladder(request: Mapping[str, Any]) -> Any:
     """Validate and plan a Hyperliquid Spot ladder without placing orders."""
-    from ..spot_ladder import compute_ladder_with_min_notional, plan_as_dict
+    from ..ladder_math import compute_ladder_with_min_notional, plan_as_dict
 
     account = str(request.get("account") or "")
     try:
