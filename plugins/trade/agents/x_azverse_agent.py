@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import threading
@@ -26,10 +25,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from ..ladder_math import (
+    allocate_constrained_ladder_sizes,
+    build_ladder_prices,
+)
 
 from ..canonical import (
     CanonicalCancelGroupResult,
@@ -55,7 +59,6 @@ BALANCE_PATH = "/az/future/user/v1/balance/list"
 POSITIONS_PATH = "/az/future/user/v1/position/list"
 ORDERS_PATH = "/az/future/trade/v1/order/list"
 ORDER_CREATE_PATH = "/az/future/trade/v1/order/create"
-ORDER_CREATE_BATCH_PATH = "/az/future/trade/v2/order/create-batch"
 ORDER_CANCEL_PATH = "/az/future/trade/v1/order/cancel"
 ORDER_DETAIL_PATH = "/az/future/trade/v1/order/detail"
 ORDER_HISTORY_PATH = "/az/future/trade/v1/order/list-history"
@@ -69,7 +72,6 @@ MARK_PATH = "/az/future/market/v1/public/q/symbol-mark-price"
 _ALLOWED_POST_PATHS = frozenset(
     {
         ORDER_CREATE_PATH,
-        ORDER_CREATE_BATCH_PATH,
         ORDER_CANCEL_PATH,
         PROFIT_CREATE_PATH,
         PROFIT_UPDATE_PATH,
@@ -84,15 +86,10 @@ _REQUIRED_SUFFIXES = tuple(sorted(_KEY_SUFFIXES + _SECRET_SUFFIXES, key=len, rev
 
 # Official az-doc Frequency Limiting Rules: assets 3/s, other 10/s/user,
 # 1000/min/IP; exceed → 10 minute account lock. Operating caps are conservative.
-# v2 create-batch child cap is unpublished (MM sibling /order/batch documents 100).
 _AZVERSE_ASSET_RPS = 2.0
 _AZVERSE_OTHER_RPS = 5.0
 _AZVERSE_IP_RPM = 600.0
 _AZVERSE_LOCK_SECONDS = 600.0
-_AZVERSE_CREATE_BATCH_SIZE_DEFAULT = 20
-_AZVERSE_CREATE_BATCH_SIZE_CEILING = 100
-_AZVERSE_RECONCILE_ATTEMPTS = 5
-_AZVERSE_RECONCILE_DELAY_S = 0.4
 _AZVERSE_SEQUENTIAL_PAUSE_S = 0.5
 _AZVERSE_CLIENT_ORDER_ID_LEN = 32
 _ASSET_PATHS = frozenset({BALANCE_PATH})
@@ -344,20 +341,6 @@ def _looks_rate_limited(text: Any) -> bool:
 def _looks_locked(text: Any) -> bool:
     low = str(text or "").lower()
     return "lock" in low and ("10 minute" in low or "account" in low or "locked" in low)
-
-
-def _create_batch_size() -> int:
-    raw = str(os.environ.get("AZVERSE_CREATE_BATCH_SIZE") or "").strip()
-    try:
-        value = int(raw) if raw else _AZVERSE_CREATE_BATCH_SIZE_DEFAULT
-    except (TypeError, ValueError):
-        value = _AZVERSE_CREATE_BATCH_SIZE_DEFAULT
-    return max(1, min(value, _AZVERSE_CREATE_BATCH_SIZE_CEILING))
-
-
-def _is_batch_size_error(exc: BaseException) -> bool:
-    text = str(exc or "").lower()
-    return any(token in text for token in ("too large", "list too long", "batch size", "max size", "payload too large"))
 
 
 def _client_order_id(*, account: str, exec_id: str, index: int, price: str, qty: str) -> str:
@@ -1509,13 +1492,6 @@ def _handle_cancel_order_group(account: str, request: Mapping[str, Any]):
         return make_failure(operation, name, account, "AZVERSE_CANCEL_ERROR", _redact(exc, credentials))
 
 
-def _quantize_floor(value: Decimal, increment: Optional[Decimal]) -> Decimal:
-    if increment is None or increment <= 0:
-        return value
-    steps = (value / increment).to_integral_value(rounding=ROUND_DOWN)
-    return steps * increment
-
-
 def _increment_from_instrument(data: Mapping[str, Any], key: str) -> Optional[Decimal]:
     raw = data.get(key)
     if raw in (None, ""):
@@ -1524,24 +1500,6 @@ def _increment_from_instrument(data: Mapping[str, Any], key: str) -> Optional[De
     if parsed is None or parsed <= 0:
         return None
     return parsed
-
-
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("INVALID_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weights.append(Decimal(str(math.exp(-(float(z) ** 2) / 2.0))))
-    return weights
 
 
 def _build_ladder_children(
@@ -1555,40 +1513,57 @@ def _build_ladder_children(
     end_price: Decimal,
     instrument: Mapping[str, Any],
 ) -> List[Dict[str, str]]:
-    weights = _ladder_distribution_weights(order_count, distribution)
-    weights_total = sum(weights) or Decimal("1")
-    price_step = (end_price - start_price) / Decimal(max(order_count - 1, 1))
-    tick = _increment_from_instrument(instrument, "price_increment")
-    lot = _increment_from_instrument(instrument, "size_increment")
-    min_size = _increment_from_instrument(instrument, "minimum_size") or Decimal("0")
-    min_notional = _increment_from_instrument(instrument, "minimum_notional") or Decimal("0")
-    children: List[Dict[str, str]] = []
-    allocated = Decimal("0")
-    for index in range(order_count):
-        if index == order_count - 1:
-            size = total_volume - allocated
-        else:
-            size = _quantize_floor(total_volume * weights[index] / weights_total, lot)
-            allocated += size
-        price = _quantize_floor(start_price + price_step * Decimal(index), tick)
-        if size <= 0 or price <= 0:
-            raise ValueError("NO_VALID_CHILDREN")
-        if min_size > 0 and size < min_size:
-            raise ValueError("CHILD_BELOW_MIN_SIZE")
-        if min_notional > 0 and (price * size) < min_notional:
-            raise ValueError("CHILD_BELOW_MIN_NOTIONAL")
-        children.append(
-            {
-                "symbol": native,
-                "orderSide": "BUY" if side == "buy" else "SELL",
-                "orderType": "LIMIT",
-                "origQty": _format_decimal(size),
-                "positionSide": "LONG" if side == "buy" else "SHORT",
-                "price": _format_decimal(price),
-                "timeInForce": "GTC",
-            }
+    tick = _increment_from_instrument(
+        instrument, "price_increment"
+    )
+    lot = _increment_from_instrument(
+        instrument, "size_increment"
+    )
+
+    if tick is None or lot is None:
+        raise ValueError(
+            "AZverse market precision is unavailable."
         )
-    return children
+
+    min_size = _increment_from_instrument(
+        instrument, "minimum_size"
+    ) or Decimal("0")
+
+    min_notional = _increment_from_instrument(
+        instrument, "minimum_notional"
+    ) or Decimal("0")
+
+    prices = build_ladder_prices(
+        start_price,
+        end_price,
+        order_count,
+        tick,
+        allow_duplicate_prices=True,
+        rounding="nearest",
+        single_order="midpoint",
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=lot,
+        distribution=distribution,
+        min_qty=min_size,
+        min_notional=min_notional,
+    )
+
+    return [
+        {
+            "symbol": native,
+            "orderSide": "BUY" if side == "buy" else "SELL",
+            "orderType": "LIMIT",
+            "origQty": _format_decimal(size),
+            "positionSide": "LONG" if side == "buy" else "SHORT",
+            "price": _format_decimal(price),
+            "timeInForce": "GTC",
+        }
+        for price, size in zip(prices, sizes)
+    ]
 
 
 def _open_count_for_market(credentials: Mapping[str, str], native: str) -> int:
@@ -1669,59 +1644,6 @@ def _fetch_symbol_history(credentials: Mapping[str, str], native: str) -> List[M
     except Exception:
         return []
     return _extract_order_rows(payload)
-
-
-def _match_chunk_to_rows(chunk: List[Dict[str, Any]], rows: Sequence[Mapping[str, Any]], native: str) -> List[Dict[str, Any]]:
-    remaining = [row for row in rows if str(_order_value(row, "symbol", "contract") or "").strip().lower() in {native.lower(), _short_symbol(native).lower()}]
-    used: set[int] = set()
-    reports: List[Dict[str, Any]] = []
-    for item in chunk:
-        cid = str(item.get("clientOrderId") or "")
-        matched: Optional[Mapping[str, Any]] = None
-        for idx, row in enumerate(remaining):
-            if idx in used:
-                continue
-            if cid and _client_id_of(row) == cid:
-                matched = row
-                used.add(idx)
-                break
-        if matched is None:
-            want = _order_match_key(item)
-            for idx, row in enumerate(remaining):
-                if idx in used:
-                    continue
-                if _order_match_key(row) == want:
-                    matched = row
-                    used.add(idx)
-                    break
-        if matched is None:
-            reports.append({"client_order_id": cid, "status": "unknown"})
-            continue
-        reports.append(
-            {
-                "client_order_id": cid,
-                "status": _classify_order_state(matched.get("state")),
-                "order_id": _order_id_from_payload(matched),
-            }
-        )
-    return reports
-
-
-def _reconcile_chunk(credentials: Mapping[str, str], native: str, chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    last = [{"client_order_id": item.get("clientOrderId"), "status": "unknown"} for item in chunk]
-    for attempt in range(_AZVERSE_RECONCILE_ATTEMPTS):
-        rows: List[Mapping[str, Any]] = []
-        try:
-            rows.extend(_fetch_open_orders(credentials))
-        except Exception:
-            pass
-        rows.extend(_fetch_symbol_history(credentials, native))
-        last = _match_chunk_to_rows(chunk, rows, native)
-        if not any(r.get("status") == "unknown" for r in last):
-            return last
-        if attempt + 1 < _AZVERSE_RECONCILE_ATTEMPTS:
-            time.sleep(_AZVERSE_RECONCILE_DELAY_S)
-    return last
 
 
 def _get_order_by_id(credentials: Mapping[str, str], order_id: str) -> Optional[Mapping[str, Any]]:
@@ -1828,44 +1750,6 @@ def _preflight_ladder(
     return None
 
 
-def _parse_batch_child_results(raw: Any, submitted: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
-    """Per-child results if the payload is explicit. None means ambiguous."""
-    if raw is True:
-        return None
-    rows = None
-    if isinstance(raw, list):
-        rows = raw
-    elif isinstance(raw, Mapping):
-        for key in ("createOrdersResponse", "list", "items", "result", "orders"):
-            value = raw.get(key)
-            if isinstance(value, list):
-                rows = value
-                break
-        if rows is None and raw.get("orderId"):
-            rows = [raw]
-    if not isinstance(rows, list) or not rows:
-        return None
-    by_client = {str(child.get("clientOrderId")): child for child in submitted}
-    parsed: List[Dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        cid = str(row.get("clientOrderId") or "")
-        oid = _order_id_from_payload(row)
-        state = row.get("createState")
-        status = "accepted" if oid or str(state) in {"1", "true", "True", "SUCCESS"} else "rejected"
-        parsed.append({"client_order_id": cid, "order_id": oid, "status": status, "raw": row})
-        by_client.pop(cid, None)
-    if by_client:
-        return None
-    return parsed
-
-
-def _submit_create_batch(credentials: Mapping[str, str], chunk: List[Dict[str, Any]]) -> Any:
-    payload = {"list": json.dumps(chunk, separators=(",", ":"), ensure_ascii=False)}
-    return _signed_request(credentials, "POST", ORDER_CREATE_BATCH_PATH, body=payload)
-
-
 def _handle_ladder(account: str, request: Mapping[str, Any]):
     operation = "ladder"
     credentials = _lookup_credentials(account)
@@ -1878,8 +1762,8 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         return make_failure(operation, name, account, "MISSING_SYMBOL", "Symbol is required.")
     if side not in {"buy", "sell"}:
         return make_failure(operation, name, account, "INVALID_SIDE", "Side must be buy or sell.")
-    if distribution not in {"uniform", "half_gaussian"}:
-        return make_failure(operation, name, account, "INVALID_DISTRIBUTION", "Distribution must be uniform or half_gaussian.")
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
+        return make_failure(operation, name, account, "INVALID_DISTRIBUTION", "Distribution must be uniform, half_gaussian or gaussian.")
     try:
         order_count = int(str(request.get("order_count") or "").strip())
     except (TypeError, ValueError):
