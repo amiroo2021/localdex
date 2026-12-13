@@ -1525,22 +1525,30 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
 # ---------------------------------------------------------------------------
 
 
-def _ladder_prices(start: Decimal, end: Decimal, count: int, tick: Decimal) -> List[Decimal]:
+def _ladder_prices(
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    tick: Decimal,
+) -> List[Decimal]:
+    """Build in-range prices using shared ladder mathematics."""
+    from ..ladder_math import build_ladder_prices
+
     if count <= 0:
         return []
-    if count == 1:
-        raw = [start]
-    else:
-        raw = [start + (end - start) * Decimal(i) / Decimal(count - 1) for i in range(count)]
-    out: List[Decimal] = []
-    for value in raw:
-        # quantize via ROUND_HALF_UP on tick grid
-        if tick <= 0:
-            out.append(value)
-            continue
-        units = (value / tick).to_integral_value(rounding=ROUND_HALF_UP)
-        out.append(units * tick)
-    return out
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("Invalid Nado price increment")
+
+    return build_ladder_prices(
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        price_increment=tick,
+        rounding="nearest",
+        single_order="start",
+        allow_duplicate_prices=True,
+    )
 
 
 def _ladder_sizes(
@@ -1550,46 +1558,176 @@ def _ladder_sizes(
     distribution: str,
     min_size: Decimal = Decimal("0"),
 ) -> List[Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from ..ladder_math import allocate_constrained_ladder_sizes
+
+    if count < 1:
+        raise ValueError("Invalid order count")
+
     key = str(distribution or "").strip().lower().replace(" ", "_")
-    if key == "uniform":
-        weights = [Decimal(1)] * count
-    elif key == "half_gaussian":
-        if count == 1:
-            weights = [Decimal(1)]
-        else:
-            span = Decimal(count - 1)
-            weights = [
-                Decimal(
-                    str(
-                        math.exp(
-                            -(float(Decimal("3") * (span - Decimal(i)) / span) ** 2) / 2
-                        )
-                    )
-                )
-                for i in range(count)
-            ]
-    else:
-        raise ValueError(f"Unsupported ladder distribution: {distribution}")
-    if increment <= 0:
-        raise ValueError("Invalid size increment")
-    minimum_units = (
-        int((min_size / increment).to_integral_value(rounding=ROUND_UP)) if min_size > 0 else 0
+
+    return allocate_constrained_ladder_sizes(
+        prices=[Decimal("1")] * count,
+        total_volume=total,
+        size_increment=increment,
+        distribution=key,
+        min_qty=min_size,
     )
-    total_units = int((total / increment).to_integral_value(rounding=ROUND_DOWN))
-    if total_units <= 0:
-        raise ValueError("Total volume rounds to zero at the size step")
-    if total_units < minimum_units * count:
-        raise ValueError("Total volume is too small for the exchange minimum on every ladder child")
-    distributable = total_units - minimum_units * count
-    weight_sum = sum(weights)
-    raw = [Decimal(distributable) * w / weight_sum for w in weights]
-    allocated = [minimum_units + int(x) for x in raw]
-    residual = total_units - sum(allocated)
-    remainders = [raw[i] - int(raw[i]) for i in range(count)]
-    order = sorted(range(count), key=lambda i: (remainders[i], -i), reverse=True)
-    for i in order[: max(residual, 0)]:
-        allocated[i] += 1
-    return [Decimal(x) * increment for x in allocated]
+
+
+def _build_nado_ladder_plan(
+    *,
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    total: Decimal,
+    side: str,
+    distribution: str,
+    meta: Mapping[str, Any],
+) -> Tuple[List[Decimal], List[Decimal]]:
+    """Validate the entire ladder against Nado's x18 wire format."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if not 1 <= count <= LADDER_ABSOLUTE_MAX_ORDERS:
+        raise ValueError("Invalid Nado ladder order count")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (start, end, total)
+    ):
+        raise ValueError("Invalid Nado ladder price or volume")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("Invalid Nado ladder side")
+
+    if side == "buy" and end >= start:
+        raise ValueError("Invalid BUY ladder direction")
+
+    if side == "sell" and end <= start:
+        raise ValueError("Invalid SELL ladder direction")
+
+    # Use the same integer metadata as _place_limit_child.
+    def integer_constraint(key):
+        value = Decimal(str(meta[key]))
+
+        if not value.is_finite():
+            raise ValueError("Non-finite Nado market constraint")
+
+        if value != value.to_integral_value():
+            raise ValueError("Non-integer Nado x18 constraint")
+
+        return int(value)
+
+    try:
+        tick_x18 = integer_constraint("price_increment_x18")
+        step_x18 = integer_constraint("size_increment")
+        min_notional_x18 = integer_constraint("min_size")
+
+    except (KeyError, TypeError, ArithmeticError, ValueError) as exc:
+        raise ValueError(
+            "Missing or invalid Nado x18 market constraints"
+        ) from exc
+
+    if (
+        tick_x18 <= 0
+        or step_x18 <= 0
+        or min_notional_x18 < 0
+    ):
+        raise ValueError("Invalid Nado x18 market constraints")
+
+    tick = Decimal(tick_x18) / X18
+    step = Decimal(step_x18) / X18
+    min_notional = Decimal(min_notional_x18) / X18
+
+    # Reject inconsistent decimal and integer metadata.
+    for key, expected in (
+        ("tick_size", tick),
+        ("qty_step", step),
+        ("min_notional", min_notional),
+    ):
+        if key in meta:
+            try:
+                actual = Decimal(str(meta[key]))
+            except (ArithmeticError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Invalid Nado decimal market constraint"
+                ) from exc
+
+            if not actual.is_finite() or actual != expected:
+                raise ValueError(
+                    "Inconsistent Nado market constraints"
+                )
+
+    prices = _ladder_prices(
+        start, end, count, tick
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=step,
+        distribution=distribution,
+        min_qty=step,
+        min_notional=min_notional,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("Nado ladder child count mismatch")
+
+    if sum(sizes, Decimal("0")) > total:
+        raise ValueError("Nado ladder exceeds volume budget")
+
+    # Nado signs price and amount as int128.
+    int128_max = (1 << 127) - 1
+
+    for price, size in zip(prices, sizes):
+        if not min(start, end) <= price <= max(start, end):
+            raise ValueError("Nado ladder price outside requested range")
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=step,
+            min_notional=min_notional,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        px = _quantize_price_x18(price, tick_x18)
+
+        qty = _quantize_size_x18(
+            size,
+            step_x18,
+            rounding=ROUND_DOWN,
+        )
+
+        if not (
+            0 < px <= int128_max
+            and 0 < qty <= int128_max
+        ):
+            raise ValueError("Nado child outside int128 bounds")
+
+        if Decimal(px) / X18 != price:
+            raise ValueError("Nado x18 price mismatch")
+
+        if Decimal(qty) / X18 != size:
+            raise ValueError("Nado x18 quantity mismatch")
+
+        if px % tick_x18 or qty % step_x18:
+            raise ValueError("Nado x18 increment mismatch")
+
+        notional_x18 = (qty * px) // X18_INT
+
+        if notional_x18 < min_notional_x18:
+            raise ValueError("Nado child below minimum notional")
+
+    return prices, sizes
 
 
 def _place_limit_child(
@@ -1748,7 +1886,10 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message=f"order_count exceeds safety cap ({LADDER_ABSOLUTE_MAX_ORDERS}).",
         )
-    if total <= 0 or start <= 0 or end <= 0:
+    if not all(
+        value.is_finite() and value > 0
+        for value in (total, start, end)
+    ):
         return make_failure(
             operation="ladder",
             exchange=name,
@@ -1772,29 +1913,26 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message="For a SELL ladder, end_price must be higher than start_price.",
         )
-    if distribution not in {"uniform", "half_gaussian"}:
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
         return make_failure(
             operation="ladder",
             exchange=name,
             account=credentials["account"],
             code="INVALID_REQUEST",
-            message="distribution must be uniform or half_gaussian.",
+            message="distribution must be uniform, half_gaussian or gaussian.",
         )
     try:
         meta = _resolve_symbol_meta(credentials, requested_symbol)
         contracts = _ensure_contracts(credentials)
-        tick = meta["tick_size"] if meta.get("tick_size") and meta["tick_size"] > 0 else Decimal("1")
-        step = meta["qty_step"] if meta.get("qty_step") and meta["qty_step"] > 0 else Decimal("0.0001")
-        prices = _ladder_prices(start, end, count, tick)
-        # Nado min_size is notional (USDT0). Worst (lowest) price needs the largest coin size.
-        min_notional = meta.get("min_notional") or Decimal("0")
-        worst_price = min(prices) if prices else min(start, end)
-        min_coin = Decimal("0")
-        if min_notional > 0 and worst_price > 0:
-            min_coin = (min_notional / worst_price).quantize(step, rounding=ROUND_UP)
-            if min_coin < step:
-                min_coin = step
-        sizes = _ladder_sizes(total, count, step, distribution, min_coin)
+        prices, sizes = _build_nado_ladder_plan(
+            start=start,
+            end=end,
+            count=count,
+            total=total,
+            side=side_in,
+            distribution=distribution,
+            meta=meta,
+        )
 
         submitted_children: List[Dict[str, Any]] = []
         batches: List[Dict[str, Any]] = [None] * count  # type: ignore[list-item]
