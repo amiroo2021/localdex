@@ -3,8 +3,8 @@
 This module owns Lighter-specific behavior for the /trade stack.
 
 Current scope:
-- Credential discovery from ``LIGHTER_<ACCOUNT>_*`` variables in the live
-  environment or ``$HERMES_HOME/.env``.
+- Credential discovery from ``LIGHTER_<ACCOUNT>_*`` variables in the
+  installation .env file.
 - Dynamic account discovery across the Arbitrum and Robinhood deployments.
 - Authenticated account balance retrieval through Lighter's account endpoint.
 - Canonical conversion into the exchange-agnostic TradeDesk / wizard contract.
@@ -14,6 +14,15 @@ parse ``LIGHTER_*`` environment variables or Lighter-native payloads.
 """
 
 from __future__ import annotations
+
+from paths import (
+    env_file,
+    checked_path,
+    validate_local_path,
+    atomic_write_text,
+    open_private_lock,
+    read_private_text,
+)
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import asyncio
@@ -242,9 +251,31 @@ LIGHTER_PLUS_TX_PER_WINDOW = _env_int("LIGHTER_PLUS_TX_PER_WINDOW", 250)
 # quota ledger must live OUTSIDE the process. A file-backed ledger with
 # an advisory lock is used; if the lock cannot be taken the caller
 # falls back to the conservative Standard policy.
-LIGHTER_QUOTA_LEDGER_DIR = Path(
-    os.environ.get("LIGHTER_QUOTA_LEDGER_DIR", "/tmp/lighter-quota-ledger")
-)
+def _lighter_quota_directory() -> Path:
+    return checked_path("data", "lighter", "quota")
+
+
+def _lighter_boot_id() -> str:
+    """Identify the Linux boot associated with monotonic timestamps."""
+    try:
+        value = Path(
+            "/proc/sys/kernel/random/boot_id"
+        ).read_text().strip()
+    except OSError as exc:
+        raise _LighterQuotaLedgerUnavailable(
+            "cannot identify current Linux boot"
+        ) from exc
+
+    if not re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+        value,
+    ):
+        raise _LighterQuotaLedgerUnavailable(
+            "invalid Linux boot identifier"
+        )
+
+    return value.lower()
+
 LIGHTER_QUOTA_LEDGER_TIMEOUT_SECONDS = 5.0
 
 # Per-account nonce lease (Phase 3 safety review).
@@ -256,11 +287,11 @@ LIGHTER_QUOTA_LEDGER_TIMEOUT_SECONDS = 5.0
 # nonce-allocating client is live per account + API key at a time.
 #
 # It is cross-process (an exclusive flock on a per-account lock file),
-# mirroring the quota ledger, so two Hermes processes on one host
+# mirroring the quota ledger, so processes within one installation
 # cannot interleave nonce streams either.
-LIGHTER_NONCE_LEASE_DIR = Path(
-    os.environ.get("LIGHTER_NONCE_LEASE_DIR", "/tmp/lighter-nonce-lease")
-)
+def _lighter_nonce_directory() -> Path:
+    return checked_path("data", "lighter", "nonce-leases")
+
 LIGHTER_NONCE_LEASE_TIMEOUT_SECONDS = float(
     os.environ.get("LIGHTER_NONCE_LEASE_TIMEOUT_SECONDS", "30")
 )
@@ -918,7 +949,7 @@ class _LighterQuotaLedger:
 
     The volume quota is "shared across all sub-accounts under the same
     L1 address", so the ledger is keyed by L1 address and lives on disk
-    so that SEPARATE Hermes processes share it. Each record is a list
+    so that processes within this installation share it. Each record is a list
     of ``(timestamp, amount)`` entries within the rolling window.
 
     The lock is an exclusive ``flock`` on a per-L1 lock file. If the
@@ -930,34 +961,104 @@ class _LighterQuotaLedger:
         self.l1_address = str(l1_address or "").strip().lower()
         self.window_seconds = float(window_seconds)
         safe = re.sub(r"[^0-9a-z]", "_", self.l1_address) or "unknown"
-        self.directory = Path(LIGHTER_QUOTA_LEDGER_DIR)
+        self.directory = _lighter_quota_directory()
         self.path = self.directory / f"{safe}.json"
         self.lock_path = self.directory / f"{safe}.lock"
 
     def _prune(self, records: List[List[Any]], now: float) -> List[List[Any]]:
         cutoff = now - self.window_seconds
-        return [r for r in records if isinstance(r, list) and len(r) == 2 and float(r[0]) > cutoff]
+        return [r for r in records if isinstance(r, list) and len(r) in (2, 3) and float(r[0]) > cutoff]
 
     def _read(self) -> List[List[Any]]:
         try:
-            raw = self.path.read_text()
-        except (FileNotFoundError, OSError):
+            raw = read_private_text(self.path)
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError) as exc:
+            raise _LighterQuotaLedgerUnavailable(
+                "quota ledger is unreadable"
+            ) from exc
+
         try:
             data = json.loads(raw)
-        except (ValueError, TypeError):
-            # A corrupt ledger is NOT "no usage". Treat it as unknown
-            # so the caller can fail closed.
-            raise _LighterQuotaLedgerUnavailable("quota ledger is unreadable")
-        if not isinstance(data, list):
-            raise _LighterQuotaLedgerUnavailable("quota ledger has an unexpected shape")
-        return data
+        except (ValueError, TypeError) as exc:
+            raise _LighterQuotaLedgerUnavailable(
+                "quota ledger is unreadable"
+            ) from exc
+
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or not isinstance(data.get("boot_id"), str)
+            or not isinstance(data.get("records"), list)
+        ):
+            raise _LighterQuotaLedgerUnavailable(
+                "quota ledger has an unexpected shape"
+            )
+
+        stored_boot = data["boot_id"]
+
+        if not re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+            stored_boot,
+        ):
+            raise _LighterQuotaLedgerUnavailable(
+                "invalid stored boot identifier"
+            )
+
+        if stored_boot.lower() != _lighter_boot_id():
+            # Previous-boot monotonic timestamps are not comparable.
+            # Wait at least one full quota window after boot before
+            # treating the previous reservations as expired.
+            if time.monotonic() >= self.window_seconds:
+                return []
+
+            raise _LighterQuotaLedgerUnavailable(
+                "previous-boot quota recovery window is active"
+            )
+
+        records = data["records"]
+
+        for record in records:
+            if (
+                not isinstance(record, list)
+                or len(record) not in (2, 3)
+                or (
+                    len(record) == 3
+                    and (
+                        not isinstance(record[2], str)
+                        or not record[2]
+                    )
+                )
+                or type(record[0]) not in (int, float)
+                or not math.isfinite(record[0])
+                or record[0] < 0
+                or record[0] > time.monotonic()
+                or type(record[1]) is not int
+                or record[1] <= 0
+            ):
+                raise _LighterQuotaLedgerUnavailable(
+                    "invalid quota ledger record"
+                )
+
+        return records
 
     def _write(self, records: List[List[Any]]) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
-        tmp.write_text(json.dumps(records))
-        os.replace(tmp, self.path)
+        payload = {
+            "version": 1,
+            "boot_id": _lighter_boot_id(),
+            "records": records,
+        }
+
+        try:
+            atomic_write_text(
+                self.path,
+                json.dumps(payload, allow_nan=False),
+            )
+        except (OSError, ValueError) as exc:
+            raise _LighterQuotaLedgerUnavailable(
+                "quota ledger persistence failed"
+            ) from exc
 
     def reserve(
         self,
@@ -965,6 +1066,7 @@ class _LighterQuotaLedger:
         *,
         remaining_hint: Optional[int] = None,
         ceiling: Optional[int] = None,
+        reservation_id: Optional[str] = None,
     ) -> int:
         """Reserve ``amount`` quota units, returning the amount reserved.
 
@@ -986,8 +1088,12 @@ class _LighterQuotaLedger:
         amount = int(amount)
         if amount <= 0:
             return 0
-        self.directory.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            lock_fd = open_private_lock(self.lock_path)
+        except (OSError, ValueError) as exc:
+            raise _LighterQuotaLedgerUnavailable(
+                "quota ledger lock is unavailable"
+            ) from exc
         try:
             deadline = time.monotonic() + LIGHTER_QUOTA_LEDGER_TIMEOUT_SECONDS
             locked = False
@@ -1011,7 +1117,10 @@ class _LighterQuotaLedger:
                 # The exchange-reported remaining is authoritative. If a
                 # concurrent process consumed quota we cannot see, the
                 # hint reflects it — refuse when the hint is exhausted.
-                if int(remaining_hint) <= LIGHTER_VOLUME_QUOTA_FLOOR:
+                if (
+                    int(remaining_hint) <= LIGHTER_VOLUME_QUOTA_FLOOR
+                    or amount > int(remaining_hint)
+                ):
                     raise _LighterQuotaLedgerUnavailable(
                         "exchange reports volume quota exhausted"
                     )
@@ -1027,7 +1136,19 @@ class _LighterQuotaLedger:
                         f"quota reservation of {amount} exceeds available {available} "
                         f"(used={used}, ceiling={ceiling}, hint={remaining_hint})"
                     )
-            records.append([now, amount])
+            if reservation_id is not None:
+                if not isinstance(reservation_id, str) or not reservation_id:
+                    raise ValueError("Invalid quota reservation identity")
+                if any(
+                    len(r) == 3 and r[2] == reservation_id
+                    for r in records
+                ):
+                    raise _LighterQuotaLedgerUnavailable(
+                        "Duplicate quota reservation identity"
+                    )
+                records.append([now, amount, reservation_id])
+            else:
+                records.append([now, amount])
             self._write(records)
             return amount
         finally:
@@ -1039,13 +1160,20 @@ class _LighterQuotaLedger:
                 pass
             os.close(lock_fd)
 
-    def release(self, amount: int) -> None:
+    def release(
+        self,
+        amount: int,
+        *,
+        reservation_id: Optional[str] = None,
+    ) -> None:
         """Return ``amount`` quota units after a pre-apply rejection."""
         amount = int(amount)
         if amount <= 0:
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            lock_fd = open_private_lock(self.lock_path)
+        except (OSError, ValueError):
+            return
         try:
             deadline = time.monotonic() + LIGHTER_QUOTA_LEDGER_TIMEOUT_SECONDS
             locked = False
@@ -1062,26 +1190,30 @@ class _LighterQuotaLedger:
                 return
             now = time.monotonic()
             records = self._prune(self._read(), now)
-            # Each record holds an AMOUNT, not a count of one. Release
-            # must subtract quota units, not drop records.
-            outstanding = sum(
-                int(r[1]) for r in records if isinstance(r[1], (int, float))
-            )
-            to_release = min(int(amount), outstanding)
-            remaining = outstanding - to_release
-            # Rebuild the record list preserving the surviving usage.
-            rebuilt: List[List[Any]] = []
-            left = remaining
-            for record in records:
-                if left <= 0:
-                    break
-                value = int(record[1]) if isinstance(record[1], (int, float)) else 0
-                if value <= left:
-                    rebuilt.append(record)
-                    left -= value
-                else:
-                    rebuilt.append([record[0], left])
-                    left = 0
+            if reservation_id is not None:
+                # Full, idempotent release of this operation only.
+                rebuilt = [
+                    r for r in records
+                    if not (
+                        len(r) == 3
+                        and r[2] == reservation_id
+                    )
+                ]
+            else:
+                # Compatibility with legacy unowned reservations.
+                # Never release an owned reservation by amount.
+                rebuilt = []
+                left = amount
+                for record in reversed(records):
+                    if len(record) == 3 or left <= 0:
+                        rebuilt.append(record)
+                        continue
+                    released = min(left, int(record[1]))
+                    left -= released
+                    remaining = int(record[1]) - released
+                    if remaining:
+                        rebuilt.append([record[0], remaining])
+                rebuilt.reverse()
             self._write(rebuilt)
         except _LighterQuotaLedgerUnavailable:
             return
@@ -1099,7 +1231,7 @@ class _LighterQuotaLedger:
         try:
             records = self._prune(self._read(), time.monotonic())
         except _LighterQuotaLedgerUnavailable:
-            return 0
+            raise
         return sum(int(r[1]) for r in records if isinstance(r[1], (int, float)))
 
 
@@ -1137,12 +1269,12 @@ class _LighterTierBudget:
         self.safe_limit = int(safe_limit)
         self.window_seconds = float(window_seconds)
         self.kind = kind
-        self._hits: "deque[float]" = deque()
+        self._hits: "deque[tuple[float, Optional[str]]]" = deque()
         self._lock = threading.Lock()
 
     def _evict_locked(self) -> None:
         cutoff = time.monotonic() - self.window_seconds
-        while self._hits and self._hits[0] < cutoff:
+        while self._hits and self._hits[0][0] < cutoff:
             self._hits.popleft()
 
     def current_usage(self) -> int:
@@ -1155,7 +1287,12 @@ class _LighterTierBudget:
             self._evict_locked()
             return len(self._hits) + n <= self.safe_limit
 
-    def wait_for_capacity(self, n: int) -> float:
+    def wait_for_capacity(
+        self,
+        n: int,
+        *,
+        reservation_id: Optional[str] = None,
+    ) -> float:
         """Block until ``n`` slots are free, then reserve them.
 
         Returns the seconds waited. A ``safe_limit`` of 0 means the
@@ -1177,22 +1314,52 @@ class _LighterTierBudget:
         while True:
             with self._lock:
                 self._evict_locked()
+                if n > self.safe_limit:
+                    raise _LighterBudgetExhausted(
+                        "Transaction budget reduced below request size"
+                    )
+                if reservation_id is not None and any(
+                    hit[1] == reservation_id
+                    for hit in self._hits
+                ):
+                    raise ValueError("Duplicate budget reservation identity")
                 if len(self._hits) + n <= self.safe_limit:
                     now = time.monotonic()
                     for _ in range(n):
-                        self._hits.append(now)
+                        self._hits.append((now, reservation_id))
                     return waited
-                sleep_for = self.window_seconds - (time.monotonic() - self._hits[0])
+                sleep_for = self.window_seconds - (time.monotonic() - self._hits[0][0])
             sleep_for = max(sleep_for, 0.0) + 0.01
             time.sleep(sleep_for)
             waited += sleep_for
 
-    def rollback(self, n: int) -> None:
-        """Reverse the most-recent N reservations (pre-apply rejection)."""
+    def rollback(
+        self,
+        n: int,
+        *,
+        reservation_id: Optional[str] = None,
+    ) -> None:
+        """Release only the specified operation's reservation."""
+        if int(n) <= 0:
+            return
         with self._lock:
-            rollback_n = min(int(n), len(self._hits))
-            for _ in range(rollback_n):
-                self._hits.pop()
+            self._evict_locked()
+            if reservation_id is not None:
+                self._hits = deque(
+                    hit for hit in self._hits
+                    if hit[1] != reservation_id
+                )
+                return
+
+            # Legacy callers may release only unowned slots.
+            remaining = int(n)
+            kept = []
+            for hit in reversed(self._hits):
+                if hit[1] is None and remaining > 0:
+                    remaining -= 1
+                else:
+                    kept.append(hit)
+            self._hits = deque(reversed(kept))
 
 
 class _LighterBudgetExhausted(RuntimeError):
@@ -1816,8 +1983,6 @@ _LIGHTER_INT_PATTERN = re.compile(r"^[0-9]+$")
 _LIGHTER_HEX_PATTERN = re.compile(r"^(0x)?[0-9a-fA-F]+$")
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -1846,10 +2011,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_lighter_env() -> Dict[str, str]:
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith("LIGHTER_"):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith("LIGHTER_"):
             values.setdefault(key, (value or "").strip())
     return values
@@ -3254,12 +3416,28 @@ def _lighter_account_lease(
     if timeout_seconds is None:
         timeout_seconds = LIGHTER_NONCE_LEASE_TIMEOUT_SECONDS
 
-    directory = Path(LIGHTER_NONCE_LEASE_DIR)
-    safe = re.sub(r"[^0-9a-z]", "_", "_".join(str(p) for p in scope)) or "unknown"
-    lock_path = directory / f"{safe}.lock"
+    try:
+        directory = _lighter_nonce_directory()
 
-    directory.mkdir(parents=True, exist_ok=True)
-    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        # Preserve the chain identity when generating the
+        # lock filename. Uppercase chain names must not
+        # collapse into identical underscore-only names.
+        safe = re.sub(
+            r"[^0-9a-z_-]",
+            "_",
+            "_".join(str(p) for p in scope).lower(),
+        ) or "unknown"
+
+        lock_path = validate_local_path(
+            directory / f"{safe}.lock"
+        )
+
+        lock_fd = open_private_lock(lock_path)
+
+    except (OSError, ValueError) as exc:
+        raise _LighterNonceLeaseUnavailable(
+            "Lighter nonce lease storage is unavailable"
+        ) from exc
     acquired_inproc = False
     try:
         # In-process first: cheap, and it prevents two threads in this
@@ -3661,13 +3839,37 @@ async def _submit_send_tx_batch_async(
     budget = _get_lighter_tier_budget(credentials, policy, kind="create")
     quota_ledger: Optional[_LighterQuotaLedger] = None
     quota_reserved = 0
+    import uuid
+    quota_reservation_id = uuid.uuid4().hex
+    if policy.quota_bearing and (
+        not policy.l1_address
+        or policy.quota_remaining is None
+    ):
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+            "tx_hashes": [],
+            "submitted_count": 0,
+            "accepted_count": 0,
+            "rejected_count": 0,
+            "unknown_count": 0,
+            "api_code": None,
+            "api_message": "Shared quota identity or remaining quota unavailable",
+            "raw_response": None,
+            "nonces": [],
+            "child_to_tx_hash": {},
+            "rate_limit_reason": "Shared quota identity or remaining quota unavailable",
+            "tier_policy": policy.describe(),
+        }
     if policy.quota_bearing and policy.l1_address:
         quota_ledger = _LighterQuotaLedger(
             policy.l1_address,
             window_seconds=policy.window_seconds,
         )
     try:
-        budget.wait_for_capacity(len(children))
+        budget.wait_for_capacity(
+            len(children),
+            reservation_id=quota_reservation_id,
+        )
     except _LighterBudgetExhausted as exc:
         return {
             "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
@@ -3690,39 +3892,40 @@ async def _submit_send_tx_batch_async(
                 len(children),
                 remaining_hint=policy.quota_remaining,
                 ceiling=policy.quota_remaining,
+                reservation_id=quota_reservation_id,
             )
         except _LighterQuotaLedgerUnavailable as exc:
-            # Cross-process coordination is unavailable. Roll the
-            # local reservation back and fall back to the
-            # conservative budget rather than proceed unserialised.
-            budget.rollback(len(children))
-            logger.warning(
-                "[LIGHTER-TIER] quota ledger unavailable (%s); "
-                "falling back to conservative pacing",
-                sanitize_error_message(str(exc))[:160],
+            # No submission occurred. Release only our local slots.
+            budget.rollback(
+                len(children),
+                reservation_id=quota_reservation_id,
             )
-            fallback = _standard_lighter_policy(
-                "cross-process quota ledger unavailable; conservative pacing"
+            return {
+                "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+                "tx_hashes": [],
+                "submitted_count": 0,
+                "accepted_count": 0,
+                "rejected_count": 0,
+                "unknown_count": 0,
+                "api_code": None,
+                "api_message": sanitize_error_message(str(exc)),
+                "raw_response": None,
+                "nonces": [],
+                "child_to_tx_hash": {},
+                "rate_limit_reason": "Shared quota unavailable",
+                "tier_policy": policy.describe(),
+            }
+    def release_owned_quota():
+        budget.rollback(
+            len(children),
+            reservation_id=quota_reservation_id,
+        )
+        if quota_ledger is not None and quota_reserved:
+            quota_ledger.release(
+                quota_reserved,
+                reservation_id=quota_reservation_id,
             )
-            budget = _get_lighter_tier_budget(credentials, fallback, kind="create")
-            try:
-                budget.wait_for_capacity(len(children))
-            except _LighterBudgetExhausted as exc2:
-                return {
-                    "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                    "tx_hashes": [],
-                    "submitted_count": len(children),
-                    "accepted_count": 0,
-                    "rejected_count": 0,
-                    "unknown_count": 0,
-                    "api_code": 23000,
-                    "api_message": sanitize_error_message(str(exc2)),
-                    "raw_response": None,
-                    "nonces": [],
-                    "child_to_tx_hash": {},
-                    "rate_limit_reason": sanitize_error_message(str(exc2)),
-                    "tier_policy": fallback.describe(),
-                }
+
     # ------------------------------------------------------------------
     # 1. Reserve nonces for every child in this batch.
     # ------------------------------------------------------------------
@@ -3734,6 +3937,7 @@ async def _submit_send_tx_batch_async(
             credentials=credentials,
         )
     except Exception as exc:  # noqa: BLE001
+        release_owned_quota()
         return {
             "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
             "tx_hashes": [],
@@ -3797,6 +4001,7 @@ async def _submit_send_tx_batch_async(
         sign_failure_msg = sanitize_error_message(str(exc))
 
     if sign_failed:
+        release_owned_quota()
         # Roll back ALL nonces we reserved for this batch.
         for _ in range(len(nonces)):
             try:
@@ -3831,8 +4036,8 @@ async def _submit_send_tx_batch_async(
             )
             if len(payload.encode("utf-8")) > LIGHTER_WS_MAX_MESSAGE_BYTES:
                 raise ValueError("WS sendtxbatch payload exceeds 64KB")
-            await ws_session.send(payload)
             sent_write = True
+            await ws_session.send(payload)
             raw = await asyncio.wait_for(
                 ws_session.recv(), timeout=LIGHTER_WS_RECV_TIMEOUT_SECONDS,
             )
@@ -3857,6 +4062,7 @@ async def _submit_send_tx_batch_async(
         last_send_tx_batch_exc_holder[0] = exc
 
     if isinstance(last_send_tx_batch_exc_holder[0], _LighterRateLimitError):
+        release_owned_quota()
         for _ in range(len(nonces)):
             try:
                 batch_signer.nonce_manager.acknowledge_failure(api_key_index)
@@ -3877,9 +4083,10 @@ async def _submit_send_tx_batch_async(
             "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
         }
 
-    if isinstance(last_send_tx_batch_exc_holder[0], ValueError) and "exceeds" in str(
+    if not sent_write and isinstance(last_send_tx_batch_exc_holder[0], ValueError) and "exceeds" in str(
         last_send_tx_batch_exc_holder[0]
     ):
+        release_owned_quota()
         for _ in range(len(nonces)):
             try:
                 batch_signer.nonce_manager.acknowledge_failure(api_key_index)
@@ -3901,6 +4108,7 @@ async def _submit_send_tx_batch_async(
         }
 
     if submit_error is not None and not sent_write:
+        release_owned_quota()
         # Local reject (oversize) or send() failed before the server
         # could accept — treat like envelope reject: roll back nonces.
         envelope_failure = _classify_send_tx_batch_envelope_failure(
@@ -3951,6 +4159,8 @@ async def _submit_send_tx_batch_async(
             else RuntimeError(submit_error)
         )
         if not envelope_failure["ambiguity"]:
+            if envelope_failure.get("code") == 23000:
+                release_owned_quota()
             # Backend definitively rejected the batch envelope.
             # Nonces were not consumed. Roll them back.
             for _ in range(len(nonces)):
@@ -4015,12 +4225,9 @@ async def _submit_send_tx_batch_async(
             # Lighter sequencer — the envelope was rejected at the
             # API layer. Roll back the local budget reservation
             # so a future batch can use the slots.
-            budget.rollback(len(children))
-            # The volume quota was not consumed either (the txs
-            # never reached the sequencer), so release it back to
-            # the cross-process ledger.
-            if quota_ledger is not None and quota_reserved:
-                quota_ledger.release(quota_reserved)
+            if backend_code_from_exc == 23000:
+                release_owned_quota()
+            # Retain local budget and uncertain quota reservations.
             # Nonces were NOT consumed by the server because the
             # batch envelope never reached the sequencer. Roll
             # them back so the next batch's reservation starts
@@ -4125,6 +4332,7 @@ async def _submit_send_tx_batch_async(
     # Lighter's success code is 200. Anything else is a batch-level
     # rejection. Roll back nonces in that case.
     if code_int == 23000:
+        release_owned_quota()
         for _ in range(len(nonces)):
             try:
                 batch_signer.nonce_manager.acknowledge_failure(api_key_index)
@@ -6098,7 +6306,6 @@ def _submit_new_order(
             # type (TpSlOrder) and is NOT throttled here.
             policy = _get_lighter_tier_policy(credentials)
             budget = _get_lighter_tier_budget(credentials, policy, kind="create")
-            budget.wait_for_capacity(1)
             size_decimals = int(market.get("size_decimals") or market.get("supported_size_decimals") or 0)
             price_decimals = int(market.get("price_decimals") or market.get("supported_price_decimals") or 0)
             submitted_volume = _quantize_down(requested_volume, size_decimals)
@@ -6122,6 +6329,41 @@ def _submit_new_order(
                 effective_client_order_index = 1
             if effective_client_order_index > LIGHTER_MAX_CLIENT_ORDER_INDEX:
                 effective_client_order_index = int(effective_client_order_index % LIGHTER_MAX_CLIENT_ORDER_INDEX) or 1
+            import uuid
+            quota_reservation_id = uuid.uuid4().hex
+            quota_ledger = None
+
+            if policy.quota_bearing:
+                if (
+                    not policy.l1_address
+                    or policy.quota_remaining is None
+                ):
+                    raise _LighterQuotaLedgerUnavailable(
+                        "Shared quota identity or remaining quota unavailable"
+                    )
+                quota_ledger = _LighterQuotaLedger(
+                    policy.l1_address,
+                    window_seconds=policy.window_seconds,
+                )
+
+            budget.wait_for_capacity(
+                1, reservation_id=quota_reservation_id
+            )
+
+            if quota_ledger is not None:
+                try:
+                    quota_ledger.reserve(
+                        1,
+                        remaining_hint=policy.quota_remaining,
+                        ceiling=policy.quota_remaining,
+                        reservation_id=quota_reservation_id,
+                    )
+                except Exception:
+                    budget.rollback(
+                        1, reservation_id=quota_reservation_id
+                    )
+                    raise
+
             if order_type == "market":
                 tx, api_response, error = await signer.create_market_order_limited_slippage(
                     int(market["market_id"]),
@@ -6144,6 +6386,16 @@ def _submit_new_order(
                     reduce_only=reduce_only,
                     api_key_index=credentials["api_key_index"],
                 )
+            if str(getattr(api_response, "code", "")) == "23000":
+                budget.rollback(
+                    1, reservation_id=quota_reservation_id
+                )
+                if quota_ledger is not None:
+                    quota_ledger.release(
+                        1, reservation_id=quota_reservation_id
+                    )
+                _classify_lighter_api_response(api_response)
+
             if error:
                 raise RuntimeError(f"Lighter order submission failed: {error}")
             # The Lighter SDK returns a successful tuple even when the
@@ -6176,13 +6428,13 @@ def _submit_new_order(
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return _run_with_lighter_ratelimit(credentials, lambda: asyncio.run(_run_submit()))
+        return _run_with_lighter_ratelimit(credentials, lambda: asyncio.run(_run_submit()), max_retries=0)
 
     result: Dict[str, Any] = {}
 
     def _runner() -> None:
         try:
-            result["value"] = _run_with_lighter_ratelimit(credentials, lambda: asyncio.run(_run_submit()))
+            result["value"] = _run_with_lighter_ratelimit(credentials, lambda: asyncio.run(_run_submit()), max_retries=0)
         except Exception as exc:  # noqa: BLE001
             result["error"] = exc
 

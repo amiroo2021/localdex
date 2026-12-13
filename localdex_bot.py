@@ -1,9 +1,8 @@
 """Standalone LocalDex Telegram bot — no Hermes or AI."""
 
-import os
 import re
 import logging
-from pathlib import Path
+from paths import env_file
 
 from dotenv import dotenv_values
 from telegram.ext import (
@@ -13,9 +12,6 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-
-ROOT = Path(__file__).resolve().parent
-os.environ["HERMES_HOME"] = str(ROOT)
 
 from localdex_adapter import LocalDexAdapter
 from plugins.trade.wizard import (
@@ -34,7 +30,7 @@ from plugins.trade.tradespot_wizard import (
 
 ACTIVE_WIZARDS = {}
 
-config = dotenv_values(ROOT / ".env")
+config = dotenv_values(env_file(), interpolate=False)
 
 TOKEN = (config.get("TELEGRAM_BOT_TOKEN") or "").strip()
 

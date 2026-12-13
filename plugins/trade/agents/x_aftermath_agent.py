@@ -17,6 +17,12 @@ not attempted without a verified Sui signing stack in this runtime.
 
 from __future__ import annotations
 
+from paths import (
+    env_file,
+    journal_path,
+    secure_append_text,
+)
+
 import hashlib
 import json
 import logging
@@ -130,7 +136,13 @@ _KNOWN_MARKET_SYMBOLS: Dict[str, str] = {
 }
 _SYMBOL_TO_MARKET_ID: Dict[str, str] = {symbol: market_id for market_id, symbol in _KNOWN_MARKET_SYMBOLS.items()}
 
-_AFTERMATH_WRITE_LOG_PATH = Path(os.environ.get("AFTERMATH_WRITE_LOG_PATH") or "/root/.hermes/cache/aftermath/aftermath-write-diagnostics.jsonl")
+def _aftermath_write_log_path() -> Path:
+    """Resolve the permanent recovery journal dynamically."""
+    return journal_path(
+        "aftermath",
+        "aftermath-write-diagnostics.jsonl",
+    )
+
 _LADDER_IN_FLIGHT: set[str] = set()
 _SUI_SIGNED_TX_RESUBMIT_IDEMPOTENT = (
     "Sui executeTransaction of identical signed TransactionData is digest-idempotent, "
@@ -151,6 +163,10 @@ def _sanitize_write_log_value(value: Any) -> Any:
             if key_text in {
                 "private_key", "privateKey", "signature", "signatures", "transactionBytes",
                 "signingDigest", "txKind", "tx_kind", "sponsorSignature", "bytes",
+                "transaction_bytes", "transaction_bytes_b64",
+                "signing_digest", "sponsor_signature",
+                "signed_transaction", "signedTransaction",
+                "privatekey", "secret_key", "secretKey",
             }:
                 if item in (None, ""):
                     redacted[key_text] = item
@@ -166,16 +182,31 @@ def _sanitize_write_log_value(value: Any) -> Any:
     return value
 
 
-def _append_aftermath_write_log(entry: Mapping[str, Any]) -> None:
+def _append_aftermath_write_log(
+    entry: Mapping[str, Any],
+) -> None:
+    """Append a sanitized event to the permanent recovery journal."""
     try:
-        _AFTERMATH_WRITE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         record = dict(entry)
-        record["utc_timestamp"] = datetime.now(timezone.utc).isoformat()
-        with _AFTERMATH_WRITE_LOG_PATH.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(_sanitize_write_log_value(record), separators=(",", ":"), ensure_ascii=False))
-            handle.write("\n")
+        record["utc_timestamp"] = (
+            datetime.now(timezone.utc).isoformat()
+        )
+
+        serialized = json.dumps(
+            _sanitize_write_log_value(record),
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+        secure_append_text(
+            _aftermath_write_log_path(),
+            serialized + "\n",
+        )
+
     except Exception:  # noqa: BLE001
-        logger.debug("Aftermath write diagnostics log failed", exc_info=True)
+        logger.warning(
+            "Aftermath recovery journal append failed"
+        )
 
 
 def _symbol_lookup_key(value: Any) -> str:
@@ -187,8 +218,6 @@ def _symbol_lookup_key(value: Any) -> str:
     return text
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -217,20 +246,14 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_env(prefix: str = "AFTERMATH_") -> Dict[str, str]:
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith(prefix):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith(prefix):
             values.setdefault(key, (value or "").strip())
     return values
 
 
 def _read_env(name_: str) -> str:
-    live = os.environ.get(name_, "").strip()
-    if live:
-        return live
-    return _load_dotenv_values(_hermes_home() / ".env").get(name_, "").strip()
+    return _load_dotenv_values(env_file()).get(name_, "").strip()
 
 
 def _api_base() -> str:
@@ -1829,7 +1852,7 @@ def _aftermath_ladder_load_journal(execution_id: str) -> List[Dict[str, Any]]:
         return []
     records: List[Dict[str, Any]] = []
     try:
-        with _AFTERMATH_WRITE_LOG_PATH.open("r", encoding="utf-8") as handle:
+        with _aftermath_write_log_path().open("r", encoding="utf-8") as handle:
             for line in handle:
                 if execution_id not in line:
                     continue

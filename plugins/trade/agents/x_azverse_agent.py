@@ -2,7 +2,7 @@
 
 Credentials are discovered from ``AZVERSE_<ALIAS>_API_KEY``/``_KEY`` and
 ``AZVERSE_<ALIAS>_SECRET_KEY``/``_SECRET`` in the process environment or
-``$HERMES_HOME/.env``. Environment values win. Secrets never leave this
+``the installation .env file``. Environment values win. Secrets never leave this
 module and are redacted from all errors.
 
 Read operations: balance, positions/orders, instrument catalog, and
@@ -13,6 +13,15 @@ and cancel-all endpoints are never used.
 """
 
 from __future__ import annotations
+
+from paths import (
+    env_file,
+    journal_dir,
+    safe_component,
+    validate_local_path,
+    private_directory,
+    atomic_write_text,
+)
 
 import hashlib
 import hmac
@@ -159,8 +168,6 @@ class _AzverseLimiter:
 _LIMITER = _AzverseLimiter()
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -189,10 +196,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_azverse_env() -> Dict[str, Tuple[str, str, str]]:
     combined: Dict[str, Tuple[str, str, str]] = {}
-    for key, value in os.environ.items():
-        if key.upper().startswith("AZVERSE_"):
-            combined.setdefault(key.upper(), (key, str(value), "env"))
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.upper().startswith("AZVERSE_"):
             combined.setdefault(key.upper(), (key, str(value), "dotenv"))
     return combined
@@ -350,21 +354,33 @@ def _client_order_id(*, account: str, exec_id: str, index: int, price: str, qty:
 
 
 def _journal_dir() -> Path:
-    path = _hermes_home() / "azverse_journal"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return private_directory(journal_dir("azverse"))
+
+
+def _journal_file(exec_id: str) -> Path:
+    safe_component(exec_id)
+    return validate_local_path(
+        _journal_dir() / f"{exec_id}.json"
+    )
 
 
 def _write_journal(record: Mapping[str, Any]) -> None:
     exec_id = str(record.get("exec_id") or uuid.uuid4().hex)
-    path = _journal_dir() / f"{exec_id}.json"
+    path = _journal_file(exec_id)
     payload = dict(record)
     payload["exec_id"] = exec_id
-    path.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(
+        path,
+        json.dumps(
+            payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ),
+    )
 
 
 def _read_journal(exec_id: str) -> Optional[Dict[str, Any]]:
-    path = _journal_dir() / f"{exec_id}.json"
+    path = _journal_file(exec_id)
     if not path.is_file():
         return None
     try:

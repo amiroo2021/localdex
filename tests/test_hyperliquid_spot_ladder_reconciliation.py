@@ -1,3 +1,5 @@
+
+import paths
 from unittest.mock import Mock
 
 import pytest
@@ -7,7 +9,7 @@ from plugins.trade.agents import x_hyperliquid_spot_agent as ladder
 
 @pytest.fixture
 def isolated(monkeypatch, tmp_path):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(paths, "installation_root", lambda: tmp_path)
 
     monkeypatch.setattr(
         ladder, "_lookup_credentials",

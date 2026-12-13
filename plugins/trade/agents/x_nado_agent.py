@@ -23,6 +23,8 @@ TradeDesk and the Telegram wizard MUST remain exchange-agnostic.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import gzip
@@ -104,8 +106,6 @@ _USER_AGENT = "kam-nado-agent/1.0 (+https://github.com/amiroo2021/kam)"
 # ---------------------------------------------------------------------------
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -134,10 +134,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_nado_env() -> Dict[str, Tuple[str, str, str]]:
     out: Dict[str, Tuple[str, str, str]] = {}
-    for k, v in os.environ.items():
-        if k.upper().startswith("NADO_"):
-            out.setdefault(k.upper(), (k, str(v), "env"))
-    for k, v in _load_dotenv_values(_hermes_home() / ".env").items():
+    for k, v in _load_dotenv_values(env_file()).items():
         if k.upper().startswith("NADO_"):
             out.setdefault(k.upper(), (k, str(v), "dotenv"))
     return out

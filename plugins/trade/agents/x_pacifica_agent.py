@@ -5,7 +5,7 @@ Pacifica-specific behavior for the /trade stack.
 
 Current scope:
 - Credential discovery from ``PACIFICA_<ACCOUNT>_*`` variables in the
-  live environment or ``$HERMES_HOME/.env``.
+  live environment or ``the installation .env file``.
 - Read-only account info retrieval through Pacifica's documented REST
   endpoint (``GET /api/v1/account``).
 - Read-only positions retrieval (``GET /api/v1/positions``).
@@ -41,6 +41,8 @@ payloads.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import json
@@ -709,8 +711,6 @@ def _is_base58_address(value: str, expected_bytes: int = 32) -> bool:
     return len(decoded) == expected_bytes
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -746,12 +746,9 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _combined_pacifica_env() -> Dict[str, str]:
-    """Live env wins over .env, but .env values fill in gaps."""
+    """Read configuration from the installation-local .env file only."""
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith("PACIFICA_"):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith("PACIFICA_") and key not in values:
             values[key] = (value or "").strip()
     return values

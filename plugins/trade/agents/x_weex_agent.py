@@ -16,6 +16,8 @@ WEEX spot auth:
 
 from __future__ import annotations
 
+from paths import env_file
+
 import base64
 import hashlib
 import hmac
@@ -56,8 +58,6 @@ _BASE_ALIASES = ("BASE_URL", "SPOT_BASE", "SPOT_URL", "API_BASE")
 _USER_AGENT = "kam-trade-weex-agent/1.0"
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -86,10 +86,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_weex_env() -> Dict[str, Tuple[str, str, str]]:
     out: Dict[str, Tuple[str, str, str]] = {}
-    for k, v in os.environ.items():
-        if k.upper().startswith("WEEX_"):
-            out.setdefault(k.upper(), (k, str(v), "env"))
-    for k, v in _load_dotenv_values(_hermes_home() / ".env").items():
+    for k, v in _load_dotenv_values(env_file()).items():
         if k.upper().startswith("WEEX_"):
             out.setdefault(k.upper(), (k, str(v), "dotenv"))
     return out

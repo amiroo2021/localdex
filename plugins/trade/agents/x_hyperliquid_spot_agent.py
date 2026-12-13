@@ -7,11 +7,16 @@ through perpetual market discovery.
 """
 from __future__ import annotations
 
+from paths import (
+    journal_path,
+    safe_component,
+    validate_local_path,
+    atomic_write_text,
+)
+
 import hashlib
 import json
 import logging
-import os
-import re
 import secrets
 import time
 from decimal import Decimal, InvalidOperation
@@ -742,16 +747,23 @@ _RECONCILE_CLASSIFICATIONS = (
 # --------------------------------------------------------------------------
 # Durable record storage
 # --------------------------------------------------------------------------
+
 def _ladder_record_dir(account: str) -> Path:
-    """Return the durable-record directory for ``account``."""
-    base = Path(os.environ.get("HERMES_HOME") or "/root/.hermes") / "cache" / "tradespot" / _HL_SPOT_LADDER_DIRNAME
-    safe_account = re.sub(r"[^A-Za-z0-9_.-]", "_", account or "unknown") or "unknown"
-    return base / safe_account
+    """Return the validated account journal directory."""
+    safe_component(account)
+    return journal_path("hyperliquid_spot", account)
 
 
-def _ladder_record_path(account: str, execution_id: str) -> Path:
-    """Return the durable-record JSON path for ``account/execution_id``."""
-    return _ladder_record_dir(account) / f"{execution_id}.json"
+
+def _ladder_record_path(
+    account: str, execution_id: str
+) -> Path:
+    """Return the validated execution journal path."""
+    safe_component(execution_id)
+    return validate_local_path(
+        _ladder_record_dir(account)
+        / f"{execution_id}.json"
+    )
 
 
 def _json_safe(value: Any) -> Any:
@@ -765,15 +777,15 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _ladder_persist_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Write ``payload`` to ``path`` atomically (tmp + fsync + os.replace)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(_json_safe(payload), handle, sort_keys=True, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+
+def _ladder_persist_atomic(
+    path: Path, payload: Dict[str, Any]
+) -> None:
+    """Persist a private journal atomically; propagate failures."""
+    atomic_write_text(
+        path,
+        json.dumps(_json_safe(payload), sort_keys=True, indent=2),
+    )
 
 
 def _ladder_load_record(account: str, execution_id: str) -> Optional[Dict[str, Any]]:
@@ -1642,6 +1654,9 @@ def list_unresolved_ladders(account: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for path in sorted(base.glob("*.json")):
         try:
+            validate_local_path(path)
+            if not path.is_file():
+                continue
             with open(path, "r", encoding="utf-8") as handle:
                 record = json.load(handle)
         except Exception:  # noqa: BLE001

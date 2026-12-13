@@ -4,7 +4,7 @@ This module owns EVERYTHING Hyperliquid-specific:
 
 - Credential discovery (parses ``HYPERLIQUID_<ALIAS>_WALLET`` /
   ``HYPERLIQUID_<ALIAS>_SECRET`` environment variables, including from
-  ``~/.hermes/.env``).
+  ``the installation .env file``).
 - Authentication material handling (wallet address used as the public
   identifier for read-only ``/info`` calls; private key is never
   transmitted to the API for balance queries).
@@ -25,6 +25,8 @@ module's responsibility.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import json
@@ -104,9 +106,6 @@ _WALLET_HEX_PATTERN = re.compile(r"^0x[a-fA-F0-9]{40}$")
 # Credential discovery — only legitimate place that reads HYPERLIQUID_* vars.
 # ---------------------------------------------------------------------------
 
-def _hermes_home() -> Path:
-    """Return the Hermes home directory (~/.hermes by default)."""
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -140,14 +139,8 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _read_env(name: str) -> str:
-    """Read an environment variable, falling back to ~/.hermes/.env.
-
-    Returns the trimmed value, or empty string if absent.
-    """
-    live = os.environ.get(name, "").strip()
-    if live:
-        return live
-    dotenv = _load_dotenv_values(_hermes_home() / ".env").get(name, "").strip()
+    """Read configuration from the installation-local .env file only."""
+    dotenv = _load_dotenv_values(env_file()).get(name, "").strip()
     return dotenv
 
 
@@ -162,13 +155,9 @@ def _discover_accounts() -> List[str]:
     NOTE: This function never returns the wallet address or secret
     value. Only the alias.
     """
-    # Build a combined view of all HYPERLIQUID_* env vars from both
-    # the live environment and the dotenv file.
+    # Discover accounts from the local .env file.
     env_values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith("HYPERLIQUID_"):
-            env_values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith("HYPERLIQUID_"):
             env_values.setdefault(key, (value or "").strip())
 

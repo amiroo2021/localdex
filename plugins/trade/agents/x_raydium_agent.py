@@ -7,7 +7,7 @@ to the exchange module so TradeDesk and the Telegram wizard remain fully
 exchange-agnostic.
 
 Configured accounts are discovered from either the live environment or
-~/.hermes/.env using complete credential triples:
+the installation .env file using complete credential triples:
 
 - RAYDIUM_<ACCOUNT>_ACCOUNT_ID
 - RAYDIUM_<ACCOUNT>_API_KEY
@@ -15,6 +15,8 @@ Configured accounts are discovered from either the live environment or
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import base64
@@ -61,8 +63,6 @@ _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BASE58_INDEX = {ch: index for index, ch in enumerate(_BASE58_ALPHABET)}
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -91,10 +91,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_env(prefix: str) -> Dict[str, str]:
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith(prefix):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith(prefix):
             values.setdefault(key, (value or "").strip())
     return values

@@ -1,6 +1,6 @@
 """Aster exchange agent for KAM /trade.
 
-Credentials (``$HERMES_HOME/.env`` / environment):
+Credentials (``the installation .env file`` / environment):
   ``ASTER_<ALIAS>_APIPRIVATE`` + ``ASTER_<ALIAS>_WALLET``
 
 ``APIPRIVATE`` is the Aster API/agent wallet private key used for EIP-712
@@ -12,6 +12,8 @@ Mutating operations are intentionally not advertised.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 
 import json
 import logging
@@ -69,8 +71,6 @@ _last_second = 0
 _nonce_suffix = 0
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -99,10 +99,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_aster_env() -> Dict[str, Tuple[str, str, str]]:
     out: Dict[str, Tuple[str, str, str]] = {}
-    for key, value in os.environ.items():
-        if key.upper().startswith("ASTER_"):
-            out.setdefault(key.upper(), (key, str(value), "env"))
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.upper().startswith("ASTER_"):
             out.setdefault(key.upper(), (key, str(value), "dotenv"))
     return out

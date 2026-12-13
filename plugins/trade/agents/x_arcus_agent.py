@@ -6,7 +6,7 @@ remain fully exchange-agnostic: all Arcus env names, REST routes, signing,
 and response parsing live in this module.
 
 Configured accounts are discovered from either the live environment or
-~/.hermes/.env using the existing Arcus convention observed in this install:
+the installation .env file using the existing Arcus convention observed in this install:
 
 - ARCUS_<ACCOUNT>_WALLET
 - ARCUS_<ACCOUNT>_APISIGNINGKEY
@@ -20,6 +20,8 @@ Optional fields supported for flexibility:
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import hashlib
@@ -218,8 +220,6 @@ class _ArcusWriteGate:
 _ARCUS_WRITE_GATE = _ArcusWriteGate(ARCUS_POST_MIN_INTERVAL_SECONDS)
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -248,10 +248,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_env(prefix: str) -> Dict[str, str]:
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith(prefix):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith(prefix):
             values.setdefault(key, (value or "").strip())
     return values
@@ -1147,7 +1144,7 @@ def _resolve_market(symbol: str) -> Dict[str, Any]:
 
 
 def _market_cache_credentials() -> Dict[str, Any]:
-    credentials = _lookup_credentials(os.environ.get("HERMES_ARCUS_DEFAULT_ACCOUNT", ""))
+    credentials = _lookup_credentials(_load_dotenv_values(env_file()).get("HERMES_ARCUS_DEFAULT_ACCOUNT", ""))
     if credentials is None:
         accounts = _discover_accounts()
         if not accounts:
@@ -1381,7 +1378,7 @@ def _new_order(request: Dict[str, Any]) -> CanonicalResponse:
     except RuntimeError as exc:
         message = str(exc)
         if message.startswith(_ARCUS_PRIVATE_KEY_MISSING_CODE):
-            return make_failure(operation="new_order", exchange=name, account=account, code="ARCUS_KEY_MISSING", message="Arcus private key is not configured. Set ARCUS_<ACCOUNT>_PRIVATE_KEY in ~/.hermes/.env.")
+            return make_failure(operation="new_order", exchange=name, account=account, code="ARCUS_KEY_MISSING", message="Arcus private key is not configured. Set ARCUS_<ACCOUNT>_PRIVATE_KEY in the installation .env file.")
         return make_failure(operation="new_order", exchange=name, account=account, code="ORDER_SUBMISSION_FAILED", message=sanitize_error_message(message))
     except Exception as exc:
         return make_failure(operation="new_order", exchange=name, account=account, code="ORDER_SUBMISSION_FAILED", message=sanitize_error_message(str(exc)))
@@ -3142,7 +3139,7 @@ def _cancel_order_group(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation="cancel_order_group", exchange=name, account=credentials["account"], code="VERIFICATION_FAILED", message="Cancellation could not be verified.", cancel_group=cancel_group)
     except Exception as exc:
         if isinstance(exc, RuntimeError) and str(exc).startswith(_ARCUS_PRIVATE_KEY_MISSING_CODE):
-            return make_failure(operation="cancel_order_group", exchange=name, account=account, code="ARCUS_KEY_MISSING", message="Arcus private key is not configured. Set ARCUS_<ACCOUNT>_PRIVATE_KEY in ~/.hermes/.env.")
+            return make_failure(operation="cancel_order_group", exchange=name, account=account, code="ARCUS_KEY_MISSING", message="Arcus private key is not configured. Set ARCUS_<ACCOUNT>_PRIVATE_KEY in the installation .env file.")
         return make_failure(operation="cancel_order_group", exchange=name, account=account, code="CANCEL_FAILED", message=sanitize_error_message(str(exc)))
 
 

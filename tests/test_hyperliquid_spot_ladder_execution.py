@@ -1,3 +1,5 @@
+
+import paths
 from decimal import Decimal as D
 from unittest.mock import Mock
 
@@ -21,7 +23,7 @@ from test_hyperliquid_spot_ladder_integration import make_plan
 def test_complete_execution(
     monkeypatch, tmp_path, distribution, side, allocation
 ):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(paths, "installation_root", lambda: tmp_path)
 
     plan, market = make_plan(
         distribution,
@@ -184,7 +186,7 @@ def test_execution_failure(
     monkeypatch, tmp_path, scenario,
     accepted, rejected, unknown, not_attempted
 ):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(paths, "installation_root", lambda: tmp_path)
 
     plan, market = make_plan(
         "half_gaussian",

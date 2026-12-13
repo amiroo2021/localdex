@@ -6,7 +6,7 @@ Current scope (Phase 1 — read-only):
 - Credential discovery from ``APEX_<ALIAS>_ACCOUNTID``,
   ``APEX_<ALIAS>_APIKEY``, ``APEX_<ALIAS>_APIKEYSECRET``,
   ``APEX_<ALIAS>_APIKEYPASSPHRASE``, ``APEX_<ALIAS>_SEEDS``, and
-  ``APEX_<ALIAS>_L2KEY`` in the live environment or ``$HERMES_HOME/.env``.
+  ``APEX_<ALIAS>_L2KEY`` in the live environment or ``the installation .env file``.
 - Read-only portfolio retrieval through Apex's documented REST endpoints.
 - Canonical conversion into the exchange-agnostic TradeDesk / wizard contract.
 - TP/SL enrichment via Apex's history-orders-v3 endpoint (active position-level
@@ -25,6 +25,8 @@ parse ``APEX_*`` environment variables or Apex-native payloads.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import logging
@@ -1515,33 +1517,23 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
 
 
 def _combined_casefold_env() -> Dict[str, Tuple[str, str, str]]:
-    """Return ``{upper-key: (actual-key, value, source)}`` across os.environ
-    and ``$HERMES_HOME/.env``.
-
-    The apexomni SDK and the rest of the wizard both rely on case-insensitive
-    environment lookups, so we mimic that here. We do NOT parse secrets —
-    only key names — when we hand back ``actual_key`` for downstream callers.
-    """
+    """Read configuration from the installation-local .env file only."""
     out: Dict[str, Tuple[str, str, str]] = {}
-    for k, v in os.environ.items():
-        out.setdefault(k.upper(), (k, v, "env"))
-    hermes_home = os.environ.get("HERMES_HOME", "").strip()
-    if hermes_home:
-        env_path = os.path.join(hermes_home, ".env")
-        if os.path.isfile(env_path):
-            try:
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        key, _, value = line.partition("=")
-                        key = key.strip()
-                        value = value.strip().strip('"').strip("'")
-                        if key:
-                            out.setdefault(key.upper(), (key, value, "dotenv"))
-            except OSError:
-                pass
+    env_path = env_file()
+    if os.path.isfile(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+                    if key:
+                        out.setdefault(key.upper(), (key, value, "dotenv"))
+        except OSError:
+            pass
     return out
 
 
@@ -1570,7 +1562,7 @@ def _discover_accounts() -> List[str]:
     """Discover Apex Omni accounts that have all six required env vars set.
 
     Mirrors the same env-merging pattern the other agents use so that an
-    Apex account configured in ``$HERMES_HOME/.env`` is visible to the
+    Apex account configured in ``the installation .env file`` is visible to the
     wizard even if it's not in the live process environment.
     """
     env = _combined_casefold_env()

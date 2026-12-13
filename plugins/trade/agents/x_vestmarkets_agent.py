@@ -7,7 +7,7 @@ Current scope (Phase 2 — read-only):
 - Credential discovery from ``VEST_<ALIAS>_PUBLIC_KEY``,
   ``VEST_<ALIAS>_API_KEY``, ``VEST_<ALIAS>_SIGN_PRIVATE_KEY``, and
   ``VEST_<ALIAS>_ACCOUNT_GROUP`` (live ``os.environ`` wins, then
-  ``$HERMES_HOME/.env``), matching the convention used by every other
+  ``the installation .env file``), matching the convention used by every other
   KAM exchange agent. An account is "complete" (and therefore surfaced
   to the wizard) iff ALL FOUR fields are present and non-empty.
 
@@ -64,6 +64,8 @@ in this module.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 
 import json
 import logging
@@ -223,9 +225,6 @@ BROWSER_USER_AGENT = (
 # ---------------------------------------------------------------------------
 
 
-def _hermes_home() -> Path:
-    """Return the Hermes home directory (``~/.hermes`` by default)."""
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -259,27 +258,17 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _combined_vest_env() -> Dict[str, str]:
-    """Return ``{key: value}`` for all ``VEST_*`` variables, merging
-    ``os.environ`` and ``$HERMES_HOME/.env``.
-
-    Live env always wins (``setdefault`` semantics).
-    """
+    """Read configuration from the installation-local .env file only."""
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith("VEST_"):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith("VEST_"):
             values.setdefault(key, (value or "").strip())
     return values
 
 
 def _read_env(name_: str) -> str:
-    """Read a single env var, falling back to ``~/.hermes/.env``."""
-    live = os.environ.get(name_, "").strip()
-    if live:
-        return live
-    return _load_dotenv_values(_hermes_home() / ".env").get(name_, "").strip()
+    """Read configuration from the installation-local .env file only."""
+    return _load_dotenv_values(env_file()).get(name_, "").strip()
 
 
 # ---------------------------------------------------------------------------

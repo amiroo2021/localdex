@@ -33,6 +33,8 @@ framings.
 
 from __future__ import annotations
 
+from paths import env_file
+
 import json
 import logging
 import os
@@ -238,8 +240,6 @@ _AGENT_PUBLIC_KEY_SUFFIXES = ("AGENT_PUBLIC_KEY", "AGENT_PUBKEY", "SIGNER", "SIG
 _SIGNATURE_DOMAIN_SUFFIXES = ("SIGNATURE_DOMAIN", "DOMAIN", "NETWORK")
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -267,12 +267,9 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _combined_bulk_env() -> Dict[str, Tuple[str, str, str]]:
-    """Return BULK_* env values, preferring process env over ~/.hermes/.env."""
+    """Read configuration from the installation-local .env file only."""
     out: Dict[str, Tuple[str, str, str]] = {}
-    for key, value in os.environ.items():
-        if key.upper().startswith("BULK_"):
-            out.setdefault(key.upper(), (key, str(value), "env"))
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.upper().startswith("BULK_"):
             out.setdefault(key.upper(), (key, str(value), "dotenv"))
     return out

@@ -5,7 +5,7 @@ This module owns Rise-specific behavior for the /trade stack.
 Current scope:
 - Credential discovery from ``RISE_<ALIAS>_WALLET`` and
   ``RISE_<ALIAS>_APISIGNERPRIVATE`` in the live environment or
-  ``$HERMES_HOME/.env``.
+  ``the installation .env file``.
 - Read-only portfolio retrieval through Rise's documented REST endpoints.
 - Canonical conversion into the exchange-agnostic TradeDesk / wizard contract.
 - Limit-order submission for the generic New Order flow.
@@ -15,6 +15,8 @@ parse ``RISE_*`` environment variables or Rise-native payloads.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import base64
@@ -129,8 +131,6 @@ class _RiseHTTPError(RuntimeError):
         super().__init__(f"HTTP {status} on {path}: {body[:200]}")
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -158,18 +158,12 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _read_env(name: str) -> str:
-    live = os.environ.get(name, "").strip()
-    if live:
-        return live
-    return _load_dotenv_values(_hermes_home() / ".env").get(name, "").strip()
+    return _load_dotenv_values(env_file()).get(name, "").strip()
 
 
 def _discover_accounts() -> List[str]:
     env_values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith("RISE_"):
-            env_values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith("RISE_"):
             env_values.setdefault(key, (value or "").strip())
 

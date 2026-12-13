@@ -9,6 +9,8 @@ Windows EA installs are not modified here. Routing requires GET_ACCOUNT.login.
 
 from __future__ import annotations
 
+from paths import env_file
+
 import asyncio
 import logging
 import os
@@ -82,8 +84,6 @@ _WRITE_OPS = frozenset({
 })
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -111,14 +111,10 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _combined_mt5_env() -> Dict[str, str]:
-    """Live env wins; .env fills gaps. Keys stored with original casing."""
+    """Read configuration from the installation-local .env file only."""
     values: Dict[str, str] = {}
     lower_index: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.upper().startswith("MT5_"):
-            values[key] = (value or "").strip()
-            lower_index[key.upper()] = key
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if not key.upper().startswith("MT5_"):
             continue
         if key.upper() in lower_index:

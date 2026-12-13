@@ -2,6 +2,7 @@ from decimal import Decimal as D
 from unittest.mock import Mock
 
 import pytest
+import paths
 
 from plugins.trade.agents import x_azverse_agent as az
 
@@ -285,7 +286,7 @@ def workflow(monkeypatch, tmp_path, clock):
     )
 
     monkeypatch.setattr(
-        az, "_hermes_home", lambda: tmp_path
+        paths, "installation_root", lambda: tmp_path
     )
 
     monkeypatch.setattr(
@@ -306,7 +307,7 @@ def workflow(monkeypatch, tmp_path, clock):
         assert path == az.ORDER_CREATE_PATH
 
         journals = list(
-            (tmp_path / "azverse_journal").glob("*.json")
+            (tmp_path / "journals" / "azverse").glob("*.json")
         )
 
         assert len(journals) == 1

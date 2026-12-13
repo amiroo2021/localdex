@@ -5,7 +5,7 @@ This module owns EVERYTHING Ondo Perps-specific for the /trade stack.
 Current scope (Phase 1 — read-only):
 
 - Credential discovery from ``ONDOPERPS_<ALIAS>_APIKEY`` and
-  ``ONDOPERPS_<ALIAS>_APISECRET`` environment variables (live + ``~/.hermes/.env``),
+  ``ONDOPERPS_<ALIAS>_APISECRET`` environment variables (live + ``the installation .env file``),
   matching the convention used by every other KAM exchange agent. The
   documented Ondo prefixes (``ondoKeyId_`` / ``ondoApiSecret_``) are
   required — accounts without both prefixes are treated as not yet
@@ -37,6 +37,8 @@ response parsing, symbol translation — lives in this module.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import hashlib
@@ -227,9 +229,6 @@ RESTING_ORDER_STATUSES = frozenset({"open", "pending", "untriggered"})
 # ---------------------------------------------------------------------------
 
 
-def _hermes_home() -> Path:
-    """Return the Hermes home directory (``~/.hermes`` by default)."""
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -263,27 +262,17 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _combined_ondoperps_env() -> Dict[str, str]:
-    """Return ``{key: value}`` for all ``ONDOPERPS_*`` variables, merging
-    ``os.environ`` and ``$HERMES_HOME/.env``.
-
-    Live env always wins (``setdefault`` semantics).
-    """
+    """Read configuration from the installation-local .env file only."""
     values: Dict[str, str] = {}
-    for key, value in os.environ.items():
-        if key.startswith("ONDOPERPS_"):
-            values[key] = (value or "").strip()
-    for key, value in _load_dotenv_values(_hermes_home() / ".env").items():
+    for key, value in _load_dotenv_values(env_file()).items():
         if key.startswith("ONDOPERPS_"):
             values.setdefault(key, (value or "").strip())
     return values
 
 
 def _read_env(name: str) -> str:
-    """Read a single env var, falling back to ~/.hermes/.env."""
-    live = os.environ.get(name, "").strip()
-    if live:
-        return live
-    return _load_dotenv_values(_hermes_home() / ".env").get(name, "").strip()
+    """Read configuration from the installation-local .env file only."""
+    return _load_dotenv_values(env_file()).get(name, "").strip()
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,13 @@ signatures.
 
 from __future__ import annotations
 
+from paths import (
+    journal_path,
+    safe_component,
+    private_directory,
+    atomic_write_text,
+)
+
 import hashlib
 import json
 import os
@@ -127,49 +134,85 @@ def filter_new_live_orders(
 
 
 def signed_tx_dir() -> Path:
-    override = os.environ.get("AFTERMATH_SIGNED_TX_DIR")
-    if override:
-        path = Path(override)
-    else:
-        home = os.environ.get("HERMES_HOME") or "/root/.hermes"
-        path = Path(home) / "cache" / "aftermath" / "signed-tx"
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-    return path
+    """Return the private signed-transaction directory."""
+    return private_directory(
+        journal_path("aftermath", "signed-tx")
+    )
 
 
-def persist_signed_transaction(record: Mapping[str, Any]) -> Path:
-    """Write signed bytes with 0600 perms. Caller must not log the path contents."""
-    digest = str(record.get("transaction_digest") or "").strip()
-    execution_id = str(record.get("execution_id") or "unscoped").strip() or "unscoped"
+def _signed_transaction_path(
+    execution_id: str,
+    transaction_digest: str,
+) -> Path:
+    """Validate identifiers without silently renaming them."""
+    safe_component(execution_id)
+    safe_component(transaction_digest)
+
+    return journal_path(
+        "aftermath",
+        "signed-tx",
+        execution_id,
+        f"{transaction_digest}.json",
+    )
+
+
+def persist_signed_transaction(
+    record: Mapping[str, Any],
+) -> Path:
+    """Atomically persist signed bytes in a private file."""
+    digest = str(
+        record.get("transaction_digest") or ""
+    ).strip()
+
+    execution_id = str(
+        record.get("execution_id") or "unscoped"
+    ).strip() or "unscoped"
+
     if not digest:
-        raise ValueError("transaction_digest is required to persist a signed transaction")
-    folder = signed_tx_dir() / re.sub(r"[^a-zA-Z0-9._-]", "_", execution_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    os.chmod(folder, 0o700)
-    path = folder / f"{re.sub(r'[^a-zA-Z0-9._-]', '_', digest)}.json"
+        raise ValueError(
+            "transaction_digest is required to persist a signed transaction"
+        )
+
+    path = _signed_transaction_path(
+        execution_id, digest
+    )
+
     payload = dict(record)
-    payload["utc_timestamp"] = datetime.now(timezone.utc).isoformat()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-    os.chmod(path, 0o600)
+    payload["utc_timestamp"] = (
+        datetime.now(timezone.utc).isoformat()
+    )
+
+    atomic_write_text(
+        path,
+        json.dumps(
+            payload,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ),
+    )
+
     return path
 
 
-def load_signed_transaction(execution_id: str, transaction_digest: str) -> Optional[Dict[str, Any]]:
-    folder = signed_tx_dir() / re.sub(r"[^a-zA-Z0-9._-]", "_", execution_id)
-    path = folder / f"{re.sub(r'[^a-zA-Z0-9._-]', '_', transaction_digest)}.json"
+def load_signed_transaction(
+    execution_id: str,
+    transaction_digest: str,
+) -> Optional[Dict[str, Any]]:
+    """Read a validated signed-transaction artifact."""
+    path = _signed_transaction_path(
+        execution_id, transaction_digest
+    )
+
     if not path.is_file():
         return None
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(
+            path.read_text(encoding="utf-8")
+        )
     except Exception:
         return None
+
     return data if isinstance(data, dict) else None
 
 

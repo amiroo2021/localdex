@@ -6,7 +6,7 @@ Current scope (Phase 1 — balance only):
 
 - Credential discovery from ``HIBACHI_<ALIAS>_ACCOUNTID``,
   ``HIBACHI_<ALIAS>_APIKEY``, and ``HIBACHI_<ALIAS>_PRIVATEKEY`` in
-  the live environment or ``$HERMES_HOME/.env``. Account aliases are
+  the live environment or ``the installation .env file``. Account aliases are
   case-insensitive at the env-var level; the canonical alias surfaced
   to the wizard is the lowercased form, matching every other KAM
   exchange agent.
@@ -58,6 +58,8 @@ lives in this module.
 """
 
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import hashlib
@@ -200,9 +202,6 @@ _SENSITIVE_KEYS: Tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
-def _hermes_home() -> Path:
-    """Return the Hermes home directory (``~/.hermes`` by default)."""
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -236,35 +235,23 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 
 def _combined_hibachi_env() -> Dict[str, Tuple[str, str, str]]:
-    """Return ``{upper_key: (actual_key, value, source)}`` for all
-    ``HIBACHI_*`` variables, merging ``os.environ`` and ``$HERMES_HOME/.env``.
-
-    Discovery is case-insensitive — the agent matches on the upper-cased
-    key but preserves the original key for diagnostic purposes. ``dotenv``
-    entries are never allowed to override live env (we ``setdefault``)
-    so the live environment always wins, matching the rest of KAM.
-    """
+    """Read configuration from the installation-local .env file only."""
     out: Dict[str, Tuple[str, str, str]] = {}
-    for k, v in os.environ.items():
-        if k.startswith("HIBACHI_"):
-            out.setdefault(k.upper(), (k, v, "env"))
-    hermes_home = os.environ.get("HERMES_HOME", "").strip()
-    if hermes_home:
-        env_path = os.path.join(hermes_home, ".env")
-        if os.path.isfile(env_path):
-            try:
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        key, _, value = line.partition("=")
-                        key = key.strip()
-                        value = value.strip().strip('"').strip("'")
-                        if key.upper().startswith("HIBACHI_"):
-                            out.setdefault(key.upper(), (key, value, "dotenv"))
-            except OSError:
-                pass
+    env_path = env_file()
+    if os.path.isfile(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+                    if key.upper().startswith("HIBACHI_"):
+                        out.setdefault(key.upper(), (key, value, "dotenv"))
+        except OSError:
+            pass
     return out
 
 
@@ -294,7 +281,7 @@ def _discover_accounts() -> List[str]:
     Aliases are returned in sorted, lower-cased form.
 
     Mirrors the same env-merging pattern the other KAM agents use so
-    that a Hibachi account configured in ``$HERMES_HOME/.env`` is
+    that a Hibachi account configured in ``the installation .env file`` is
     visible to the wizard even if it is not in the live process
     environment.
     """

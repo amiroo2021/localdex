@@ -32,8 +32,6 @@ from .canonical import make_failure, make_success
 _WALLET_HEX_PATTERN = re.compile(r"^0x[a-fA-F0-9]{40}$")
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -541,107 +539,26 @@ def fetch_rise(symbol: str, tf: str, limit: int = 300, *, api_base: str = "https
 
 
 # ---------------------------------------------------------------------------
-# Perpl
-# ---------------------------------------------------------------------------
-
-def fetch_perpl(symbol: str, tf: str, limit: int = 300, *, account: str = "") -> List[Dict[str, Any]]:
-    sec = _TF_SECONDS.get(tf)
-    if not sec:
-        raise ValueError("UNSUPPORTED_TIMEFRAME")
-    if not account:
-        raise RuntimeError("CANDLES_UNAVAILABLE: Perpl account is required for candle access")
-    from .agents import x_perpl_agent as perpl  # local import to avoid cycle
-
-    creds = perpl._credentials(account)
-    if not creds:
-        raise RuntimeError(f"CANDLES_UNAVAILABLE: Unknown Perpl account {account!r}")
-    markets = perpl._markets_index(str(creds["api_url"]))
-    matched = perpl._match_market(symbol, markets)
-    if matched is None:
-        raise RuntimeError(f"CANDLES_UNAVAILABLE: Perpl market not found for {symbol!r}")
-    mid = int(matched["id"])
-    price_decimals = int(matched.get("price_decimals") or 0)
-    price_scale = float(10 ** max(price_decimals, 0)) if price_decimals >= 0 else 1.0
-
-    # Keep each authenticated request within a smaller window; Perpl rejects
-    # oversized range requests with HTTP 400 on some markets.
-    target_1m = max(limit * max(sec // 60, 1) + 50, 100)
-    max_chunk_1m = 250
-    max_pages = 8
-    candles_by_time: Dict[int, Dict[str, Any]] = {}
-    remaining = target_1m
-    to_ms = int(time.time() * 1000)
-    for _page in range(max_pages):
-        chunk_1m = min(max_chunk_1m, remaining)
-        from_ms = to_ms - chunk_1m * 60_000
-        path = f"/v1/market-data/{mid}/candles/60/{from_ms}-{to_ms}"
-        status, data, body = perpl._signed_request(creds, "GET", path, timeout=30.0)
-        if status != 200 or not isinstance(data, dict):
-            detail = ""
-            if isinstance(data, dict):
-                detail = str(data.get('message') or data.get('error') or data)
-            elif isinstance(body, str):
-                detail = body[:200]
-            raise RuntimeError(f"CANDLES_UNAVAILABLE: Perpl candles request failed HTTP {status}{': ' + detail if detail else ''}")
-        rows = data.get("d") or []
-        if not isinstance(rows, list) or not rows:
-            if candles_by_time:
-                break
-            raise RuntimeError(f"CANDLES_UNAVAILABLE: Empty Perpl candles for {symbol}")
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            try:
-                o_raw = row.get("o") or row.get("open")
-                h_raw = row.get("h") or row.get("high")
-                l_raw = row.get("l") or row.get("low")
-                c_raw = row.get("c") or row.get("close")
-                candle = normalize_candle(
-                    row.get("t") or row.get("time") or row.get("startedAt"),
-                    _scaled_float(o_raw, price_scale),
-                    _scaled_float(h_raw, price_scale),
-                    _scaled_float(l_raw, price_scale),
-                    _scaled_float(c_raw, price_scale),
-                    row.get("v") or row.get("volume") or 0,
-                )
-            except Exception:
-                continue
-            candles_by_time[candle["time"]] = candle
-        oldest = min(candles_by_time) if candles_by_time else None
-        if oldest is None or oldest <= from_ms:
-            break
-        remaining = max(0, remaining - chunk_1m)
-        to_ms = from_ms
-        if remaining <= 0:
-            break
-    out = sorted(candles_by_time.values(), key=lambda c: c["time"])
-    if not out:
-        raise RuntimeError(f"CANDLES_UNAVAILABLE: Perpl returned no usable candles for {symbol}")
-    base = finalize_candles(out, max(limit * max(sec // 60, 1) * 2, limit * 2, 120))
-    return finalize_candles(base, limit) if sec <= 60 else _resample_1m(base, sec, limit)
-
-
-# ---------------------------------------------------------------------------
-# Previously verified adapters (delegates to WebTrade marketdata helpers)
+# Previously verified adapters (delegates to shared marketdata helpers)
 # ---------------------------------------------------------------------------
 
 def fetch_phemex(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_phemex_candles(symbol, tf, limit=limit)
 
 
 def fetch_mexc(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_mexc_candles(symbol, tf, limit=limit)
 
 
 def fetch_raydium(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_raydium_candles(symbol, tf, limit=limit)
 
 
 def fetch_arcus(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_arcus_candles(symbol, tf, limit=limit)
 
 
@@ -797,17 +714,17 @@ def fetch_nado(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
 
 
 def fetch_hyperliquid(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_hyperliquid_candles(symbol, tf, limit=limit)
 
 
 def fetch_binance(symbol: str, tf: str, limit: int = 300, *, market: str = "spot") -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_binance_candles(symbol, tf, limit=limit, market=market)
 
 
 def fetch_ondoperps(symbol: str, tf: str, limit: int = 300) -> List[Dict[str, Any]]:
-    from plugins.trade.webtrade import marketdata as md
+    from plugins.trade import marketdata as md
     return md.fetch_ondoperps_candles(symbol, tf, limit=limit)
 
 
@@ -1095,7 +1012,6 @@ FETCHERS: Dict[str, Callable[..., List[Dict[str, Any]]]] = {
     "raydium": fetch_raydium,
     "arcus": fetch_arcus,
     "rise": fetch_rise,
-    "perpl": fetch_perpl,
     "pacifica": fetch_pacifica,
     "nado": fetch_nado,
     "apex": fetch_apex,
@@ -1107,10 +1023,6 @@ FETCHERS: Dict[str, Callable[..., List[Dict[str, Any]]]] = {
 }
 
 UNSUPPORTED_NATIVE_CANDLES: Dict[str, str] = {
-    "perpl": (
-        "Public REST hosts api.perpl.xyz (DNS NXDOMAIN), app.perpl.xyz (SPA HTML), perpl.xyz (marketing page). "
-        "Authenticated SDK path exposes /v1/market-data/{id}/candles/{sec}/{from}-{to}, but the public REST surface is not reachable for candle data."
-    ),
     "nado": (
         "Gateway /v1/query type=candlesticks (or any historical aggregate variant) rejects with 'unknown variant'. No public OHLCV endpoint found on gateway/indexer."
     ),
@@ -1189,8 +1101,6 @@ def fetch_for_exchange(exchange: str, symbol: str, tf: str, limit: int = 300, *,
     if ex == "binance":
         market = "futures" if str(account).lower() in {"futures", "future", "perp", "perps"} else "spot"
         rows = fn(symbol, tf, limit=limit, market=market)
-    elif ex == "perpl":
-        rows = fn(symbol, tf, limit=limit, account=account)
     else:
         rows = fn(symbol, tf, limit=limit)
     # Generic upstream-error guard: if a fetcher returned a non-list

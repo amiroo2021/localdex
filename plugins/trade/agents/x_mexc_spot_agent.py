@@ -11,6 +11,14 @@ Ladder, MARKET, and exchange-wide cancel-all remain disabled.
 
 from __future__ import annotations
 
+from paths import (
+    env_file,
+    journal_path,
+    safe_component,
+    validate_local_path,
+    atomic_write_text,
+)
+
 import hashlib
 import hmac
 import json
@@ -18,7 +26,6 @@ import logging
 import os
 import re
 import secrets
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -82,8 +89,6 @@ _MARKET_CACHE_TTL = 300.0
 # ---------------------------------------------------------------------------
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
@@ -112,10 +117,7 @@ def _load_dotenv_values(path: Path) -> Dict[str, str]:
 
 def _combined_mexc_env() -> Dict[str, Tuple[str, str, str]]:
     out: Dict[str, Tuple[str, str, str]] = {}
-    for k, v in os.environ.items():
-        if k.upper().startswith("MEXC_"):
-            out.setdefault(k.upper(), (k, str(v), "env"))
-    for k, v in _load_dotenv_values(_hermes_home() / ".env").items():
+    for k, v in _load_dotenv_values(env_file()).items():
         if k.upper().startswith("MEXC_"):
             out.setdefault(k.upper(), (k, str(v), "dotenv"))
     return out
@@ -1038,17 +1040,23 @@ def _ladder_new_client_order_id(execution_id: str, child_index: int) -> str:
     return cid
 
 
+
 def _ladder_record_dir(account: str) -> Path:
-    """Return the durable-record directory for ``account``."""
-    base = Path(os.environ.get("HERMES_HOME") or "/root/.hermes") / "cache" / "tradespot" / "mexc-spot"
-    # Sanitize the account alias to keep it filesystem-safe.
-    safe_account = re.sub(r"[^A-Za-z0-9_.-]", "_", account or "unknown") or "unknown"
-    return base / safe_account
+    """Return the validated account journal directory."""
+    safe_component(account)
+    return journal_path("mexc_spot", account)
 
 
-def _ladder_record_path(account: str, execution_id: str) -> Path:
-    """Return the atomic-record JSON path for ``account/execution_id``."""
-    return _ladder_record_dir(account) / f"{execution_id}.json"
+
+def _ladder_record_path(
+    account: str, execution_id: str
+) -> Path:
+    """Return the validated execution journal path."""
+    safe_component(execution_id)
+    return validate_local_path(
+        _ladder_record_dir(account)
+        / f"{execution_id}.json"
+    )
 
 
 def _json_safe(value: Any) -> Any:
@@ -1064,38 +1072,15 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _ladder_persist_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Write ``payload`` to ``path`` atomically (tmp + fsync + os.replace).
 
-    Never raises. Any error during the write is captured in the parent
-    function's error log; we never crash the ladder pipeline on a
-    persistence failure.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
+def _ladder_persist_atomic(
+    path: Path, payload: Dict[str, Any]
+) -> None:
+    """Persist a private journal atomically; propagate failures."""
+    atomic_write_text(
+        path,
+        json.dumps(payload, sort_keys=True, ensure_ascii=False),
     )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, sort_keys=True, ensure_ascii=False)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:  # noqa: BLE001
-                # Some filesystems (e.g. tmpfs on some kernels) do not
-                # support fsync. The atomic rename still gives us
-                # crash-consistency at the inode level.
-                pass
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-        except Exception:  # noqa: BLE001
-            pass
-        raise
 
 
 def _ladder_load_record(account: str, execution_id: str) -> Optional[Dict[str, Any]]:
@@ -1133,6 +1118,9 @@ def list_unresolved_ladders(account: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for path in sorted(base.glob("*.json")):
         try:
+            validate_local_path(path)
+            if not path.is_file():
+                continue
             with open(path, "r", encoding="utf-8") as f:
                 rec = json.load(f)
         except Exception:  # noqa: BLE001
@@ -2232,6 +2220,9 @@ def _cancel_preflight(account: str, request: Mapping[str, Any]) -> CanonicalResp
         base = _ladder_record_dir(account)
         for path in sorted(base.glob("*.json")) if base.exists() else []:
             try:
+                validate_local_path(path)
+                if not path.is_file():
+                    continue
                 with open(path, "r", encoding="utf-8") as f:
                     candidate = json.load(f)
             except Exception:  # noqa: BLE001

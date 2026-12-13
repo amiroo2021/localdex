@@ -1,7 +1,7 @@
 """EdgeX V2 exchange agent for the /trade wizard.
 
 Discovers complete ``EDGEX_<ACCOUNT>_ACCOUNTID/APIKEY/APISECRET/APIPASSPHRASE``
-credential groups from the live environment and ``$HERMES_HOME/.env``. The
+credential groups from the live environment and ``the installation .env file``. The
 optional ``SIGNERKEY`` is required for signed write operations
 (new order, ladder, cancel, set TP, set SL, close position); read-only
 menus (balance, positions, open orders) work without it.
@@ -12,6 +12,8 @@ no separate venv, no subprocess, no JSON/IPC plumbing. Compatibility
 was verified end-to-end with the shared-venv package set.
 """
 from __future__ import annotations
+
+from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
 import asyncio
@@ -98,17 +100,14 @@ _EDGEX_BATCH_SIZE_ERROR_TOKENS = (
 
 def _env() -> Dict[str, str]:
     values: Dict[str, str] = {}
-    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     try:
-        with open(os.path.join(home, ".env"), encoding="utf-8") as f:
+        with open(env_file(), encoding="utf-8") as f:
             for line in f:
                 m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
                 if m:
                     values[m.group(1).upper()] = m.group(2).strip().strip('"').strip("'")
     except OSError:
         pass
-    for key, value in os.environ.items():
-        values[key.upper()] = value
     return values
 
 

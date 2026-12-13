@@ -23,6 +23,8 @@ of an owner. Account IDs are resolved via
 
 from __future__ import annotations
 
+from paths import env_file
+
 import json
 import logging
 import os
@@ -120,8 +122,6 @@ _nonces: Dict[str, int] = {}
 # ---------------------------------------------------------------------------
 
 
-def _hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
 
 
 def _load_dotenv(path: Path) -> Dict[str, str]:
@@ -142,10 +142,7 @@ def _load_dotenv(path: Path) -> Dict[str, str]:
 
 
 def _env() -> Dict[str, str]:
-    values = _load_dotenv(_hermes_home() / ".env")
-    values.update(_load_dotenv(Path("/root/.hermes/.env")))
-    for key, value in os.environ.items():
-        values[key.upper()] = value
+    values = _load_dotenv(env_file())
     return values
 
 

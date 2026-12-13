@@ -56,7 +56,6 @@ ELIGIBLE_EXCHANGES: Dict[str, str] = {
     "mt5": "native modify_position(ticket, tp=) changes one field only",
     "nado": "cancels only the requested trigger kind, then re-places",
     "pacifica": "cancels the TP/SL child only and deliberately omits the other leg",
-    "perpl": "cancels the same-kind trigger oids only, then re-places",
     "raydium": "re-reads both legs and re-submits both, so neither is lost",
     "reya": "cancels the same-kind trigger order ids only, then re-places",
     "rise": "cancels the same-kind tpsl order id only, then re-places",
