@@ -1694,42 +1694,23 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
 # the user picked in the distribution step.
 PACIFICA_LADDER_DISTRIBUTION_UNIFORM = "uniform"
 PACIFICA_LADDER_DISTRIBUTION_HALF_GAUSSIAN = "half_gaussian"
+PACIFICA_LADDER_DISTRIBUTION_GAUSSIAN = "gaussian"
 PACIFICA_LADDER_VALID_DISTRIBUTIONS = {
     PACIFICA_LADDER_DISTRIBUTION_UNIFORM,
     PACIFICA_LADDER_DISTRIBUTION_HALF_GAUSSIAN,
+    PACIFICA_LADDER_DISTRIBUTION_GAUSSIAN,
 }
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    """Return per-child weights (sum ≈ 1.0) for the chosen distribution.
+def _ladder_distribution_weights(
+    order_count: int,
+    distribution: str,
+) -> List[Decimal]:
+    """Compatibility wrapper for shared distribution mathematics."""
+    from ..ladder_math import ladder_distribution_weights
 
-    Mirrors the helper in the other agents so the wizard's
-    "Smallest size near Start / Largest size near End" affordance
-    means the same thing on every exchange.
-
-      uniform       : flat 1/N
-      half_gaussian  : σ=1 truncated to z ∈ [0, 3]; index 0 is
-                       the smallest (z=3, exp(-4.5)), the last
-                       index is the largest (z=0, exp(0)=1).
-    """
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == PACIFICA_LADDER_DISTRIBUTION_UNIFORM:
-        return [Decimal("1")] * order_count
-    if distribution_key != PACIFICA_LADDER_DISTRIBUTION_HALF_GAUSSIAN:
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    import math as _math
-    span = Decimal(order_count - 1)
-    weights: List[Decimal] = []
-    for index in range(order_count):
-        # Index 0 is the smallest weight (z=3); last index is largest
-        # (z=0). Reverses the natural ascending z.
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = _math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
+    return ladder_distribution_weights(
+        order_count, distribution
+    )
 
 
 def _ladder_quantize_to_increment(value: Decimal, increment: Decimal) -> Decimal:
@@ -1754,34 +1735,21 @@ def _ladder_build_prices(
     order_count: int,
     price_increment: Decimal,
 ) -> List[Decimal]:
-    """Lay out ladder prices evenly between start/end, then snap to ticks.
+    """Build a range-preserving exchange tick grid."""
+    from ..ladder_math import build_ladder_prices
 
-    After tick-quantization, adjacent prices can collapse to the same
-    tick (the spread is too tight to express). We then enforce
-    monotonicity: ascending ladders never step backward, descending
-    ladders never step forward. This is the same approach the other
-    agents use.
-    """
     if order_count <= 0:
         return []
-    if order_count == 1:
-        return [_ladder_quantize_to_increment(
-            (start_price + end_price) / Decimal("2"),
-            price_increment,
-        )]
-    span = end_price - start_price
-    step = span / Decimal(order_count - 1)
-    raw_prices = [start_price + step * Decimal(index) for index in range(order_count)]
-    prices = [_ladder_quantize_to_increment(p, price_increment) for p in raw_prices]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
+
+    return build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=price_increment,
+        rounding="down",
+        single_order="midpoint",
+        allow_duplicate_prices=True,
+    )
 
 
 def _ladder_allocate_sizes(
@@ -1790,46 +1758,18 @@ def _ladder_allocate_sizes(
     size_increment: Decimal,
     distribution: str,
 ) -> Tuple[List[Decimal], Decimal]:
-    """Allocate ``total_volume`` across ``order_count`` children by weight.
+    """Compatibility wrapper for shared size allocation."""
+    from ..ladder_math import allocate_ladder_sizes
 
-    Each child's raw share is rounded DOWN to the nearest lot so the
-    total never exceeds the requested volume. The residual whole
-    units are then distributed to the children with the largest
-    fractional remainder (a stable, deterministic tiebreaker).
+    if not total_volume.is_finite() or total_volume <= 0:
+        raise ValueError("INVALID_TOTAL_VOLUME")
 
-    Returns ``(sizes, kept_total)``.
-    """
-    if size_increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    total_units = int(
-        (total_volume / size_increment).to_integral_value(rounding=ROUND_HALF_UP)
+    return allocate_ladder_sizes(
+        total_volume=total_volume,
+        order_count=order_count,
+        increment=size_increment,
+        distribution=distribution,
     )
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
-        raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        # Stable tiebreaker: largest remainder first, with -index as
-        # secondary key so earlier children get the leftover unit on
-        # ties. Same convention as the other agents.
-        order_indices = sorted(
-            range(order_count),
-            key=lambda index: (remainders[index], -index),
-            reverse=True,
-        )
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * size_increment for units in allocation]
-    return sizes, Decimal(total_units) * size_increment
 
 
 def _ladder_build_children(
@@ -1843,61 +1783,123 @@ def _ladder_build_children(
     end_price: Decimal,
     size_increment: Decimal,
     price_increment: Decimal,
+    min_qty: Optional[Decimal] = None,
+    min_notional: Optional[Decimal] = None,
 ) -> Tuple[List[Dict[str, Any]], Decimal, int, int]:
-    """Build the per-child ladder rows, snap to instrument precision,
-    drop sub-floor children, and return the kept list.
-
-    The size-allocation convention matches the other agents: the
-    Half-Gaussian allocator already produces sizes in ladder progression
-    order, from smallest at index 0 to largest at the final index. We
-    preserve that ordering for both SELL and BUY when pairing sizes with
-    the start→end price sequence, so the smallest child stays near
-    ``start_price`` and the largest stays near ``end_price``.
-
-    Children below the per-order $10 USD notional floor are dropped
-    WITHOUT redistribution. This matches the policy in every other
-    agent and keeps the user's volume budget honest: if the ladder is
-    too thin for the count, the user gets fewer orders but each
-    survivor is valid. The wizard then sees the omitted count and
-    status="partial" in the response.
-    """
-    if order_count <= 0:
-        return [], Decimal("0"), 0, 0
-    prices = _ladder_build_prices(start_price, end_price, order_count, price_increment)
-    if not prices:
-        return [], Decimal("0"), 0, 0
-    raw_sizes, kept_volume_total = _ladder_allocate_sizes(
-        total_volume=total_volume,
-        order_count=order_count,
-        size_increment=size_increment,
-        distribution=distribution,
+    """Build all requested children or reject the complete plan."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
     )
 
-    children: List[Dict[str, Any]] = []
-    omitted_below_minimum = 0
-    for index, price in enumerate(prices):
-        size = _ladder_floor_to_step(raw_sizes[index], size_increment)
-        if size <= 0:
-            omitted_below_minimum += 1
-            continue
-        if price * size < PACIFICA_LADDER_MIN_NOTIONAL_USD:
-            omitted_below_minimum += 1
-            continue
+    side = str(side or "").strip().lower()
+    distribution = str(distribution or "").strip().lower()
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if distribution not in PACIFICA_LADDER_VALID_DISTRIBUTIONS:
+        raise ValueError("UNSUPPORTED_DISTRIBUTION")
+
+    if (
+        isinstance(order_count, bool)
+        or not isinstance(order_count, int)
+        or order_count <= 0
+    ):
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (
+            total_volume,
+            start_price,
+            end_price,
+            size_increment,
+            price_increment,
+        )
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
+
+    if side == "buy" and end_price >= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    if side == "sell" and end_price <= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    if min_qty is not None and (
+        not min_qty.is_finite() or min_qty < 0
+    ):
+        raise ValueError("INVALID_MINIMUM_QUANTITY")
+
+    if min_notional is not None and (
+        not min_notional.is_finite() or min_notional < 0
+    ):
+        raise ValueError("INVALID_MINIMUM_NOTIONAL")
+
+    minimum_qty = max(
+        size_increment,
+        min_qty if min_qty is not None else size_increment,
+    )
+
+    minimum_notional = max(
+        PACIFICA_LADDER_MIN_NOTIONAL_USD,
+        min_notional if min_notional is not None else Decimal("0"),
+    )
+
+    prices = _ladder_build_prices(
+        start_price,
+        end_price,
+        order_count,
+        price_increment,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=size_increment,
+        distribution=distribution,
+        min_qty=minimum_qty,
+        min_notional=minimum_notional,
+    )
+
+    if (
+        len(prices) != order_count
+        or len(sizes) != order_count
+    ):
+        raise ValueError("LADDER_ORDER_COUNT_MISMATCH")
+
+    children = []
+
+    for price, size in zip(prices, sizes):
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=price_increment,
+            size_increment=size_increment,
+            min_qty=minimum_qty,
+            min_notional=minimum_notional,
+        )
+
+        if error:
+            raise ValueError(error)
+
         children.append({
             "symbol": symbol,
             "side": side,
             "size": _format_market_value(size, size_increment),
             "price": _format_market_value(price, price_increment),
-            # Client order id is generated in the submit loop so each
-            # child gets its own UUID (Pacifica requires uniqueness
-            # only when you intend to look up the order by it, but we
-            # always do that for verification).
             "client_order_id": None,
         })
+
     kept_volume = sum(
-        _decimal_or_zero(c["size"]) for c in children
+        (Decimal(c["size"]) for c in children),
+        Decimal("0"),
     )
-    return children, kept_volume, omitted_below_minimum, len(children)
+
+    if kept_volume > total_volume:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    return children, kept_volume, 0, len(children)
 
 
 def _ladder_order_payload(child: Dict[str, Any], client_order_id: str) -> Dict[str, Any]:
@@ -2188,9 +2190,9 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
          tick_size / lot_size via the market cache.
       2. Build the per-child rows: lay out prices across [start, end]
          snapped to tick, distribute total_volume across N children
-         by weight (uniform or half-gaussian), floor each child's
-         size to the lot, drop children below the $10 USD notional
-         floor (no redistribution).
+         using shared Uniform, Half Gaussian or Full Gaussian
+         mathematics. Enforce tick, lot and minimum notional
+         constraints; reject impossible plans before submission.
       3. Submit surviving children via Pacifica's batch Create endpoint,
          up to 10 individually signed actions per POST, with per-action
          UUIDs; explicitly selectable sequential transport stays available.
@@ -2251,12 +2253,17 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             operation="ladder", exchange=name, account=account,
             code="INVALID_ORDER_COUNT", message="Order count must be positive.",
         )
-    if total_volume <= 0:
+    if not total_volume.is_finite() or total_volume <= 0:
         return make_failure(
             operation="ladder", exchange=name, account=account,
             code="INVALID_VOLUME", message="Total volume must be positive.",
         )
-    if start_price <= 0 or end_price <= 0:
+    if (
+        not start_price.is_finite()
+        or not end_price.is_finite()
+        or start_price <= 0
+        or end_price <= 0
+    ):
         return make_failure(
             operation="ladder", exchange=name, account=account,
             code="INVALID_PRICE", message="Start and end price must be positive.",
@@ -2296,7 +2303,12 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         )
     tick_size = _decimal_or_zero(market.get("tick_size"))
     lot_size = _decimal_or_zero(market.get("lot_size"))
-    if tick_size <= 0 or lot_size <= 0:
+    if (
+        not tick_size.is_finite()
+        or not lot_size.is_finite()
+        or tick_size <= 0
+        or lot_size <= 0
+    ):
         return make_failure(
             operation="ladder", exchange=name, account=account,
             code="MARKET_METADATA_INVALID",
@@ -2306,17 +2318,46 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             ),
         )
 
-    children, kept_volume, omitted_below_minimum, kept_count = _ladder_build_children(
-        symbol=requested_symbol,
-        side=requested_side,
-        distribution=distribution,
-        order_count=order_count,
-        total_volume=total_volume,
-        start_price=start_price,
-        end_price=end_price,
-        size_increment=lot_size,
-        price_increment=tick_size,
-    )
+    try:
+        raw_min_qty = market.get("base_min")
+        if raw_min_qty is None or raw_min_qty == "":
+            raw_min_qty = market.get("minimum_size")
+
+        raw_min_notional = market.get("min_notional")
+
+        minimum_qty = (
+            Decimal(str(raw_min_qty))
+            if raw_min_qty is not None and raw_min_qty != ""
+            else lot_size
+        )
+
+        minimum_notional = (
+            Decimal(str(raw_min_notional))
+            if raw_min_notional is not None and raw_min_notional != ""
+            else PACIFICA_LADDER_MIN_NOTIONAL_USD
+        )
+
+        children, kept_volume, omitted_below_minimum, kept_count = _ladder_build_children(
+            symbol=requested_symbol,
+            side=requested_side,
+            distribution=distribution,
+            order_count=order_count,
+            total_volume=total_volume,
+            start_price=start_price,
+            end_price=end_price,
+            size_increment=lot_size,
+            price_increment=tick_size,
+            min_qty=minimum_qty,
+            min_notional=minimum_notional,
+        )
+    except (ValueError, ArithmeticError, TypeError) as exc:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=creds["account"],
+            code="LADDER_PREFLIGHT_FAILED",
+            message=sanitize_error_message(str(exc)),
+        )
     omitted_total = (order_count - kept_count) - omitted_below_minimum
     if omitted_total < 0:
         omitted_total = 0
