@@ -3947,128 +3947,8 @@ def _apex_close_position(request: Dict[str, Any]) -> CanonicalResponse:
 # size conservatively at 10 to match what the other agents do.
 _APEX_LADDER_BATCH_SIZE = 10
 
-# Apex doesn't expose a per-order notional minimum in ``configs_v3`` for any of
-# the contracts we tested. To stay safe and consistent with the other agents,
-# we enforce a $10 USD floor per child (skipping without redistribution) — this
-# also keeps the wizard's ladder output aligned with the Arcus/Hyperliquid/
-# Rise behavior the operator has come to expect.
+# Fallback minimum notional when market metadata does not specify one.
 _APEX_LADDER_MIN_NOTIONAL_USD = Decimal("10")
-
-
-def _apex_ladder_distribution_weights(order_count: int,
-                                      distribution: str
-                                      ) -> List[Decimal]:
-    """Return per-child weights that sum to (approximately) 1.0.
-
-    Same shape as the other agents' helpers: ``uniform`` is a flat 1/N,
-    ``half_gaussian`` is the half-Gaussian σ=1 truncated to z∈[0,3].
-    """
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    import math as _math
-    span = Decimal(order_count - 1)
-    weights: List[Decimal] = []
-    for index in range(order_count):
-        # z=3 → smallest weight (index 0 = smallest price), z=0 → largest weight
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = _math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
-
-
-def _apex_quantize_to_increment(value: Decimal,
-                                increment: Decimal) -> Decimal:
-    """Snap ``value`` to the nearest multiple of ``increment``."""
-    if increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    units = (value / increment).to_integral_value(rounding=ROUND_HALF_UP)
-    return units * increment
-
-
-def _apex_floor_to_step(value: Decimal, step: Decimal) -> Decimal:
-    """Round ``value`` DOWN to the nearest multiple of ``step``."""
-    if step <= 0:
-        return value
-    n = (value / step).to_integral_value(rounding=ROUND_DOWN)
-    return Decimal(n) * step
-
-
-def _apex_build_ladder_prices(start_price: Decimal,
-                              end_price: Decimal,
-                              order_count: int,
-                              price_increment: Decimal) -> List[Decimal]:
-    """Lay out ladder prices evenly between start/end, then snap to ticks.
-
-    Enforces monotonicity after tick quantization (which can collapse
-    adjacent prices to the same tick). Direction follows start→end
-    irrespective of side — the side-specific routing (buy-vs-sell orientation)
-    is handled at the caller.
-    """
-    if order_count <= 0:
-        return []
-    if order_count == 1:
-        return [_apex_quantize_to_increment((start_price + end_price) / Decimal("2"),
-                                           price_increment)]
-    span = end_price - start_price
-    step = span / Decimal(order_count - 1)
-    raw_prices = [start_price + step * Decimal(index) for index in range(order_count)]
-    prices = [_apex_quantize_to_increment(p, price_increment) for p in raw_prices]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
-
-
-def _apex_allocate_ladder_sizes(total_volume: Decimal,
-                                order_count: int,
-                                size_increment: Decimal,
-                                distribution: str
-                                ) -> Tuple[List[Decimal], Decimal]:
-    """Allocate ``total_volume`` across ``order_count`` children by weight.
-
-    Rounds each child's size DOWN to the nearest ``size_increment`` (so the
-    total never exceeds the requested volume), then distributes the
-    residual whole units to the children with the largest fractional
-    remainder. Returns the final per-child sizes plus the kept total.
-    """
-    if size_increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    total_units = int((total_volume / size_increment).to_integral_value(rounding=ROUND_HALF_UP))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _apex_ladder_distribution_weights(order_count, distribution)
-    if not weights:
-        raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(
-            range(order_count),
-            key=lambda index: (remainders[index], -index),
-            reverse=True,
-        )
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * size_increment for units in allocation]
-    return sizes, Decimal(total_units) * size_increment
 
 
 def _apex_build_ladder_children(
@@ -4083,58 +3963,49 @@ def _apex_build_ladder_children(
     size_increment: Decimal,
     price_increment: Decimal,
     min_order_size: Decimal,
+    max_order_size: Decimal = Decimal("0"),
+    min_notional: Decimal = _APEX_LADDER_MIN_NOTIONAL_USD,
 ) -> Tuple[List[Dict[str, Any]], Decimal, int, int]:
-    """Build the per-child ladder rows, snap sizes/prices to instrument
-    precision, drop sub-floor children, and return the kept list.
-
-    Returns ``(children, kept_volume, omitted_below_minimum, kept_count)``.
-    Children are dicts with keys ``price``, ``size``, ``client_id``,
-    ``side``, ``symbol``. Omitted children are dropped (no redistribution
-    to surviving rows) so the operator's volume budget is honoured exactly.
-    """
-    if order_count <= 0:
-        return [], Decimal("0"), 0, 0
-    prices = _apex_build_ladder_prices(start_price, end_price, order_count, price_increment)
-    if not prices:
-        return [], Decimal("0"), 0, 0
-    raw_sizes, kept_volume_total = _apex_allocate_ladder_sizes(
-        total_volume=total_volume,
-        order_count=order_count,
-        size_increment=size_increment,
-        distribution=distribution,
+    """Plan with shared mathematics and format ApeX child orders."""
+    from ..ladder_math import (
+        build_ladder_prices,
+        allocate_constrained_ladder_sizes,
     )
 
-    children: List[Dict[str, Any]] = []
-    omitted_below_minimum = 0
-    for index, price in enumerate(prices):
-        size = _apex_floor_to_step(raw_sizes[index], size_increment)
-        # Per-order minimum size (e.g. BTC-USDT minOrderSize=0.001) — drop
-        # dust-sized children outright rather than rounding up (rounding
-        # up could violate the max-order-size or break per-tick math).
-        if min_order_size > 0 and size > 0 and size < min_order_size:
-            omitted_below_minimum += 1
-            continue
-        # Per-order notional floor — same drop-without-redistribute
-        # policy the other agents use.
-        if price * size < _APEX_LADDER_MIN_NOTIONAL_USD:
-            omitted_below_minimum += 1
-            continue
-        # If size collapsed to zero (size_increment > total_volume / N),
-        # drop the child. Avoids sending a 0-size order that the server
-        # would reject.
-        if size <= 0:
-            omitted_below_minimum += 1
-            continue
-        client_id = f"apex-ladder-{uuid.uuid4().hex[:10]}-{index:02d}"
-        children.append({
+    prices = build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=price_increment,
+        allow_duplicate_prices=True,
+        rounding="nearest",
+        single_order="midpoint",
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=size_increment,
+        distribution=distribution,
+        min_qty=min_order_size,
+        max_qty=max_order_size,
+        min_notional=min_notional,
+    )
+
+    children = [
+        {
             "symbol": symbol,
             "side": side,
             "size": _format_apex_decimal(size),
             "price": _format_apex_decimal(price),
-            "client_id": client_id,
-        })
-    kept_volume = sum(_safe_decimal(c["size"]) for c in children)
-    return children, kept_volume, omitted_below_minimum, len(children)
+            "client_id": (
+                f"apex-ladder-{uuid.uuid4().hex[:10]}-{index:02d}"
+            ),
+        }
+        for index, (price, size) in enumerate(zip(prices, sizes))
+    ]
+
+    return children, sum(sizes, Decimal("0")), 0, len(children)
 
 
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
@@ -4147,10 +4018,9 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     rate-limit penalty for chunking. We submit in chunks of
     ``_APEX_LADDER_BATCH_SIZE = 10``.
 
-    Child order sizes and prices are rounded to the instrument's
-    ``stepSize`` and ``tickSize`` (no fractional dust), and any child
-    below either the per-order ``minOrderSize`` or the $10 USD notional
-    floor is dropped without redistributing volume to survivors.
+    Shared ladder mathematics applies instrument constraints and
+    redistributes quantities while preserving the requested distribution,
+    child count and total quantity budget. Infeasible ladders are rejected.
     """
     account = str(request.get("account") or "").strip()
     credentials, error = _resolve_credentials(account)
@@ -4176,10 +4046,10 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     if requested_side not in {"buy", "sell"}:
         return make_failure(operation="ladder", exchange=name, account=account,
                             code="INVALID_SIDE", message="Side must be buy or sell.")
-    if distribution not in {"uniform", "half_gaussian"}:
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
         return make_failure(operation="ladder", exchange=name, account=account,
                             code="INVALID_DISTRIBUTION",
-                            message="Distribution must be uniform or half_gaussian.")
+                            message="Distribution must be uniform, half_gaussian or gaussian.")
     if order_count <= 0:
         return make_failure(operation="ladder", exchange=name, account=account,
                             code="INVALID_ORDER_COUNT", message="Order count must be positive.")
@@ -4198,14 +4068,6 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             code="INVALID_LADDER_DIRECTION",
                             message="SELL ladders require end price above start price.")
 
-    # Preflight intentionally omitted: total_volume is a base-asset
-    # quantity (e.g. 3 BTC, 100 SOL), not USD. Comparing it directly to
-    # the per-child USD notional floor (_APEX_LADDER_MIN_NOTIONAL_USD)
-    # was a unit mismatch that rejected feasible orders like "3 BTC
-    # ladder across 50 orders between 60k-62k". The per-child check
-    # inside _apex_build_ladder_children (price * size < _APEX_LADDER_MIN_NOTIONAL_USD)
-    # is the correct USD-side check and is enforced there.
-
     # Bootstrap client + resolve market metadata.
     try:
         client = _client_for_credentials(credentials)
@@ -4222,11 +4084,23 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         symbol = meta["symbol"]
         tick_size = _safe_decimal(meta.get("tickSize"))
         step_size = _safe_decimal(meta.get("stepSize") or meta.get("lotSize"))
-        # Per-order minimum size from the contract config. minOrderNotional
-        # isn't populated on Apex's contracts (verified empirically — BTC-USDT
-        # has minOrderNotional=None), so we apply a $10 USD notional floor
-        # ourselves below.
-        min_order_size = _safe_decimal(meta.get("minOrderSize") or "0")
+        min_order_size = _safe_decimal(
+            meta.get("minOrderSize") or "0"
+        )
+        max_order_size = _safe_decimal(
+            meta.get("maxOrderSize") or "0"
+        )
+
+        raw_min_notional = meta.get("minOrderNotional")
+        if raw_min_notional in (None, ""):
+            raw_min_notional = meta.get("minNotional")
+
+        min_notional = (
+            _APEX_LADDER_MIN_NOTIONAL_USD
+            if raw_min_notional in (None, "")
+            else Decimal(str(raw_min_notional))
+        )
+
         if tick_size <= 0:
             return make_failure(operation="ladder", exchange=name,
                                 account=credentials["account"],
@@ -4258,18 +4132,31 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             account=credentials["account"],
                             code="APEX_ERROR", message=sanitize_error_message(str(exc)))
 
-    children, kept_volume, omitted_below_minimum, kept_count = _apex_build_ladder_children(
-        symbol=symbol,
-        side=requested_side,
-        distribution=distribution,
-        order_count=order_count,
-        total_volume=total_volume,
-        start_price=start_price,
-        end_price=end_price,
-        size_increment=step_size,
-        price_increment=tick_size,
-        min_order_size=min_order_size,
-    )
+    try:
+        children, kept_volume, omitted_below_minimum, kept_count = (
+            _apex_build_ladder_children(
+                symbol=symbol,
+                side=requested_side,
+                distribution=distribution,
+                order_count=order_count,
+                total_volume=total_volume,
+                start_price=start_price,
+                end_price=end_price,
+                size_increment=step_size,
+                price_increment=tick_size,
+                min_order_size=min_order_size,
+                max_order_size=max_order_size,
+                min_notional=min_notional,
+            )
+        )
+    except (ValueError, ArithmeticError) as exc:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=credentials["account"],
+            code="LADDER_PLAN_INVALID",
+            message=sanitize_error_message(str(exc)),
+        )
 
     if kept_count < 2:
         ladder = CanonicalLadderResult(
@@ -4286,10 +4173,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(
             operation="ladder", exchange=name, account=credentials["account"],
             code="LADDER_TOO_FEW_VALID_CHILDREN",
-            message=(f"Fewer than two ladder children survived the "
-                     f"${_APEX_LADDER_MIN_NOTIONAL_USD} notional / "
-                     f"{min_order_size} size filter "
-                     f"({kept_count} kept, {omitted_below_minimum} omitted below floor)."),
+            message="A ladder requires at least two valid children.",
             ladder=ladder,
         )
 
