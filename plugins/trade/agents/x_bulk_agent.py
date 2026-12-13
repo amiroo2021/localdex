@@ -1996,34 +1996,104 @@ def _quantize_down(value: Decimal, step: Decimal) -> Decimal:
     return units * step
 
 
-def _ladder_children(request: Mapping[str, Any], row: Mapping[str, Any]) -> list[tuple[Decimal, Decimal]]:
-    count = int(_decimal(request.get("order_count")))
+def _ladder_children(
+    request: Mapping[str, Any],
+    row: Mapping[str, Any],
+) -> list[tuple[Decimal, Decimal]]:
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        build_ladder_prices,
+    )
+
+    raw_count = _decimal(request.get("order_count"))
     total = _decimal(request.get("total_volume"))
     start = _decimal(request.get("start_price"))
     end = _decimal(request.get("end_price"))
-    if count <= 0 or total <= 0 or start <= 0 or end <= 0:
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (raw_count, total, start, end)
+    ):
         raise ValueError("INVALID_LADDER_REQUEST")
+
+    if raw_count != raw_count.to_integral_value():
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    count = int(raw_count)
+
+    side = str(request.get("side") or "").strip().lower()
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if count > 1:
+        if side == "buy" and end >= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+        if side == "sell" and end <= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+
+    distribution = str(
+        request.get("distribution") or "uniform"
+    ).strip().lower()
+
+    if distribution not in {
+        "uniform", "half_gaussian", "gaussian"
+    }:
+        raise ValueError("UNSUPPORTED_DISTRIBUTION")
+
     tick = _decimal(row.get("tickSize"), "0")
     lot = _decimal(row.get("lotSize"), "0")
-    prices = []
-    if count == 1:
-        prices = [start]
-    else:
-        prices = [start + (end - start) * Decimal(i) / Decimal(count - 1) for i in range(count)]
-    prices = [_quantize_down(p, tick) if tick > 0 else p for p in prices]
-    distribution = str(request.get("distribution") or "uniform").strip().lower()
-    if distribution == "half_gaussian" and count > 1:
-        import math
-        weights = [Decimal(str(math.exp(-(float(Decimal("3") * Decimal(count - 1 - i) / Decimal(count - 1)) ** 2) / 2))) for i in range(count)]
-    else:
-        weights = [Decimal("1")] * count
-    total_weight = sum(weights)
-    sizes = [total * w / total_weight for w in weights]
-    sizes = [_quantize_down(sz, lot) if lot > 0 else sz for sz in sizes]
-    children = [(p, sz) for p, sz in zip(prices, sizes) if p > 0 and sz > 0]
-    if not children:
-        raise ValueError("INVALID_LADDER_REQUEST")
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    if not lot.is_finite() or lot <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    min_notional = _decimal(row.get("minNotional"), "0")
+
+    if not min_notional.is_finite() or min_notional < 0:
+        raise ValueError("INVALID_MIN_NOTIONAL")
+
+    prices = build_ladder_prices(
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        price_increment=tick,
+        rounding="down",
+        single_order="start",
+        allow_duplicate_prices=True,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=lot,
+        distribution=distribution,
+        min_qty=lot,
+        min_notional=min_notional,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("INVALID_LADDER_CHILD_COUNT")
+
+    if sum(sizes) > total:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    children = list(zip(prices, sizes))
+
+    for price, size in children:
+        if price <= 0 or size <= 0:
+            raise ValueError("INVALID_LADDER_CHILD")
+        if price % tick != 0:
+            raise ValueError("INVALID_CHILD_PRICE_INCREMENT")
+        if size % lot != 0:
+            raise ValueError("INVALID_CHILD_SIZE_INCREMENT")
+        if price * size < min_notional:
+            raise ValueError("CHILD_BELOW_MIN_NOTIONAL")
+
     return children
+
 
 
 def _chunk_list(items: list[Any], size: int) -> list[list[Any]]:
