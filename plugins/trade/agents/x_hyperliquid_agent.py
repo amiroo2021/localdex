@@ -1082,73 +1082,11 @@ def _decimal_from_request(value: Any) -> Optional[Decimal]:
     return _decimal_or_none(value)
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
-
-
 def _quantize_to_increment(value: Decimal, increment: Decimal) -> Decimal:
     if increment <= 0:
         raise ValueError("INVALID_INCREMENT")
     units = (value / increment).to_integral_value(rounding=ROUND_HALF_UP)
     return units * increment
-
-
-def _build_ladder_prices(start_price: Decimal, end_price: Decimal, order_count: int, sz_decimals: Any) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    if order_count == 1:
-        return [_normalize_hyperliquid_order_price((start_price + end_price) / Decimal("2"), sz_decimals)]
-    step = (end_price - start_price) / Decimal(order_count - 1)
-    prices = [_normalize_hyperliquid_order_price(start_price + (step * Decimal(index)), sz_decimals) for index in range(order_count)]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
-
-
-def _allocate_ladder_sizes(total_volume: Decimal, order_count: int, increment: Decimal, distribution: str) -> Tuple[List[Decimal], Decimal]:
-    if increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    total_units = int((total_volume / increment).to_integral_value(rounding=ROUND_HALF_UP))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
-        raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(range(order_count), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * increment for units in allocation]
-    return sizes, Decimal(total_units) * increment
 
 
 _HYPERLIQUID_MINIMUM_ORDER_VALUE = Decimal("10")
@@ -1166,139 +1104,48 @@ def _build_ladder_order_requests(
     sz_decimals: Any,
     size_increment: Decimal,
 ) -> Tuple[List[Dict[str, Any]], Decimal]:
-    prices = _build_ladder_prices(start_price, end_price, order_count, sz_decimals)
-    sizes, submitted_volume = _allocate_ladder_sizes(total_volume, order_count, size_increment, distribution)
-    is_buy = side == "buy"
-    order_requests: List[Dict[str, Any]] = []
-    for price, size in zip(prices, sizes):
-        if size <= 0:
-            continue
-        order_requests.append(
-            {
-                "coin": symbol,
-                "is_buy": is_buy,
-                "sz": size,
-                "limit_px": price,
-                "order_type": {"limit": {"tif": "Gtc"}},
-                "reduce_only": False,
-            }
-        )
-    merged_requests: List[Dict[str, Any]] = []
-    for request in order_requests:
-        if merged_requests:
-            last = merged_requests[-1]
-            if _decimal_from_request(last.get("limit_px")) == _decimal_from_request(request.get("limit_px")):
-                last_sz = _decimal_from_request(last.get("sz")) or Decimal("0")
-                request_sz = _decimal_from_request(request.get("sz")) or Decimal("0")
-                last["sz"] = last_sz + request_sz
-                continue
-        merged_requests.append(dict(request))
-    return merged_requests, submitted_volume
+    """Build exchange requests using validated shared ladder math."""
+    from ..ladder_math import (
+        build_ladder_prices,
+        allocate_constrained_ladder_sizes,
+    )
 
+    prices = build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        max_significant_figures=5,
+        max_decimal_places=_hyperliquid_max_price_decimals(
+            sz_decimals
+        ),
+        allow_integer_prices=True,
+        allow_duplicate_prices=True,
+        rounding="nearest",
+        single_order="midpoint",
+    )
 
-def _validate_final_ladder_children(
-    order_requests: List[Dict[str, Any]],
-    sz_decimals: Any,
-    size_increment: Decimal,
-) -> List[Dict[str, Any]]:
-    validated: List[Dict[str, Any]] = []
-    for index, request in enumerate(order_requests, start=1):
-        price = _decimal_from_request(request.get("limit_px"))
-        size = _decimal_from_request(request.get("sz"))
-        notional = price * size if price is not None and size is not None else None
-        price_precision_ok = (
-            price is not None
-            and price > 0
-            and _hyperliquid_price_is_valid(price, sz_decimals)
-        )
-        size_precision_ok = (
-            size is not None
-            and size > 0
-            and size_increment > 0
-            and size % size_increment == 0
-        )
-        minimum_size_ok = size is not None and size >= size_increment
-        minimum_notional_ok = notional is not None and notional >= _HYPERLIQUID_MINIMUM_ORDER_VALUE
-        validated.append(
-            {
-                "index": index,
-                "price": price,
-                "size": size,
-                "notional": notional,
-                "price_precision_ok": price_precision_ok,
-                "size_precision_ok": size_precision_ok,
-                "minimum_size_ok": minimum_size_ok,
-                "minimum_notional_ok": minimum_notional_ok,
-                "valid": price_precision_ok and size_precision_ok and minimum_size_ok and minimum_notional_ok,
-            }
-        )
-    return validated
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=size_increment,
+        distribution=distribution,
+        min_qty=size_increment,
+        min_notional=_HYPERLIQUID_MINIMUM_ORDER_VALUE,
+    )
 
+    order_requests = [
+        {
+            "coin": symbol,
+            "is_buy": side == "buy",
+            "sz": size,
+            "limit_px": price,
+            "order_type": {"limit": {"tif": "Gtc"}},
+            "reduce_only": False,
+        }
+        for price, size in zip(prices, sizes)
+    ]
 
-def _ladder_request_units(request: Dict[str, Any], size_increment: Decimal) -> int:
-    size = _decimal_from_request(request.get("sz")) or Decimal("0")
-    if size_increment <= 0:
-        return 0
-    units = (size / size_increment).to_integral_value(rounding=ROUND_HALF_UP)
-    return int(units)
-
-
-def _redistribute_ladder_units(
-    order_requests: List[Dict[str, Any]],
-    removed_units: int,
-    size_increment: Decimal,
-) -> List[Dict[str, Any]]:
-    if removed_units <= 0 or not order_requests:
-        return [dict(request) for request in order_requests]
-    current_units = [_ladder_request_units(request, size_increment) for request in order_requests]
-    total_units = sum(current_units)
-    if total_units <= 0:
-        return [dict(request) for request in order_requests]
-    raw_additions = [Decimal(removed_units) * Decimal(units) / Decimal(total_units) for units in current_units]
-    base_additions = [int(addition.to_integral_value(rounding=ROUND_DOWN)) for addition in raw_additions]
-    residual = removed_units - sum(base_additions)
-    remainders = [raw_additions[index] - Decimal(base_additions[index]) for index in range(len(order_requests))]
-    allocation = list(base_additions)
-    if residual > 0:
-        order_indices = sorted(range(len(order_requests)), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    reconciled: List[Dict[str, Any]] = []
-    for index, request in enumerate(order_requests):
-        units = current_units[index] + allocation[index]
-        updated = dict(request)
-        updated["sz"] = Decimal(units) * size_increment
-        reconciled.append(updated)
-    return reconciled
-
-
-def _reconcile_final_ladder_children(
-    order_requests: List[Dict[str, Any]],
-    sz_decimals: Any,
-    size_increment: Decimal,
-) -> Tuple[List[Dict[str, Any]], int, str]:
-    current_requests = [dict(request) for request in order_requests if (_decimal_from_request(request.get("sz")) or Decimal("0")) > 0]
-    omitted_below_minimum = 0
-    max_iterations = max(1, len(current_requests))
-    for _ in range(max_iterations):
-        validation = _validate_final_ladder_children(current_requests, sz_decimals, size_increment)
-        invalid_precision = [child for child in validation if not child["price_precision_ok"] or not child["size_precision_ok"] or not child["minimum_size_ok"]]
-        if invalid_precision:
-            return current_requests, omitted_below_minimum, "INVALID_PRECISION"
-        invalid_indices = [index for index, child in enumerate(validation) if not child["minimum_notional_ok"]]
-        if not invalid_indices:
-            break
-        if len(invalid_indices) == len(current_requests):
-            return [], omitted_below_minimum + len(invalid_indices), "NO_VALID_CHILDREN"
-        remaining_count = len(current_requests) - len(invalid_indices)
-        if remaining_count < _LADDER_MIN_VALID_CHILDREN:
-            return [], omitted_below_minimum + len(invalid_indices), "TOO_FEW_VALID_CHILDREN"
-        removed_units = sum(_ladder_request_units(current_requests[index], size_increment) for index in invalid_indices)
-        omitted_below_minimum += len(invalid_indices)
-        invalid_index_set = set(invalid_indices)
-        current_requests = [request for index, request in enumerate(current_requests) if index not in invalid_index_set]
-        current_requests = _redistribute_ladder_units(current_requests, removed_units, size_increment)
-    return current_requests, omitted_below_minimum, ""
+    return order_requests, sum(sizes, Decimal("0"))
 
 
 def _coerce_response_dict(response: Any) -> Optional[Dict[str, Any]]:
@@ -1409,7 +1256,7 @@ def _order_response_details(response: Any, expected_count: int) -> Tuple[bool, i
             exchange_reason = _ladder_response_reason(status.get("error"))
             if first_exchange_reason is None:
                 first_exchange_reason = exchange_reason
-            break
+            continue
         resting = status.get("resting")
         filled = status.get("filled")
         oid = None
@@ -1670,6 +1517,15 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         order_count = int(str(requested_order_count_raw).strip())
     except Exception:  # noqa: BLE001
         order_count = 0
+    if order_count < _LADDER_MIN_VALID_CHILDREN:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=account,
+            code="LADDER_TOO_FEW_VALID_CHILDREN",
+            message="At least two ladder orders are required.",
+        )
+
     if order_count <= 0:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_ORDER_COUNT", message="Order count must be positive.")
 
@@ -1765,72 +1621,8 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             batches=batches or None,
         )
 
-    final_requests, omitted_below_minimum, reconcile_reason = _reconcile_final_ladder_children(order_requests, sz_decimals, size_increment)
-    if not final_requests:
-        failure_code = "LADDER_TOO_FEW_VALID_CHILDREN" if reconcile_reason == "TOO_FEW_VALID_CHILDREN" else "LADDER_NO_VALID_CHILDREN"
-        failure_message = "Fewer than two valid ladder children remain after preflight." if failure_code == "LADDER_TOO_FEW_VALID_CHILDREN" else "No valid ladder children remain after preflight."
-        return make_failure(
-            operation="ladder",
-            exchange=name,
-            account=account,
-            code=failure_code,
-            message=failure_message,
-            ladder=_ladder_result(
-                status="failed",
-                verified=False,
-                partial=False,
-                submitted_count=0,
-                batch_count=0,
-                accepted_child_count=0,
-                omitted_order_count=omitted_below_minimum,
-                omitted_below_minimum=omitted_below_minimum,
-                child_order_ids=[],
-                batches=[],
-                requests=[],
-            ),
-        )
-    if reconcile_reason == "INVALID_PRECISION":
-        return make_failure(
-            operation="ladder",
-            exchange=name,
-            account=account,
-            code="LADDER_CHILD_INVALID",
-            message="One or more ladder orders are invalid after reconciliation.",
-            ladder=_ladder_result(
-                status="failed",
-                verified=False,
-                partial=False,
-                submitted_count=0,
-                batch_count=0,
-                accepted_child_count=0,
-                omitted_order_count=omitted_below_minimum,
-                omitted_below_minimum=omitted_below_minimum,
-                child_order_ids=[],
-                batches=[],
-                requests=[],
-            ),
-        )
-    if len(final_requests) < _LADDER_MIN_VALID_CHILDREN:
-        return make_failure(
-            operation="ladder",
-            exchange=name,
-            account=account,
-            code="LADDER_TOO_FEW_VALID_CHILDREN",
-            message="Fewer than two valid ladder children remain after preflight.",
-            ladder=_ladder_result(
-                status="failed",
-                verified=False,
-                partial=False,
-                submitted_count=0,
-                batch_count=0,
-                accepted_child_count=0,
-                omitted_order_count=omitted_below_minimum,
-                omitted_below_minimum=omitted_below_minimum,
-                child_order_ids=[],
-                batches=[],
-                requests=[],
-            ),
-        )
+    final_requests = order_requests
+    omitted_below_minimum = 0
 
     def _client_ladder_request(request: Dict[str, Any]) -> Dict[str, Any]:
         payload = dict(request)
@@ -4344,14 +4136,20 @@ def _verify_ladder_submission(
 
         attempt_verified_count = 0
         attempt_matched_oids: List[int] = []
+        seen_oids: set[int] = set()
         attempt_failed = False
         for index, request in enumerate(order_requests):
             record = submission_records[index] if index < len(submission_records) else {}
             kind = str(record.get("kind") or "").strip().lower()
             oid_hint = _normalized_ladder_oid(record.get("oid"))
+            if oid_hint is not None and oid_hint in seen_oids:
+                attempt_failed = True
+                break
+
             if kind == "filled":
                 attempt_verified_count += 1
                 if oid_hint is not None:
+                    seen_oids.add(oid_hint)
                     attempt_matched_oids.append(oid_hint)
                 continue
 
@@ -4380,6 +4178,10 @@ def _verify_ladder_submission(
 
             matched_oid = _normalized_ladder_oid(matched_order.get("oid"))
             if matched_oid is not None:
+                if matched_oid in seen_oids:
+                    attempt_failed = True
+                    break
+                seen_oids.add(matched_oid)
                 attempt_matched_oids.append(matched_oid)
             attempt_verified_count += 1
 
