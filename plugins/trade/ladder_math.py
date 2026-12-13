@@ -996,8 +996,27 @@ def compute_ladder_with_min_notional(
     min_qty = _decimal_step(instrument.get("min_qty"))
     max_qty = _decimal_step(instrument.get("max_qty"))
 
-    prices = _price_grid(
-        start_price, end_price, order_count, price_tick
+    prices = build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=price_tick,
+        max_significant_figures=instrument.get(
+            "max_significant_figures"
+        ),
+        max_decimal_places=instrument.get(
+            "max_decimal_places"
+        ),
+        allow_integer_prices=instrument.get(
+            "allow_integer_prices", True
+        ),
+        allow_duplicate_prices=instrument.get(
+            "allow_duplicate_prices", True
+        ),
+        rounding=instrument.get(
+            "price_rounding", "down"
+        ),
+        single_order="start",
     )
 
     if total_volume is not None:
@@ -1140,3 +1159,113 @@ def plan_as_dict(plan: LadderPlan) -> Dict[str, Any]:
             for c in plan.children
         ],
     }
+
+
+def validate_ladder_child_math(
+    price,
+    quantity,
+    *,
+    price_increment=0,
+    size_increment=0,
+    min_qty=0,
+    max_qty=0,
+    min_notional=0,
+    max_significant_figures=None,
+    max_decimal_places=None,
+    allow_integer_prices=True,
+):
+    """Validate final ladder values without rounding or modifying them."""
+    from decimal import Decimal, InvalidOperation
+    from fractions import Fraction
+
+    try:
+        price = Decimal(str(price))
+        quantity = Decimal(str(quantity))
+    except (InvalidOperation, ValueError, TypeError):
+        return "INVALID_NUMERIC_VALUE"
+
+    if (
+        not price.is_finite()
+        or not quantity.is_finite()
+        or price <= 0
+        or quantity <= 0
+    ):
+        return "NON_POSITIVE_NUMERIC_VALUE"
+
+    try:
+        tick, step, minimum, maximum, notional = [
+            Decimal(str(value))
+            for value in (
+                price_increment,
+                size_increment,
+                min_qty,
+                max_qty,
+                min_notional,
+            )
+        ]
+
+        if any(
+            not value.is_finite() or value < 0
+            for value in (
+                tick, step, minimum, maximum, notional
+            )
+        ):
+            return "INVALID_INSTRUMENT_CONSTRAINTS"
+
+        if maximum > 0 and maximum < minimum:
+            return "INVALID_INSTRUMENT_CONSTRAINTS"
+
+        if max_significant_figures is not None:
+            max_significant_figures = int(
+                max_significant_figures
+            )
+            if max_significant_figures < 1:
+                return "INVALID_INSTRUMENT_CONSTRAINTS"
+
+        if max_decimal_places is not None:
+            max_decimal_places = int(max_decimal_places)
+            if max_decimal_places < 0:
+                return "INVALID_INSTRUMENT_CONSTRAINTS"
+
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
+        return "INVALID_INSTRUMENT_CONSTRAINTS"
+
+    p = Fraction(price)
+    q = Fraction(quantity)
+
+    if step > 0 and (q / Fraction(step)).denominator != 1:
+        return "QUANTITY_PRECISION_INVALID"
+
+    if tick > 0 and (p / Fraction(tick)).denominator != 1:
+        return "PRICE_PRECISION_INVALID"
+
+    normalized = price.normalize()
+    exponent = normalized.as_tuple().exponent
+
+    if max_decimal_places is not None:
+        if max(0, -exponent) > max_decimal_places:
+            return "PRICE_PRECISION_INVALID"
+
+    integer_exception = (
+        allow_integer_prices
+        and p.denominator == 1
+    )
+
+    if (
+        max_significant_figures is not None
+        and not integer_exception
+        and len(normalized.as_tuple().digits)
+            > max_significant_figures
+    ):
+        return "PRICE_SIGNIFICANT_FIGURES_INVALID"
+
+    if minimum > 0 and quantity < minimum:
+        return "QUANTITY_BELOW_MINIMUM"
+
+    if maximum > 0 and quantity > maximum:
+        return "QUANTITY_ABOVE_MAXIMUM"
+
+    if notional > 0 and p * q < Fraction(notional):
+        return "NOTIONAL_BELOW_MINIMUM"
+
+    return None
