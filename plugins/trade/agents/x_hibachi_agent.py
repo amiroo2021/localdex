@@ -64,7 +64,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import re
 import threading
@@ -609,7 +608,16 @@ def _request_json(
     )
     request = urllib.request.Request(url, method=method, data=data, headers=outbound_headers)
     last_error: Optional[BaseException] = None
-    for attempt in range(MAX_RETRIES + 1):
+
+    # A transport failure does not establish that a write was rejected.
+    # Never automatically replay a potentially accepted order submission.
+    retry_limit = (
+        MAX_RETRIES
+        if method.upper() in {"GET", "HEAD"}
+        else 0
+    )
+
+    for attempt in range(retry_limit + 1):
         try:
             with urllib.request.urlopen(request, timeout=timeout) as resp:
                 charset = resp.headers.get_content_charset() or "utf-8"
@@ -633,7 +641,7 @@ def _request_json(
             ) from exc
         except urllib.error.URLError as exc:
             last_error = exc
-            if attempt >= MAX_RETRIES:
+            if attempt >= retry_limit:
                 break
             time.sleep(0.2 * (attempt + 1))
             continue
@@ -2247,7 +2255,9 @@ def _build_hibachi_ladder_payload(
     order_requests: Sequence[Mapping[str, Any]],
     market_payload: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    base_nonce = _next_hibachi_nonce()
+    base_nonce = _next_hibachi_nonce(
+        len(order_requests)
+    )
     max_fees_percent = _hibachi_max_fees_percent(market_payload)
     native_symbol = str(descriptor.get("symbol") or "").strip()
     native_side = _SIDE_TO_HIBACHI_ORDER[side]
@@ -2289,81 +2299,6 @@ def _build_hibachi_ladder_payload(
 _HIBACHI_LADDER_MIN_VALID_CHILDREN = 2
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
-
-
-def _build_hibachi_ladder_prices(
-    start_price: Decimal,
-    end_price: Decimal,
-    order_count: int,
-    tick_size: Decimal,
-) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    if order_count == 1:
-        return [_quantize_down_to_increment((start_price + end_price) / Decimal("2"), tick_size)]
-    step = (end_price - start_price) / Decimal(order_count - 1)
-    prices = [
-        _quantize_down_to_increment(start_price + (step * Decimal(index)), tick_size)
-        for index in range(order_count)
-    ]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
-
-
-def _allocate_hibachi_ladder_sizes(
-    total_volume: Decimal,
-    order_count: int,
-    step_size: Decimal,
-    distribution: str,
-) -> Tuple[List[Decimal], Decimal]:
-    if step_size <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    total_units = int((total_volume / step_size).to_integral_value(rounding="ROUND_DOWN"))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
-        raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding="ROUND_DOWN")) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(range(order_count), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * step_size for units in allocation]
-    return sizes, Decimal(total_units) * step_size
-
-
 def _build_hibachi_ladder_order_requests(
     *,
     descriptor: Mapping[str, Any],
@@ -2374,22 +2309,130 @@ def _build_hibachi_ladder_order_requests(
     start_price: Decimal,
     end_price: Decimal,
 ) -> Tuple[List[Dict[str, Decimal]], Decimal]:
-    tick_size = _decimal_or_none(descriptor.get("tick_size")) or Decimal("0")
-    step_size = _decimal_or_none(descriptor.get("step_size")) or Decimal("0")
-    prices = _build_hibachi_ladder_prices(start_price, end_price, order_count, tick_size)
-    sizes, submitted_volume = _allocate_hibachi_ladder_sizes(total_volume, order_count, step_size, distribution)
-    order_requests: List[Dict[str, Decimal]] = []
+    """Build Hibachi children using centralized ladder mathematics."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        build_ladder_prices,
+    )
+
+    if (
+        isinstance(order_count, bool)
+        or not isinstance(order_count, int)
+        or order_count < _HIBACHI_LADDER_MIN_VALID_CHILDREN
+    ):
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (total_volume, start_price, end_price)
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
+
+    side = str(side or "").strip().lower()
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if side == "buy" and end_price >= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+    if side == "sell" and end_price <= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    distribution = str(
+        distribution or "uniform"
+    ).strip().lower().replace(" ", "_")
+
+    if distribution not in {
+        "uniform", "half_gaussian", "gaussian"
+    }:
+        raise ValueError("UNSUPPORTED_DISTRIBUTION")
+
+    tick_size = _decimal_or_none(descriptor.get("tick_size"))
+    step_size = _decimal_or_none(descriptor.get("step_size"))
+
+    if tick_size is None or not tick_size.is_finite() or tick_size <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    if step_size is None or not step_size.is_finite() or step_size <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    def minimum_rule(key):
+        raw = descriptor.get(key)
+        if raw is None or raw == "":
+            return Decimal("0")
+        value = _decimal_or_none(raw)
+        if value is None or not value.is_finite() or value < 0:
+            raise ValueError("INVALID_" + key.upper())
+        return value
+
+    min_order_size = max(
+        minimum_rule("min_order_size"), step_size
+    )
+    min_notional = minimum_rule("min_notional")
+
+    # Preserve Hibachi's legacy downward endpoint rounding.
+    # The shared builder otherwise keeps prices inside the raw range.
+    normalized_start = _quantize_down_to_increment(
+        start_price, tick_size
+    )
+    normalized_end = _quantize_down_to_increment(
+        end_price, tick_size
+    )
+
+    if normalized_start <= 0 or normalized_end <= 0:
+        raise ValueError("INVALID_NORMALIZED_PRICE")
+
+    if normalized_start == normalized_end:
+        raise ValueError("DUPLICATE_LADDER_PRICES")
+
+    prices = build_ladder_prices(
+        start_price=normalized_start,
+        end_price=normalized_end,
+        order_count=order_count,
+        price_increment=tick_size,
+        rounding="down",
+        allow_duplicate_prices=False,
+    )
+
+    if len(prices) != order_count or len(set(prices)) != order_count:
+        raise ValueError("INVALID_LADDER_PRICE_COUNT")
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=step_size,
+        distribution=distribution,
+        min_qty=min_order_size,
+        min_notional=min_notional,
+    )
+
+    if len(sizes) != order_count:
+        raise ValueError("INVALID_LADDER_CHILD_COUNT")
+
+    submitted_volume = sum(sizes, Decimal("0"))
+
+    if submitted_volume > total_volume:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    order_requests = []
+
     for price, size in zip(prices, sizes):
-        if size <= 0 or price <= 0:
-            continue
-        order_requests.append({"price": price, "quantity": size})
-    merged_requests: List[Dict[str, Decimal]] = []
-    for request in order_requests:
-        if merged_requests and merged_requests[-1]["price"] == request["price"]:
-            merged_requests[-1]["quantity"] = merged_requests[-1]["quantity"] + request["quantity"]
-            continue
-        merged_requests.append(dict(request))
-    return merged_requests, submitted_volume
+        if price <= 0 or size <= 0:
+            raise ValueError("INVALID_LADDER_CHILD")
+        if price % tick_size != 0:
+            raise ValueError("INVALID_CHILD_PRICE_INCREMENT")
+        if size % step_size != 0:
+            raise ValueError("INVALID_CHILD_SIZE_INCREMENT")
+        if size < min_order_size:
+            raise ValueError("CHILD_BELOW_MINIMUM_SIZE")
+        if price * size < min_notional:
+            raise ValueError("CHILD_BELOW_MINIMUM_NOTIONAL")
+
+        order_requests.append({
+            "price": price,
+            "quantity": size,
+        })
+
+    return order_requests, submitted_volume
 
 
 def _validate_hibachi_ladder_children(
@@ -2421,85 +2464,6 @@ def _validate_hibachi_ladder_children(
             "valid": price_precision_ok and size_precision_ok and minimum_size_ok and minimum_notional_ok,
         })
     return validated
-
-
-def _hibachi_ladder_request_units(request: Mapping[str, Any], step_size: Decimal) -> int:
-    quantity = _decimal_or_none(request.get("quantity")) or Decimal("0")
-    if step_size <= 0:
-        return 0
-    units = (quantity / step_size).to_integral_value(rounding="ROUND_HALF_UP")
-    return int(units)
-
-
-def _redistribute_hibachi_ladder_units(
-    order_requests: Sequence[Mapping[str, Any]],
-    removed_units: int,
-    step_size: Decimal,
-) -> List[Dict[str, Decimal]]:
-    if removed_units <= 0 or not order_requests:
-        return [{"price": _decimal_or_none(request.get("price")) or Decimal("0"), "quantity": _decimal_or_none(request.get("quantity")) or Decimal("0")} for request in order_requests]
-    current_units = [_hibachi_ladder_request_units(request, step_size) for request in order_requests]
-    total_units = sum(current_units)
-    if total_units <= 0:
-        return [{"price": _decimal_or_none(request.get("price")) or Decimal("0"), "quantity": _decimal_or_none(request.get("quantity")) or Decimal("0")} for request in order_requests]
-    raw_additions = [Decimal(removed_units) * Decimal(units) / Decimal(total_units) for units in current_units]
-    base_additions = [int(addition.to_integral_value(rounding="ROUND_DOWN")) for addition in raw_additions]
-    residual = removed_units - sum(base_additions)
-    remainders = [raw_additions[index] - Decimal(base_additions[index]) for index in range(len(current_units))]
-    allocation = list(base_additions)
-    if residual > 0:
-        order_indices = sorted(range(len(current_units)), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    reconciled: List[Dict[str, Decimal]] = []
-    for index, request in enumerate(order_requests):
-        reconciled.append({
-            "price": _decimal_or_none(request.get("price")) or Decimal("0"),
-            "quantity": Decimal(current_units[index] + allocation[index]) * step_size,
-        })
-    return reconciled
-
-
-def _reconcile_hibachi_ladder_children(
-    order_requests: Sequence[Mapping[str, Any]],
-    *,
-    min_order_size: Decimal,
-    min_notional: Decimal,
-    tick_size: Decimal,
-    step_size: Decimal,
-) -> Tuple[List[Dict[str, Decimal]], int, str]:
-    current_requests = [
-        {"price": _decimal_or_none(request.get("price")) or Decimal("0"), "quantity": _decimal_or_none(request.get("quantity")) or Decimal("0")}
-        for request in order_requests
-        if (_decimal_or_none(request.get("quantity")) or Decimal("0")) > 0
-    ]
-    omitted_below_minimum = 0
-    max_iterations = max(1, len(current_requests))
-    for _ in range(max_iterations):
-        validation = _validate_hibachi_ladder_children(
-            current_requests,
-            min_order_size=min_order_size,
-            min_notional=min_notional,
-            tick_size=tick_size,
-            step_size=step_size,
-        )
-        invalid_precision = [child for child in validation if not child["price_precision_ok"] or not child["size_precision_ok"] or not child["minimum_size_ok"]]
-        if invalid_precision:
-            return current_requests, omitted_below_minimum, "INVALID_PRECISION"
-        invalid_indices = [index for index, child in enumerate(validation) if not child["minimum_notional_ok"]]
-        if not invalid_indices:
-            break
-        if len(invalid_indices) == len(current_requests):
-            return [], omitted_below_minimum + len(invalid_indices), "NO_VALID_CHILDREN"
-        remaining_count = len(current_requests) - len(invalid_indices)
-        if remaining_count < _HIBACHI_LADDER_MIN_VALID_CHILDREN:
-            return [], omitted_below_minimum + len(invalid_indices), "TOO_FEW_VALID_CHILDREN"
-        removed_units = sum(_hibachi_ladder_request_units(current_requests[index], step_size) for index in invalid_indices)
-        omitted_below_minimum += len(invalid_indices)
-        invalid_index_set = set(invalid_indices)
-        current_requests = [request for index, request in enumerate(current_requests) if index not in invalid_index_set]
-        current_requests = _redistribute_hibachi_ladder_units(current_requests, removed_units, step_size)
-    return current_requests, omitted_below_minimum, ""
 
 
 def _extract_order_ids_from_batch_response(payload: Any) -> List[Optional[int]]:
@@ -2534,7 +2498,9 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
 
     requested_symbol = str(request.get("symbol") or "").strip()
     requested_side = str(request.get("side") or "").strip().lower()
-    distribution = str(request.get("distribution") or "").strip().lower()
+    distribution = str(
+        request.get("distribution") or "uniform"
+    ).strip().lower().replace(" ", "_")
     try:
         order_count = int(str(request.get("order_count") or "").strip())
     except Exception:  # noqa: BLE001
@@ -2547,11 +2513,11 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="MISSING_SYMBOL", message="Symbol is required.")
     if requested_side not in {"buy", "sell"}:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_SIDE", message="Side must be buy or sell.")
-    if order_count <= 0:
-        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_ORDER_COUNT", message="Order count must be positive.")
-    if total_volume is None or total_volume <= 0:
+    if order_count < _HIBACHI_LADDER_MIN_VALID_CHILDREN:
+        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_ORDER_COUNT", message="Hibachi ladders require at least two orders.")
+    if total_volume is None or not total_volume.is_finite() or total_volume <= 0:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_VOLUME", message="Total volume must be positive.")
-    if start_price is None or end_price is None or start_price <= 0 or end_price <= 0:
+    if start_price is None or end_price is None or not start_price.is_finite() or not end_price.is_finite() or start_price <= 0 or end_price <= 0:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_PRICE", message="Start and end price are required.")
     if requested_side == "buy" and end_price >= start_price:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_LADDER_DIRECTION", message="BUY ladders require end price below start price.")
@@ -2593,30 +2559,41 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             code = str(exc) or "INVALID_LADDER_REQUEST"
             return make_failure(operation="ladder", exchange=name, account=credentials["account"], code=code, message=sanitize_error_message(code.replace("_", " ").title()))
 
-        final_requests, omitted_below_minimum, reconcile_reason = _reconcile_hibachi_ladder_children(
-            order_requests,
+        final_requests = order_requests
+        omitted_below_minimum = 0
+
+        validation = _validate_hibachi_ladder_children(
+            final_requests,
             min_order_size=min_order_size,
             min_notional=min_notional,
             tick_size=tick_size,
             step_size=step_size,
         )
 
-        def _ladder_result(*, status: str, verified: bool, partial: bool, submitted_requests: Sequence[Mapping[str, Any]], accepted_child_count: int, child_order_ids: List[int], batches: List[Dict[str, Any]]) -> CanonicalLadderResult:
+        reconcile_reason = (
+            "" if all(child["valid"] for child in validation)
+            else "INVALID_PRECISION"
+        )
+
+        def _ladder_result(*, status: str, verified: bool, partial: bool, submitted_requests: Sequence[Mapping[str, Any]], accepted_child_count: int, child_order_ids: List[int], batches: List[Dict[str, Any]], rejected_count: int = 0, uncertain_count: int = 0, attempted: bool = False) -> CanonicalLadderResult:
             submitted_total = sum((_decimal_or_none(req.get("quantity")) or Decimal("0")) for req in submitted_requests)
             return CanonicalLadderResult(
                 symbol=_canonical_symbol_from_request(requested_symbol),
                 side=requested_side,
                 distribution=distribution,
                 requested_order_count=order_count,
-                submitted_order_count=len(submitted_requests),
+                submitted_order_count=accepted_child_count,
                 requested_volume=_decimal_text(total_volume),
                 submitted_volume=_decimal_text(submitted_total),
-                batch_count=1 if submitted_requests else 0,
+                batch_count=1 if attempted else 0,
                 verified=verified,
                 partial=partial,
                 status=status,
                 accepted_child_count=accepted_child_count,
-                omitted_order_count=(order_count - len(submitted_requests)) or None,
+                rejected_child_count=rejected_count,
+                uncertain_child_count=uncertain_count,
+                not_attempted_child_count=0 if attempted else order_count,
+                omitted_order_count=None,
                 omitted_below_minimum=omitted_below_minimum or None,
                 child_order_ids=child_order_ids or None,
                 batches=batches or None,
@@ -2652,6 +2629,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 ladder=_ladder_result(status="failed", verified=False, partial=False, submitted_requests=[], accepted_child_count=0, child_order_ids=[], batches=[]),
             )
 
+        # Payload preparation cannot submit orders.
         try:
             batch_payload = _build_hibachi_ladder_payload(
                 credentials=credentials,
@@ -2660,96 +2638,256 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 order_requests=final_requests,
                 market_payload=market_payload if isinstance(market_payload, dict) else {},
             )
-            response_payload = _submit_order_batch(credentials, batch_payload)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return make_failure(
                 operation="ladder",
                 exchange=name,
                 account=credentials["account"],
-                code="ORDER_SUBMISSION_FAILED",
-                message="Hibachi ladder submission failed.",
+                code="LADDER_PAYLOAD_FAILED",
+                message="Hibachi payload preparation failed. No orders submitted.",
                 exchange_reason=_redact(sanitize_error_message(str(exc))),
-                ladder=_ladder_result(status="failed", verified=False, partial=False, submitted_requests=[], accepted_child_count=0, child_order_ids=[], batches=[]),
+                ladder=_ladder_result(
+                    status="failed",
+                    verified=False,
+                    partial=False,
+                    submitted_requests=[],
+                    accepted_child_count=0,
+                    child_order_ids=[],
+                    batches=[],
+                ),
             )
 
-        rows = _coerce_hibachi_order_rows(response_payload)
-        accepted_pairs: List[Tuple[Mapping[str, Any], int]] = []
-        batches: List[Dict[str, Any]] = []
-        for index, row in enumerate(rows):
-            order_id = _parse_optional_int(row.get("orderId") or row.get("order_id"))
-            status = str(row.get("status") or "").strip().lower() or "accepted"
+        # Once submission starts, an exception cannot prove rejection.
+        try:
+            response_payload = _submit_order_batch(
+                credentials, batch_payload
+            )
+        except Exception as exc:
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=credentials["account"],
+                code="LADDER_SUBMISSION_UNCERTAIN",
+                message=(
+                    "Hibachi batch submission outcome is unknown. "
+                    "Do not resubmit. Check existing orders and fills."
+                ),
+                exchange_reason=_redact(sanitize_error_message(str(exc))),
+                ladder=_ladder_result(
+                    status="uncertain",
+                    verified=False,
+                    partial=False,
+                    submitted_requests=[],
+                    accepted_child_count=0,
+                    child_order_ids=[],
+                    batches=[],
+                    uncertain_count=order_count,
+                    attempted=True,
+                ),
+            )
+
+        # Preserve response positions, including malformed entries.
+        if isinstance(response_payload, list):
+            rows = response_payload
+        elif isinstance(response_payload, Mapping):
+            rows = response_payload.get("orders")
+            if not isinstance(rows, list):
+                rows = []
+        else:
+            rows = []
+
+        parsed = []
+        id_counts = {}
+
+        for row in rows:
+            if not isinstance(row, Mapping):
+                parsed.append((None, "", False))
+                continue
+
+            oid = _parse_optional_int(
+                row.get("orderId") or row.get("order_id")
+            )
+
+            if oid is not None and oid <= 0:
+                oid = None
+
+            status = str(row.get("status") or "").strip().lower()
+
+            if oid is not None:
+                id_counts[oid] = id_counts.get(oid, 0) + 1
+
+            parsed.append((oid, status, True))
+
+        ids = []
+        rejected_count = 0
+        batches = []
+
+        # An oversized response cannot be reconciled reliably.
+        malformed_response = len(rows) > order_count
+
+        for index, (oid, status, valid_row) in enumerate(parsed):
+            outcome = "uncertain"
+
+            if not malformed_response and valid_row:
+                if status == "failed" and oid is None:
+                    rejected_count += 1
+                    outcome = "rejected"
+
+                elif (
+                    oid is not None
+                    and id_counts.get(oid) == 1
+                    and status not in {
+                        "failed", "rejected", "error",
+                        "cancelled", "canceled",
+                    }
+                ):
+                    ids.append(oid)
+                    outcome = "acknowledged"
+
             batches.append({
                 "index": index + 1,
-                "status": status,
-                "order_id": order_id,
-                "response": _redact(_describe_hibachi_submit_response({"orders": [row]})),
+                "status": outcome,
+                "exchange_status": status,
+                "order_id": oid,
             })
-            if order_id is not None and index < len(final_requests):
-                accepted_pairs.append((final_requests[index], order_id))
-        rejections = _extract_hibachi_submit_rejections(response_payload)
-        accepted_child_count = len(accepted_pairs)
-        child_order_ids = [order_id for _req, order_id in accepted_pairs]
-        if rejections:
-            result = _ladder_result(
-                status="partial" if accepted_child_count else "failed",
-                verified=False,
-                partial=bool(accepted_child_count),
-                submitted_requests=[req for req, _oid in accepted_pairs],
-                accepted_child_count=accepted_child_count,
-                child_order_ids=child_order_ids,
-                batches=batches,
-            )
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=credentials["account"],
-                code="ORDER_REJECTED",
-                message="One or more Hibachi ladder orders were rejected before creation.",
-                exchange_reason=" | ".join(rejections),
-                ladder=result,
-            )
-        if accepted_child_count != len(final_requests):
-            result = _ladder_result(
-                status="partial" if accepted_child_count else "failed",
-                verified=False,
-                partial=accepted_child_count > 0,
-                submitted_requests=[req for req, _oid in accepted_pairs],
-                accepted_child_count=accepted_child_count,
-                child_order_ids=child_order_ids,
-                batches=batches,
-            )
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=credentials["account"],
-                code="ORDER_SUBMISSION_FAILED",
-                message="Hibachi ladder submission did not return order IDs for every child.",
-                exchange_reason=_describe_hibachi_submit_response(response_payload),
-                ladder=result,
-            )
 
-        verified = True
-        for request_child, order_id in accepted_pairs:
-            child_verified = _verify_submitted_order(
-                credentials,
-                descriptor=descriptor,
-                side=requested_side,
-                submitted_volume=_decimal_or_none(request_child.get("quantity")) or Decimal("0"),
-                submitted_price=_decimal_or_none(request_child.get("price")) or Decimal("0"),
-                exchange_order_id=order_id,
-            )
-            if not child_verified:
-                verified = False
-                break
-        result = _ladder_result(
-            status="success" if verified else "submitted",
-            verified=verified,
-            partial=False,
-            submitted_requests=final_requests,
-            accepted_child_count=accepted_child_count,
-            child_order_ids=child_order_ids,
-            batches=batches,
+        accepted_count = len(ids)
+        uncertain_count = (
+            order_count - accepted_count - rejected_count
         )
+
+        # Reconcile acknowledged IDs independently of response order.
+        requests_by_price = {
+            child["price"]: child
+            for child in final_requests
+        }
+
+        matched_requests = []
+        matched_prices = set()
+        pending_ids = set(ids)
+
+        def reconcile_row(raw, expected_id=None):
+            try:
+                if not isinstance(raw, Mapping):
+                    return
+
+                actual_id = _parse_optional_int(
+                    raw.get("orderId") or raw.get("order_id")
+                )
+
+                if actual_id not in pending_ids:
+                    return
+
+                if expected_id is not None and actual_id != expected_id:
+                    return
+
+                price = _decimal_or_none(raw.get("price"))
+
+                if price is None or not price.is_finite():
+                    return
+
+                child = requests_by_price.get(price)
+
+                if child is None or price in matched_prices:
+                    return
+
+                if not _hibachi_order_matches_submission(
+                    raw,
+                    descriptor=descriptor,
+                    side=requested_side,
+                    submitted_volume=child["quantity"],
+                    submitted_price=child["price"],
+                ):
+                    return
+
+                matched_prices.add(price)
+                matched_requests.append(child)
+                pending_ids.remove(actual_id)
+
+            except Exception:
+                # Malformed read-back evidence cannot verify a child.
+                return
+
+        # Initial direct lookup of each acknowledged order.
+        for oid in ids:
+            try:
+                reconcile_row(
+                    _fetch_order_by_id(credentials, oid),
+                    expected_id=oid,
+                )
+            except Exception:
+                continue
+
+        # Poll account-wide open orders once per round,
+        # rather than once per child.
+        attempts = max(1, int(_ORDER_VERIFICATION_ATTEMPTS))
+
+        for attempt in range(attempts):
+            if not pending_ids:
+                break
+
+            try:
+                open_rows = _fetch_open_orders(credentials)
+
+                if isinstance(open_rows, list):
+                    for raw in open_rows:
+                        reconcile_row(raw)
+            except Exception:
+                pass
+
+            if pending_ids and attempt + 1 < attempts:
+                time.sleep(
+                    max(0.0, float(_ORDER_VERIFICATION_SLEEP_SECONDS))
+                )
+
+        # Recently filled or closed orders may no longer be open.
+        if pending_ids:
+            try:
+                history_rows = _fetch_recent_order_history(
+                    credentials,
+                    lookback_ms=10 * 60 * 1000,
+                )
+
+                if isinstance(history_rows, list):
+                    for raw in history_rows:
+                        reconcile_row(raw)
+            except Exception:
+                pass
+
+        verified = (
+            accepted_count == order_count
+            and uncertain_count == 0
+            and rejected_count == 0
+            and len(matched_requests) == order_count
+        )
+
+        if verified:
+            status = "success"
+        elif uncertain_count:
+            status = "uncertain"
+        elif accepted_count == order_count:
+            status = "submitted"
+        elif accepted_count:
+            status = "partial"
+        else:
+            status = "failed"
+
+        # Volume is independently matched, not inferred from IDs.
+        reported_requests = matched_requests
+
+        result = _ladder_result(
+            status=status,
+            verified=verified,
+            partial=0 < accepted_count < order_count,
+            submitted_requests=reported_requests,
+            accepted_child_count=accepted_count,
+            child_order_ids=ids,
+            batches=batches,
+            rejected_count=rejected_count,
+            uncertain_count=uncertain_count,
+            attempted=True,
+        )
+
         if verified:
             return make_success(
                 operation="ladder",
@@ -2757,13 +2895,39 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 account=credentials["account"],
                 ladder=result,
             )
+
+        if status == "submitted":
+            return make_success(
+                operation="ladder",
+                exchange=name,
+                account=credentials["account"],
+                ladder=result,
+                data={
+                    "verification_delayed": True,
+                    "retry_safe": False,
+                    "message": (
+                        "All children acknowledged; independent verification incomplete. "
+                        "Check existing orders and fills before retrying."
+                    ),
+                },
+            )
+
+        code = (
+            "LADDER_SUBMISSION_UNCERTAIN"
+            if uncertain_count
+            else "ORDER_REJECTED"
+        )
+
         return make_failure(
             operation="ladder",
             exchange=name,
             account=credentials["account"],
-            code="VERIFICATION_FAILED",
-            message="Ladder submission could not be fully verified on Hibachi.",
-            exchange_reason=_describe_hibachi_submit_response(response_payload),
+            code=code,
+            message=(
+                f"Hibachi acknowledged {accepted_count} of {order_count} orders; "
+                f"{rejected_count} rejected, {uncertain_count} uncertain. "
+                "Check existing orders and fills before resubmitting."
+            ),
             ladder=result,
         )
     finally:
@@ -2859,6 +3023,7 @@ def _verify_submitted_order(
     submitted_volume: Decimal,
     submitted_price: Decimal,
     exchange_order_id: Optional[int],
+    require_order_id: bool = False,
 ) -> bool:
     """Verify a submitted order against Hibachi's eventually-consistent reads.
 
@@ -2870,6 +3035,29 @@ def _verify_submitted_order(
     history as a final fallback for orders that were accepted but are no
     longer open.
     """
+    def matches(raw):
+        if require_order_id:
+            if exchange_order_id is None:
+                return False
+
+            if not isinstance(raw, Mapping):
+                return False
+
+            actual_id = _parse_optional_int(
+                raw.get("orderId") or raw.get("order_id")
+            )
+
+            if actual_id != exchange_order_id:
+                return False
+
+        return _hibachi_order_matches_submission(
+            raw,
+            descriptor=descriptor,
+            side=side,
+            submitted_volume=submitted_volume,
+            submitted_price=submitted_price,
+        )
+
     attempts = max(1, int(_ORDER_VERIFICATION_ATTEMPTS))
     for attempt in range(attempts):
         if exchange_order_id is not None:
@@ -2877,26 +3065,14 @@ def _verify_submitted_order(
                 confirmed = _fetch_order_by_id(credentials, exchange_order_id)
             except Exception:
                 confirmed = None
-            if _hibachi_order_matches_submission(
-                confirmed,
-                descriptor=descriptor,
-                side=side,
-                submitted_volume=submitted_volume,
-                submitted_price=submitted_price,
-            ):
+            if matches(confirmed):
                 return True
         try:
             open_orders = _fetch_open_orders(credentials)
         except Exception:
             open_orders = []
         for order in open_orders:
-            if _hibachi_order_matches_submission(
-                order,
-                descriptor=descriptor,
-                side=side,
-                submitted_volume=submitted_volume,
-                submitted_price=submitted_price,
-            ):
+            if matches(order):
                 return True
         if attempt + 1 < attempts:
             time.sleep(max(0.0, float(_ORDER_VERIFICATION_SLEEP_SECONDS)))
@@ -2906,13 +3082,7 @@ def _verify_submitted_order(
     except Exception:
         recent_orders = []
     for order in recent_orders:
-        if _hibachi_order_matches_submission(
-            order,
-            descriptor=descriptor,
-            side=side,
-            submitted_volume=submitted_volume,
-            submitted_price=submitted_price,
-        ):
+        if matches(order):
             return True
     return False
 
@@ -3114,13 +3284,32 @@ def _uint_to_bytes(value: int, width: int) -> bytes:
     return int(value).to_bytes(width, byteorder="big", signed=False)
 
 
-def _next_hibachi_nonce() -> int:
-    """Return a microsecond timestamp nonce.
+_HIBACHI_NONCE_LOCK = threading.Lock()
+_HIBACHI_LAST_NONCE = 0
 
-    Hibachi accepts milliseconds or microseconds; we use microseconds so
-    rapid successive submissions in the same second remain unique.
-    """
-    return int(time.time_ns() // 1_000)
+
+def _next_hibachi_nonce(count: int = 1) -> int:
+    """Atomically reserve consecutive microsecond nonces."""
+    global _HIBACHI_LAST_NONCE
+
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or count <= 0
+    ):
+        raise ValueError("INVALID_NONCE_RESERVATION_COUNT")
+
+    with _HIBACHI_NONCE_LOCK:
+        now = int(time.time_ns() // 1_000)
+
+        first = max(
+            now,
+            _HIBACHI_LAST_NONCE + 1,
+        )
+
+        _HIBACHI_LAST_NONCE = first + count - 1
+
+        return first
 
 
 def _require_contract_id(descriptor: Mapping[str, Any]) -> int:

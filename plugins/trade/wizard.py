@@ -664,9 +664,9 @@ class TradeWizard:
             return self._handle_ladder_side(chat_key, suffix)
         if state.state == "ladder_confirm":
             return self._handle_ladder_confirm(chat_key, suffix)
-        if state.state == "ladder_submitting" and state.exchange in {"pacifica", "lighter", "aftermath", "edgex"}:
+        if state.state == "ladder_submitting" and state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi"}:
             # A duplicate Telegram Confirm must not create a second ladder.
-            venue = {"pacifica": "Pacifica", "lighter": "Lighter", "edgex": "EdgeX"}.get(state.exchange or "", "Aftermath")
+            venue = {"pacifica": "Pacifica", "lighter": "Lighter", "edgex": "EdgeX", "hibachi": "Hibachi"}.get(state.exchange or "", "Aftermath")
             return Screen(text=f"{venue} ladder already submitting; wait for its result.",
                           buttons=[], state="ladder_submitting")
         if state.state == "ladder_result":
@@ -2916,10 +2916,10 @@ class TradeWizard:
         if suffix != "confirm" and suffix != "resume":
             return self._render_ladder_confirm(chat_key)
         state = self._state_for(chat_key)
-        if suffix == "resume" and state.exchange == "edgex":
+        if suffix == "resume" and state.exchange in {"edgex", "hibachi"}:
             return Screen(
                 text=(
-                    "EdgeX ladder resume is not supported. "
+                    f"{'Hibachi' if state.exchange == 'hibachi' else 'EdgeX'} ladder resume is not supported. "
                     "Check existing orders and fills before "
                     "creating another ladder."
                 ),
@@ -2977,15 +2977,27 @@ class TradeWizard:
             request["total_volume_underlying"] = state.ladder.get("total_volume_underlying")
             request["volume_unit"] = state.ladder.get("qty_unit") or ""
             request["contract_size"] = state.ladder.get("contract_size") or ""
-        if state.exchange in {"pacifica", "lighter", "aftermath", "edgex"}:
+        if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi"}:
             # Mark before calling the blocking desk: concurrent Confirm
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
         try:
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
-            if state.exchange in {"pacifica", "lighter", "aftermath", "edgex"}:
+            if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi"}:
                 state.state = "ladder_result"
+
+            if state.exchange == "hibachi":
+                return Screen(
+                    text=(
+                        "Hibachi ladder submission outcome is unknown. "
+                        "Do not resubmit the entire ladder. "
+                        "Check existing orders and fills first."
+                    ),
+                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                    state="ladder_result",
+                )
+
             raise
         state.state = "ladder_result"
         lines = ["Ladder"]
@@ -3015,7 +3027,7 @@ class TradeWizard:
             )
             if not response.success:
                 lines.extend(_render_error_lines(response.error, "Ladder submission failed."))
-        elif response.exchange == "edgex" and ladder_obj is not None:
+        elif response.exchange in {"edgex", "hibachi"} and ladder_obj is not None:
             if ladder_obj.verified:
                 headline = "☑ Ladder Successfully Placed"
             elif ladder_obj.status == "submitted":
@@ -3037,7 +3049,11 @@ class TradeWizard:
                 f"Uncertain orders: {ladder_obj.uncertain_child_count or 0}",
                 f"Not attempted: {ladder_obj.not_attempted_child_count or 0}",
                 f"Requested volume: {ladder_obj.requested_volume}",
-                f"Acknowledged volume: {ladder_obj.submitted_volume}",
+                (
+                    f"Independently matched volume: {ladder_obj.submitted_volume}"
+                    if response.exchange == "hibachi"
+                    else f"Acknowledged volume: {ladder_obj.submitted_volume}"
+                ),
                 f"Verified: {'Yes' if ladder_obj.verified else 'No'}",
             ])
 
