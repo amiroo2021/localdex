@@ -606,6 +606,7 @@ def build_ladder_prices(
     allow_duplicate_prices: bool = True,
     rounding: str = "nearest",
     single_order: str = "midpoint",
+    price_tick_tiers=None,
 ) -> List[Decimal]:
     """Generate linear prices within the requested range.
 
@@ -663,6 +664,8 @@ def build_ladder_prices(
 
         return Decimal(lcm(ai, bi)) / Decimal(denominator)
 
+    tiers = normalize_price_tick_tiers(price_tick_tiers)
+
     base_tick = price_increment
 
     if max_decimal_places is not None:
@@ -677,6 +680,13 @@ def build_ladder_prices(
 
         if base_tick > 0:
             if Fraction(price) % Fraction(base_tick):
+                return False
+
+        if tiers:
+            tier_tick = price_tick_for_value(
+                price, tiers, base_tick
+            )
+            if Fraction(price) % Fraction(tier_tick):
                 return False
 
         if max_significant_figures is None:
@@ -718,6 +728,69 @@ def build_ladder_prices(
                 )
 
         candidates = set()
+
+        if tiers:
+            band_lower = Decimal("0")
+
+            for band_upper, tier_tick in tiers:
+                band_tick = common_increment(
+                    base_tick, tier_tick
+                )
+
+                band_ticks = {
+                    common_increment(tick, band_tick)
+                    for tick in ticks
+                }
+
+                for tick in band_ticks:
+                    if tick <= 0:
+                        continue
+
+                    low = max(lower, band_lower)
+                    high = upper
+
+                    if band_upper is not None:
+                        high = min(high, band_upper)
+
+                    if low > high:
+                        continue
+
+                    target = min(max(raw, low), high)
+
+                    ratio = Fraction(target) / Fraction(tick)
+
+                    units = {
+                        floor(ratio),
+                        ceil(ratio),
+                        ceil(Fraction(low) / Fraction(tick)),
+                        floor(Fraction(high) / Fraction(tick)),
+                    }
+
+                    if band_upper is not None:
+                        units.add(
+                            ceil(
+                                Fraction(band_upper)
+                                / Fraction(tick)
+                            ) - 1
+                        )
+
+                    for unit in units:
+                        candidate = Decimal(unit) * tick
+
+                        if candidate < band_lower:
+                            continue
+
+                        if (
+                            band_upper is not None
+                            and candidate >= band_upper
+                        ):
+                            continue
+
+                        if valid(candidate):
+                            candidates.add(candidate)
+
+                if band_upper is not None:
+                    band_lower = band_upper
 
         for tick in ticks:
             if tick <= 0:
@@ -1269,3 +1342,58 @@ def validate_ladder_child_math(
         return "NOTIONAL_BELOW_MINIMUM"
 
     return None
+
+
+def normalize_price_tick_tiers(tiers):
+    """Normalize ascending, exclusive price bands.
+
+    Each tier is (exclusive_upper_bound, tick).
+    None denotes the final unbounded tier.
+    """
+    from decimal import Decimal
+
+    if not tiers:
+        return ()
+
+    normalized = []
+    previous = Decimal("0")
+
+    for index, (upper, tick) in enumerate(tiers):
+        tick = Decimal(str(tick))
+
+        if not tick.is_finite() or tick <= 0:
+            raise ValueError("INVALID_PRICE_TIER_TICK")
+
+        if upper is None:
+            if index != len(tiers) - 1:
+                raise ValueError("UNBOUNDED_TIER_NOT_LAST")
+        else:
+            upper = Decimal(str(upper))
+
+            if not upper.is_finite() or upper <= previous:
+                raise ValueError("INVALID_PRICE_TIER_BOUND")
+
+            previous = upper
+
+        normalized.append((upper, tick))
+
+    if normalized[-1][0] is not None:
+        raise ValueError("MISSING_UNBOUNDED_PRICE_TIER")
+
+    return tuple(normalized)
+
+
+def price_tick_for_value(price, tiers, default_tick):
+    """Return the applicable tick using exclusive upper bounds."""
+    from decimal import Decimal
+
+    price = Decimal(str(price))
+
+    if not price.is_finite() or price <= 0:
+        raise ValueError("INVALID_PRICE")
+
+    for upper, tick in tiers:
+        if upper is None or price < upper:
+            return tick
+
+    return Decimal(str(default_tick))
