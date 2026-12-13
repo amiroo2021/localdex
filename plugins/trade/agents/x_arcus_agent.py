@@ -37,6 +37,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from ..ladder_math import (
+    build_ladder_prices,
+    allocate_constrained_ladder_sizes,
+)
+
 from ..canonical import (
     CanonicalCancelGroupResult,
     CanonicalInstrument,
@@ -1128,6 +1133,16 @@ def _resolve_market(symbol: str) -> Dict[str, Any]:
         "price_precision": _decimal_places(market.get("tickSize")),
         "size_precision": _decimal_places(market.get("stepSize")),
         "min_notional": min_notional,
+        "min_order_size": _decimal_or_zero(
+            market.get("minOrderSize")
+        ),
+        "max_order_size": _decimal_or_zero(
+            market.get("maxOrderSize")
+        ),
+        "price_tick_tiers": tuple(
+            (tier.get("upToPrice"), tier["tick"])
+            for tier in (market.get("tickTiers") or [])
+        ),
     }
 
 
@@ -1384,119 +1399,30 @@ def _fetch_open_orders_for_account(credentials: Dict[str, Any]) -> List[Dict[str
 # Ladder implementation
 # ===========================================================================
 #
-# Mirrors the algorithm used by x_hyperliquid_agent / x_lighter_agent /
-# x_raydium_agent / x_rise_agent. Differences specific to Arcus:
+# All ladder price and quantity mathematics are delegated
+# to the shared ladder_math module.
 #
-#   * Body for each child uses the Arcus writable schema (orderSide /
-#     orderType / timeInForce / goodTilTime / timestamp) — built via
-#     _build_new_order_payload_body().
-#   * Each element's signature is the typed-payload signature for /v1/placeOrder
-#     (Scheme 1, op=1), computed with the same builder + serializer the
-#     single-order path uses.
-#   * Children are submitted via POST /v1/batchPlaceOrders in chunks of 10
-#     (the wizard contract; well within Arcus's per-batch limit of 100).
-#   * Children whose notional is below Arcus's $10 floor are omitted
-#     (Arcus rejects them outright) and NOT redistributed — the survivors
-#     keep their original sizes. This matches the user spec and the
-#     lighter/raydium simpler semantics.
-#   * `r` is the typed payload's `r` field — 1 = reduce-only, 0 otherwise.
-#     Arcus does not support reduce-only on ladders in this first cut.
+# Arcus-specific responsibilities:
+#   * Supply market tick tiers and quantity constraints.
+#   * Preserve independent children at duplicate prices.
+#   * Convert validated prices and quantities into native
+#     base ticks and quantity quantums for signing.
+#   * Sign each child individually using Scheme 1.
+#   * Submit batches of up to 100 children.
+#   * Reconcile exchange responses.
 #
-# Half-Gaussian orientation (per the wizard docs / convention):
-#   SELL: lowest volume at the START price (close to market) and largest
-#         volume at the END price (far from market).
-#   BUY : mirror image — largest volume at the START (high, close to market)
-#         and lowest at the END (low, far from market).
-# The weight function below produces this orientation identically for both
-# sides by indexing weights so that index 0 → largest weight for SELL,
-# smallest for BUY; we then assign prices so that SELL index 0 lands on the
-# lowest price (start) and BUY index 0 lands on the highest price (start).
-
-import math
-
-_ARCUS_BATCH_SIZE = 10  # children per /v1/batchPlaceOrders request (user contract)
-_ARCUS_MIN_NOTIONAL_USD = Decimal("10")  # Arcus rejects sub-$10 orders outright
+# Half Gaussian: smallest quantity at START and largest
+# quantity at END, for both BUY and SELL.
+#
+# Opening ladders use the market's minimum notional,
+# minimum quantity and maximum quantity. Redistribution
+# is handled exclusively by ladder_math.
+#
+# Reduce-only ladders are not supported by this path.
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    span = Decimal(order_count - 1)
-    weights: List[Decimal] = []
-    for index in range(order_count):
-        # Half-Gaussian with σ=1 truncated to z∈[0,3]: index 0 → z=3 (smallest
-        # weight), index N-1 → z=0 (largest weight). Same orientation as the
-        # other agents; for SELL, lowest price (index 0 in price assignment) =
-        # smallest volume; for BUY, the inverse.
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
-
-
-def _quantize_to_increment(value: Decimal, increment: Decimal) -> Decimal:
-    if increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    units = (value / increment).to_integral_value(rounding=ROUND_HALF_UP)
-    return units * increment
-
-
-def _build_ladder_prices(start_price: Decimal, end_price: Decimal, order_count: int, price_increment: Decimal) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    if order_count == 1:
-        return [_quantize_to_increment((start_price + end_price) / Decimal("2"), price_increment)]
-    span = end_price - start_price
-    step = span / Decimal(order_count - 1)
-    raw_prices = [start_price + step * Decimal(index) for index in range(order_count)]
-    prices = [_quantize_to_increment(p, price_increment) for p in raw_prices]
-    # Enforce monotonicity after tick quantization (which can collapse adjacent
-    # prices to the same tick).
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
-
-
-def _allocate_ladder_sizes(total_volume: Decimal, order_count: int, size_increment: Decimal, distribution: str) -> Tuple[List[Decimal], Decimal]:
-    if size_increment <= 0:
-        raise ValueError("INVALID_INCREMENT")
-    total_units = int((total_volume / size_increment).to_integral_value(rounding=ROUND_HALF_UP))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
-        raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(
-            range(order_count),
-            key=lambda index: (remainders[index], -index),
-            reverse=True,
-        )
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * size_increment for units in allocation]
-    return sizes, Decimal(total_units) * size_increment
+_ARCUS_BATCH_SIZE = 100  # documented batchPlaceOrders maximum
+_ARCUS_MIN_NOTIONAL_USD = Decimal("5")  # documented fallback
 
 
 def _build_new_order_payload_body(
@@ -1553,45 +1479,45 @@ def _build_arcus_ladder_children(
     price_precision: int,
     min_notional: Decimal,
     batch_id_prefix: str,
+    min_order_size: Decimal = Decimal("0"),
+    max_order_size: Decimal = Decimal("0"),
+    price_tick_tiers=None,
 ) -> Tuple[List[Dict[str, Any]], Decimal, int, int]:
-    """Build the ladder child orders with omit-below-min-notional.
+    """Build independent children using shared ladder mathematics."""
 
-    Returns (children, kept_volume_increment_units, omitted_below_minimum_count,
-    submitted_count). Children are dicts with the raw fields ready for
-    `_build_typed_payload_for_child` + the HTTP body builder — this fn only
-    does price/size math + the <$10 filter.
+    prices = build_ladder_prices(
+        start_price,
+        end_price,
+        order_count,
+        price_increment,
+        price_tick_tiers=price_tick_tiers,
+        allow_duplicate_prices=True,
+        rounding="nearest",
+        single_order="midpoint",
+    )
 
-    Adjacent children whose price collapses to the same tick are merged (size
-    summed) — same as every other agent's ladder.
+    sizes = allocate_constrained_ladder_sizes(
+        prices,
+        total_volume,
+        size_increment,
+        distribution,
+        min_qty=min_order_size,
+        max_qty=max_order_size,
+        min_notional=min_notional,
+    )
 
-    `min_notional` is in the market's quote currency (USD). A child is kept iff
-    price × size ≥ min_notional; otherwise it is omitted (not redistributed).
-    """
-    prices = _build_ladder_prices(start_price, end_price, order_count, price_increment)
-    sizes, submitted_volume = _allocate_ladder_sizes(total_volume, order_count, size_increment, distribution)
-    children: List[Dict[str, Any]] = []
-    omitted_below_minimum = 0
-    kept_volume = Decimal("0")
-    for index, (price, size) in enumerate(zip(prices, sizes)):
-        if size <= 0:
-            continue
-        # Omit children below the $10 notional floor — Arcus rejects them
-        # outright, and per the simpler semantics we don't redistribute.
-        if min_notional is not None and price * size < min_notional:
-            omitted_below_minimum += 1
-            continue
-        if children and children[-1]["price"] == price:
-            children[-1]["size"] = children[-1]["size"] + size
-            kept_volume += size
-            continue
-        children.append({
+    children = [
+        {
             "index": index,
             "price": price,
             "size": size,
             "client_id": f"{batch_id_prefix}-{index:03d}",
-        })
-        kept_volume += size
-    return children, kept_volume, omitted_below_minimum, len(children)
+        }
+        for index, (price, size)
+        in enumerate(zip(prices, sizes))
+    ]
+
+    return children, sum(sizes, Decimal("0")), 0, len(children)
 
 
 def _sign_arcus_ladder_child(
@@ -1636,7 +1562,7 @@ def _submit_arcus_ladder_batch(
     timestamp_ns: Optional[int] = None,
     good_til_time_us: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """POST /v1/batchPlaceOrders for one chunk of children (≤10).
+    """POST /v1/batchPlaceOrders for one chunk of children (≤100).
 
     Each child is signed with its own typed payload; the `X-Signature` header
     is set to the first child's signature (Arcus verifies per-element). The
@@ -1756,8 +1682,8 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation="ladder", exchange=name, account=account, code="MISSING_SYMBOL", message="Symbol is required.")
     if requested_side not in {"buy", "sell"}:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_SIDE", message="Side must be buy or sell.")
-    if distribution not in {"uniform", "half_gaussian"}:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_DISTRIBUTION", message="Distribution must be uniform or half_gaussian.")
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
+        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_DISTRIBUTION", message="Distribution must be uniform, half_gaussian or gaussian.")
     if order_count <= 0:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_ORDER_COUNT", message="Order count must be positive.")
     if total_volume <= 0:
@@ -1781,16 +1707,11 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     size_precision = int(market["size_precision"])
     price_precision = int(market["price_precision"])
     min_notional = _decimal_or_zero(market.get("min_notional"))
-    # Arcus's hard floor is $10 notional regardless of the market's per-order
-    # min_notional (which is typically the same value). Whichever is larger.
-    effective_min_notional = max(_ARCUS_MIN_NOTIONAL_USD, min_notional) if min_notional > 0 else _ARCUS_MIN_NOTIONAL_USD
-
-    # Preflight intentionally omitted: total_volume is a base-asset
-    # quantity (e.g. 3 BTC, 100 SOL), not USD. Comparing it directly to
-    # the per-child USD notional floor (effective_min_notional) was a unit
-    # mismatch. The per-child check inside _build_arcus_ladder_children
-    # (price * size < effective_min_notional) is the correct USD-side check
-    # and is enforced there.
+    effective_min_notional = (
+        min_notional
+        if min_notional > 0
+        else _ARCUS_MIN_NOTIONAL_USD
+    )
 
     # The actual `ct` (timestamp_ns) and `g` (good_til_time_us) are computed
     # per-batch by `_submit_arcus_ladder_batch` — that's why we don't set
@@ -1799,22 +1720,38 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     # ladder spans more than one batch.
 
     batch_id_prefix = f"arcus-ladder-{uuid.uuid4().hex[:8]}"
-    children, kept_volume, omitted_below_minimum, kept_count = _build_arcus_ladder_children(
-        credentials=credentials,
-        market_id=market_id,
-        price_increment=tick_size,
-        size_increment=step_size,
-        side=requested_side,
-        distribution=distribution,
-        order_count=order_count,
-        total_volume=total_volume,
-        start_price=start_price,
-        end_price=end_price,
-        size_precision=size_precision,
-        price_precision=price_precision,
-        min_notional=effective_min_notional,
-        batch_id_prefix=batch_id_prefix,
-    )
+    try:
+        children, kept_volume, omitted_below_minimum, kept_count = _build_arcus_ladder_children(
+            credentials=credentials,
+            market_id=market_id,
+            price_increment=tick_size,
+            size_increment=step_size,
+            side=requested_side,
+            distribution=distribution,
+            order_count=order_count,
+            total_volume=total_volume,
+            start_price=start_price,
+            end_price=end_price,
+            size_precision=size_precision,
+            price_precision=price_precision,
+            min_notional=effective_min_notional,
+            batch_id_prefix=batch_id_prefix,
+            min_order_size=market.get(
+                "min_order_size", Decimal("0")
+            ),
+            max_order_size=market.get(
+                "max_order_size", Decimal("0")
+            ),
+            price_tick_tiers=market.get("price_tick_tiers"),
+        )
+    except (ValueError, ArithmeticError) as exc:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=account,
+            code="LADDER_PLAN_INVALID",
+            message=sanitize_error_message(str(exc)),
+        )
 
     # Attach per-child derived values needed for the signed payload builder.
     # `good_til_time_us` is intentionally NOT set here — each batch computes
@@ -1842,7 +1779,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(
             operation="ladder", exchange=name, account=account,
             code="LADDER_TOO_FEW_VALID_CHILDREN",
-            message=f"Fewer than two ladder children survived the ${_ARCUS_MIN_NOTIONAL_USD} notional filter ({kept_count} kept, {omitted_below_minimum} omitted below floor).",
+            message="A ladder requires at least two valid children.",
             ladder=ladder,
         )
 
@@ -3797,7 +3734,6 @@ def _execute_cancel_order(request: Dict[str, Any]) -> CanonicalResponse:
     if verified:
         return make_success(operation="cancel_order", exchange=name, account=account, order_state=state)
     return make_failure(operation="cancel_order", exchange=name, account=account, code="VERIFICATION_FAILED", message="Cancel could not be verified.", order_state=state)
-
 
 
 def execute(request: Dict[str, Any]) -> CanonicalResponse:
