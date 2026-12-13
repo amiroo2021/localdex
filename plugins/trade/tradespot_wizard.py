@@ -2,7 +2,7 @@
 
 This wizard is intentionally separate from the existing /trade wizard:
 
-* separate SpotDesk discovery (``x_<exchange>_agent_spot.py`` only);
+* separate SpotDesk discovery (``x_<exchange>_spot_agent.py`` only);
 * separate callback namespace (``tradespot:``);
 * separate in-memory state.
 
@@ -463,7 +463,7 @@ class TradeSpotWizard:
                 text=(
                     "🟦 Spot Trading\n\n"
                     "No spot exchanges are currently available.\n"
-                    "Add a valid x_<exchange>_agent_spot.py module and try again."
+                    "Add a valid x_<exchange>_spot_agent.py module and try again."
                 ),
                 buttons=[[_button_row(*BUTTON_CLOSE)]],
                 state="select_exchange",
@@ -1426,7 +1426,7 @@ class TradeSpotWizard:
             return getter(exchange)
         try:
             import importlib
-            return importlib.import_module(f"plugins.trade.agents.x_{exchange}_agent_spot")
+            return importlib.import_module(f"plugins.trade.agents.x_{exchange}_spot_agent")
         except Exception:
             return None
 

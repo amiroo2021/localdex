@@ -1,8 +1,8 @@
 """SpotDesk — spot-agent dispatcher for the /tradespot wizard.
 
 Spot agents are deliberately separate from the existing /trade agents.
-Only files named ``x_<exchange>_agent_spot.py`` or
-``x_<exchange>_spot_agent.py`` are considered here; normal
+Only files named ``x_<exchange>_spot_agent.py``
+are considered here; normal
 ``x_<exchange>_agent.py`` files are ignored.
 """
 
@@ -57,7 +57,6 @@ def _log_identity_boundary(
     logger.warning("%s", json.dumps(record, sort_keys=True, separators=(",", ":")))
 
 _SPOT_AGENT_FILENAME_PATTERNS = (
-    re.compile(r"^x_(?P<exchange>[a-z][a-z0-9_]*)_agent_spot\.py$"),
     re.compile(r"^x_(?P<exchange>[a-z][a-z0-9_]*)_spot_agent\.py$"),
 )
 _EXCLUDED_PATTERNS = (

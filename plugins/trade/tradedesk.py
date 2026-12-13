@@ -100,7 +100,7 @@ def _iter_agent_files(directory: Path) -> List[Path]:
         if not _AGENT_FILENAME_PATTERN.match(path.name):
             continue
         exchange = _exchange_name_from_filename(path.name)
-        if exchange is not None and exchange in _RETIRED_EXCHANGE_NAMES:
+        if exchange is None or exchange in _RETIRED_EXCHANGE_NAMES:
             continue
         candidates.append(path)
     return candidates
@@ -113,6 +113,8 @@ def _exchange_name_from_filename(filename: str) -> Optional[str]:
     ``"x_hyperliquid_agent.py"``), or None if the filename doesn't
     match the canonical pattern.
     """
+    if filename.endswith("_spot_agent.py"):
+        return None
     match = _AGENT_FILENAME_PATTERN.match(filename)
     if not match:
         return None
