@@ -2260,31 +2260,149 @@ def _new_order(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canon
     )
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
-    """Return per-child size weights for a ladder.
+def _ladder_distribution_weights(
+    order_count: int,
+    distribution: str,
+) -> List[Decimal]:
+    """Compatibility wrapper for shared ladder mathematics."""
+    from ..ladder_math import ladder_distribution_weights
 
-    Matches the wizard preview exactly: ``uniform`` → equal weights;
-    ``half_gaussian`` → ``exp(-((3 * (count-1-i) / (count-1))²) / 2)`` which is
-    smallest near ``start`` (i=0) and largest near ``end`` (i=count-1).
-    Same canonical math used by the Hyperliquid agent so the preview and the
-    live submission stay in sync.
-    """
-    if order_count <= 0:
-        return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weight = math.exp(-(float(z) ** 2) / 2.0)
-        weights.append(Decimal(str(weight)))
-    return weights
+    return ladder_distribution_weights(
+        order_count, distribution
+    )
+
+
+def _build_aftermath_ladder_children(
+    count: int,
+    total: Decimal,
+    start: Decimal,
+    end: Decimal,
+    side: str,
+    distribution: str,
+    tick: Decimal,
+    lot: Decimal,
+    min_notional: Decimal,
+) -> Tuple[List[Decimal], List[Decimal]]:
+    """Construct a complete constraint-aware Aftermath ladder."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        ladder_distribution_weights,
+    )
+
+    if count <= 0:
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (total, start, end, tick, lot)
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
+
+    if not min_notional.is_finite() or min_notional < 0:
+        raise ValueError("INVALID_MIN_NOTIONAL")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if count > 1:
+        if side == "buy" and end >= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+        if side == "sell" and end <= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+
+    ladder_distribution_weights(count, distribution)
+
+    # Preserve Aftermath's existing floor-price semantics.
+    # Duplicate prices remain distinct children.
+    step = (end - start) / Decimal(max(count - 1, 1))
+
+    prices = [
+        _quantize_floor(
+            end if count > 1 and i == count - 1
+            else start + step * Decimal(i),
+            tick,
+        )
+        for i in range(count)
+    ]
+
+    if any(price <= 0 for price in prices):
+        raise ValueError("INVALID_QUANTIZED_PRICE")
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=lot,
+        distribution=distribution,
+        min_qty=lot,
+        min_notional=min_notional,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("INVALID_LADDER_CHILD_COUNT")
+
+    if sum(sizes, Decimal("0")) > total:
+        raise ValueError("LADDER_VOLUME_EXCEEDED")
+
+    for price, size in zip(prices, sizes):
+        if size <= 0 or size % lot != 0:
+            raise ValueError("INVALID_CHILD_SIZE")
+        if price % tick != 0:
+            raise ValueError("INVALID_CHILD_PRICE")
+        if price * size < min_notional:
+            raise ValueError("CHILD_BELOW_MIN_NOTIONAL")
+
+    return prices, sizes
+
+
+def _aftermath_resume_plan_matches(
+    restored,
+    prices: Sequence[Decimal],
+    sizes: Sequence[Decimal],
+) -> bool:
+    """Never resume using a changed or incomplete child plan."""
+    if not isinstance(restored, list):
+        return False
+
+    if len(restored) != len(prices):
+        return False
+
+    if len(prices) != len(sizes):
+        return False
+
+    seen = set()
+    valid_states = {
+        "confirmed", "failed", "unknown", "unsubmitted"
+    }
+
+    for row in restored:
+        if not isinstance(row, dict):
+            return False
+
+        try:
+            idx = int(row["index"])
+            if idx in seen or not 0 <= idx < len(prices):
+                return False
+
+            if Decimal(str(row["price"])) != prices[idx]:
+                return False
+
+            if Decimal(str(row["size"])) != sizes[idx]:
+                return False
+
+            if row.get("state") not in valid_states:
+                return False
+
+            if not _valid_ladder_client_order_id(
+                row.get("client_order_id")
+            ):
+                return False
+
+            seen.add(idx)
+
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            return False
+
+    return len(seen) == len(prices)
 
 
 def _match_ladder_children(
@@ -2573,28 +2691,103 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     if total_volume is None or start_price is None or end_price is None:
         raise ValueError("ladder requires total_volume, start_price, and end_price")
     side = _side_text(request.get("side"))
-    distribution = str(request.get("distribution") or "uniform").lower()
+
+    distribution = str(
+        request.get("distribution") or "uniform"
+    ).strip().lower()
+
+    params = _market_params(market)
+
     try:
-        weights = _ladder_distribution_weights(count, distribution)
-    except ValueError:
-        distribution = "uniform"
-        weights = _ladder_distribution_weights(count, distribution)
-    weights_total = sum(weights) or Decimal("1")
-    start = _decimal(start_price)
-    end = _decimal(end_price)
-    price_step = (end - start) / Decimal(max(count - 1, 1))
-    requested_total = _decimal(total_volume)
-    child_prices: List[Decimal] = [start + price_step * Decimal(i) for i in range(count)]
-    child_sizes: List[Decimal] = [
-        (requested_total * w / weights_total) for w in weights
-    ]
-    # Quantize every child to Aftermath's tick/lot precision. Without this,
-    # the build endpoint rejects every order with an opaque HTTP 500 because
-    # unquantized amounts/prices don't fit the on-chain Move types.
-    tick_inc = _decimal(_price_increment(market) or "0.01")
-    lot_inc = _decimal(_size_increment(market) or "0.01")
-    child_prices_q: List[Decimal] = [_quantize_floor(p, tick_inc) for p in child_prices]
-    child_sizes_q: List[Decimal] = [_quantize_floor(s, lot_inc) for s in child_sizes]
+        raw_count = Decimal(str(
+            request.get("order_count")
+            or request.get("count")
+            or 0
+        ))
+
+        if (
+            not raw_count.is_finite()
+            or raw_count <= 0
+            or raw_count != raw_count.to_integral_value()
+        ):
+            raise ValueError("INVALID_ORDER_COUNT")
+
+        tick_inc = Decimal(str(
+            _price_increment(market)
+        ))
+        lot_inc = Decimal(str(
+            _size_increment(market)
+        ))
+
+        min_order_usd_value = Decimal(str(
+            params.get("minOrderUsdValue", "1.0")
+        ))
+
+        child_prices_q, child_sizes_q = (
+            _build_aftermath_ladder_children(
+                count=count,
+                total=Decimal(str(total_volume)),
+                start=Decimal(str(start_price)),
+                end=Decimal(str(end_price)),
+                side=side,
+                distribution=distribution,
+                tick=tick_inc,
+                lot=lot_inc,
+                min_notional=min_order_usd_value,
+            )
+        )
+
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=credentials.get("account", ""),
+            code="INVALID_LADDER_PLAN",
+            message=str(exc),
+        )
+
+    # Validate recovery before building or submitting any child.
+    if request.get("resume"):
+        recovery_id = str(
+            request.get("execution_id") or ""
+        ).strip()
+
+        restored = request.get("child_states")
+
+        if recovery_id and not isinstance(restored, list):
+            journal_rows = _aftermath_ladder_load_journal(
+                recovery_id
+            )
+            if journal_rows:
+                restored = journal_rows[-1].get(
+                    "child_states"
+                )
+
+        if (
+            not recovery_id
+            or not _aftermath_resume_plan_matches(
+                restored,
+                child_prices_q,
+                child_sizes_q,
+            )
+        ):
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=credentials.get("account", ""),
+                code="LADDER_RESUME_PLAN_MISMATCH",
+                message=(
+                    "Cannot resume: the complete persisted "
+                    "child plan does not match the current "
+                    "ladder. Reconcile the original execution "
+                    "before submitting further orders."
+                ),
+            )
+
+        # Use the same validated snapshot during recovery.
+        request = dict(request)
+        request["child_states"] = restored
+
     orders: List[Dict[str, Any]] = []
     reduce_only = bool(request.get("reduce_only", False))
     for price, size in zip(child_prices_q, child_sizes_q):
@@ -2618,11 +2811,6 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     ]
     # --- Per-order minimum notional check (documented Aftermath rule) -------
     # Read the per-market ``minOrderUsdValue`` straight from marketParams.
-    params = _market_params(market)
-    try:
-        min_order_usd_value = _decimal(params.get("minOrderUsdValue", "1.0"))
-    except Exception:  # noqa: BLE001
-        min_order_usd_value = Decimal("1.0")
     try:
         scaling_factor = _decimal(params.get("scalingFactor", "1"))
     except Exception:  # noqa: BLE001
