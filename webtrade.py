@@ -865,6 +865,8 @@ def consume_order_preview(auth, token, csrf, confirmation):
 
 
 def execute_confirmed_futures_order(desk, request):
+    if request.get("operation") != "new_order":
+        return "uncertain", None
     live_request = dict(request)
     live_request["dry_run"] = False
 
@@ -1360,6 +1362,319 @@ def futures_management_page(
         )
 
 
+
+def cancel_side(value):
+    value = str(value or "").strip().lower()
+    return {"long": "buy", "short": "sell"}.get(value, value)
+
+
+def cancellation_groups(response, exchange):
+    groups = {}
+
+    if exchange.lower() == "mt5":
+        data = getattr(response, "data", None) or {}
+        for row in data.get("pending_orders") or []:
+            symbol = str(row.get("symbol") or "").strip()
+            side = cancel_side(row.get("side"))
+            ticket = str(row.get("ticket") or "").strip()
+
+            if not symbol or side not in {"buy", "sell"}:
+                raise ValueError("Invalid pending order")
+            if not ticket:
+                raise ValueError("Missing pending order ticket")
+
+            key = (symbol, side, "")
+            group = groups.setdefault(key, {
+                "count": 0,
+                "tickets": [],
+            })
+
+            if ticket in group["tickets"]:
+                raise ValueError("Duplicate pending order ticket")
+
+            group["tickets"].append(ticket)
+            group["count"] += 1
+
+        return groups
+
+    for row in getattr(response, "order_groups", None) or []:
+        symbol = str(row.symbol).strip()
+        side = cancel_side(row.side)
+        kind = str(getattr(row, "display_type", "") or "").strip()
+
+        if not symbol or side not in {"buy", "sell"}:
+            continue
+
+        if not kind:
+            continue
+
+        key = (symbol, side, kind)
+
+        group = groups.setdefault(key, {"count": 0})
+        group["count"] += int(row.order_count)
+
+    return groups
+
+
+def cancellation_state(desk, selection):
+    exchange = selection["exchange"]
+    account = selection["account"]
+
+    if exchange not in desk.list_exchanges():
+        raise ValueError("Exchange unavailable")
+
+    if (account, selection.get("chain", "")) not in account_options(
+        desk.list_accounts(exchange)
+    ):
+        raise ValueError("Account unavailable")
+
+    if "cancel_order_group" not in desk.capabilities(exchange):
+        raise ValueError("Group cancellation unavailable")
+
+    request = {
+        "operation": "positions_orders",
+        "exchange": exchange,
+        "account": account,
+    }
+
+    if selection.get("chain"):
+        request["chain"] = selection["chain"]
+
+    response = desk.execute(request)
+
+    if (
+        not response.success
+        or response.operation != "positions_orders"
+        or response.exchange != exchange
+        or response.account != account
+    ):
+        raise RuntimeError("Account state unavailable")
+
+    return response
+
+
+def cancellation_controls(session, desk, selection):
+    response = cancellation_state(desk, selection)
+    groups = cancellation_groups(
+        response, selection["exchange"]
+    )
+
+    forms = []
+
+    for (symbol, side, kind), group in groups.items():
+        if group["count"] <= 0:
+            continue
+
+        values = {
+            **selection,
+            "csrf": session.csrf,
+            "symbol": symbol,
+            "side": side,
+            "order_type": kind,
+        }
+
+        label = (
+            ("🔵 " if side == "buy" else "🔴 ")
+            + symbol + " " + side.upper()
+            + (" " + kind if kind else "")
+            + " — " + str(group["count"]) + " orders"
+        )
+
+        forms.append(
+            '<form method="post" action="/futures/cancel-preview">'
+            + order_hidden_fields(values)
+            + '<button type="submit">'
+            + esc(label)
+            + '</button></form>'
+        )
+
+    return (
+        '<h3>Select group to cancel</h3>'
+        + (
+            "".join(forms)
+            or '<p>No cancellable order groups reported.</p>'
+        )
+    )
+
+
+def prepare_group_cancellation(desk, form):
+    selection = {
+        key: form[key]
+        for key in ("exchange", "account", "chain")
+    }
+
+    response = cancellation_state(desk, selection)
+    groups = cancellation_groups(
+        response, selection["exchange"]
+    )
+
+    key = (
+        form["symbol"],
+        form["side"],
+        form["order_type"],
+    )
+
+    group = groups.get(key)
+
+    if not group or group["count"] <= 0:
+        raise ValueError("Order group unavailable")
+
+    symbol, side, kind = key
+
+    request = {
+        "operation": "cancel_order_group",
+        "exchange": selection["exchange"],
+        "account": selection["account"],
+        "symbol": symbol,
+        "side": side,
+    }
+
+    if selection["chain"]:
+        request["chain"] = selection["chain"]
+
+    if kind:
+        request["order_type"] = kind
+
+    if selection["exchange"].lower() == "mt5":
+        request["tickets"] = list(group["tickets"])
+
+    return request, group["count"]
+
+
+def cancellation_review(session, request, count, confirmation):
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Confirm Group Cancellation</h2>'
+        + read_fields([
+            ("Exchange", request["exchange"]),
+            ("Account", request["account"]),
+            ("Instrument", request["symbol"]),
+            ("Side", request["side"].upper()),
+            ("Order type", request.get("order_type", "All pending types")),
+            ("Orders at review", count),
+        ])
+        + '<p class="notice">'
+          'This is a live cancellation of the selected group. '
+          'Orders may change before execution.'
+          '</p>'
+        + '<form method="post" action="/futures/cancel-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live Cancellation</button>'
+        + '</form>'
+        + discovery_link(
+            "/futures", "Back to orders",
+            exchange=request["exchange"],
+            account=request["account"],
+            chain=request.get("chain", ""),
+            operation="cancel_orders",
+        )
+        + '</section>'
+    )
+
+
+def execute_group_cancellation(desk, request):
+    if request.get("operation") != "cancel_order_group":
+        raise ValueError("Invalid cancellation operation")
+
+    if "cancel_order_group" not in desk.capabilities(
+        request["exchange"]
+    ):
+        raise ValueError("Cancellation unavailable")
+
+    live = dict(request)
+    live["dry_run"] = False
+
+    response = desk.execute(live)
+
+    if (
+        response.operation != "cancel_order_group"
+        or response.exchange != request["exchange"]
+        or response.account != request["account"]
+    ):
+        raise RuntimeError("Unexpected cancellation response")
+
+    result = getattr(response, "cancel_group", None)
+
+    if result is None:
+        return "Cancellation not confirmed", None
+
+    verified = (
+        response.success
+        and result.verified is True
+        and result.remaining_target_count == 0
+        and result.targeted_order_count > 0
+        and result.cancelled_order_count > 0
+        and str(result.status).lower() == "success"
+    )
+
+    return (
+        "Cancellation verified" if verified
+        else "Cancellation not fully confirmed",
+        result,
+    )
+
+
+def cancellation_result_page(session, desk, request):
+    try:
+        heading, result = execute_group_cancellation(
+            desk, request
+        )
+    except Exception:
+        heading = "Cancellation outcome uncertain"
+        result = None
+
+    content = read_fields([
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"].upper()),
+    ])
+
+    if result is not None:
+        content += read_fields([
+            ("Targeted", result.targeted_order_count),
+            ("Cancelled", result.cancelled_order_count),
+            ("Confirmed absent", result.confirmed_absent_count),
+            ("Remaining", result.remaining_target_count),
+            ("Backend status", result.status),
+        ])
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    try:
+        response = cancellation_state(desk, selection)
+        refreshed = (
+            '<h3>Current Open Orders</h3>'
+            + futures_order_groups(response)
+        )
+    except Exception:
+        refreshed = (
+            '<p>Unable to refresh open orders. '
+            'Check account state before trying again.</p>'
+        )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(heading) + '</h2>'
+        + content
+        + refreshed
+        + discovery_link(
+            "/futures", "Return to Cancel Orders",
+            **selection, operation="cancel_orders"
+        )
+        + '</section>'
+    )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -1522,6 +1837,21 @@ def discovery_page(session, path, desk, query):
         status, content = (futures_management_page if operation in FUTURES_MANAGEMENT_OPERATIONS.values() else futures_read_page)(
             desk, exchange, account, chain, operation
         )
+
+        if (
+            operation == "cancel_orders"
+            and status == 200
+            and "cancel_order_group" in caps
+        ):
+            try:
+                content = cancellation_controls(
+                    session, desk, selection
+                )
+            except Exception:
+                status = 502
+                content = (
+                    '<p>Unable to load cancellable groups.</p>'
+                )
 
         return render(
             navigation
@@ -1788,7 +2118,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             "/login", "/logout", "/futures/resolve",
             "/futures/order-preview",
             "/futures/order-confirm",
-            "/futures/order-edit",
+            "/futures/order-edit", "/futures/cancel-preview", "/futures/cancel-confirm",
         }:
             self._respond(404, page("<h2>Not found</h2>"))
             return
@@ -1801,6 +2131,101 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         token = self._token()
         csrf = form.get("csrf", "")
+
+
+        if path in {
+            "/futures/cancel-preview",
+            "/futures/cancel-confirm",
+        }:
+            auth = self.server.auth
+
+            if path == "/futures/cancel-confirm":
+                if set(form) != {"csrf", "confirmation"}:
+                    self._respond(400, page("<h2>Invalid request</h2>"))
+                    return
+
+                status, session, request = consume_order_preview(
+                    auth, token, csrf, form["confirmation"]
+                )
+
+                if status != 200:
+                    self._respond(
+                        status, page("<h2>Confirmation unavailable</h2>")
+                    )
+                    return
+
+                if request.get("operation") != "cancel_order_group":
+                    self._respond(409, page("<h2>Wrong confirmation type</h2>"))
+                    return
+
+                try:
+                    desk = self.server.desk("/futures")
+                    body = cancellation_result_page(
+                        session, desk, request
+                    )
+                except Exception:
+                    self._respond(
+                        502, page("<h2>Cancellation outcome uncertain</h2>")
+                    )
+                    return
+
+                self._respond(200, body)
+                return
+
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    session.csrf.encode("utf-8"),
+                    csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(403, page("<h2>Access denied</h2>"))
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain",
+                "symbol", "side", "order_type",
+            }:
+                self._respond(400, page("<h2>Invalid request</h2>"))
+                return
+
+            try:
+                request, count = prepare_group_cancellation(
+                    self.server.desk("/futures"), form
+                )
+            except ValueError:
+                self._respond(422, page("<h2>Group unavailable</h2>"))
+                return
+            except Exception:
+                self._respond(502, page("<h2>Unable to review cancellation</h2>"))
+                return
+
+            confirmation = secrets.token_urlsafe(32)
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(403, page("<h2>Access denied</h2>"))
+                    return
+
+                auth.order_previews[token] = (
+                    confirmation,
+                    auth.clock() + ORDER_PREVIEW_TTL,
+                    dict(request),
+                )
+
+            self._respond(
+                200,
+                cancellation_review(
+                    session, request, count, confirmation
+                ),
+            )
+            return
 
         if path == "/futures/order-edit":
             if set(form) != {"csrf", "confirmation"}:
