@@ -192,7 +192,10 @@ after = dotenv_values(
 if after != expected:
     raise SystemExit("Configuration preservation check failed.")
 
-backup_dir = Path(tempfile.mkdtemp(prefix="webtrade-https-backup-"))
+backup_dir = Path(tempfile.mkdtemp(
+    prefix=".webtrade-https-backup-",
+    dir=target.parent,
+))
 atomic_write_text(backup_dir / ".env", original)
 atomic_write_text(target, content)
 
