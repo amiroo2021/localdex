@@ -126,7 +126,8 @@ def management_server():
                     [101, 102] if is_mt5 else None,
                 ),
                 position(
-                    "BTCUSD", "short",
+                    "BTCUSD" if is_mt5 else "SOLUSD",
+                    "short",
                     [103] if is_mt5 else None,
                 ),
                 position(

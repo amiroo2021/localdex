@@ -2125,8 +2125,9 @@ def _find_open_position_row(
     if side_hint:
         want =  _POS_LONG if side_hint.lower() == "long" else _POS_SHORT
         sided = [m for m in matches if int(m.get("positionType") or 0) == want]
-        if sided:
-            matches = sided
+        if not sided:
+            raise ValueError("POSITION_NOT_FOUND")
+        matches = sided
     if len(matches) > 1 and not side_hint:
         # Prefer long if both (unusual on MEXC one-way)
         matches = sorted(matches, key=lambda r: int(r.get("positionType") or 0))
@@ -2290,10 +2291,10 @@ def _set_protection(account: str, request: Mapping[str, Any], kind: str) -> Cano
             position_action=CanonicalPositionActionResult(
                 operation=op,
                 symbol=disp,
-                verified=bool(verified or got),
+                verified=bool(verified),
                 price=_format_decimal(px),
                 removed=False,
-                status="success" if (verified or got) else "submitted",
+                status="success" if verified else "submitted",
                 exchange_order_id=oid,
                 current_side=side_label,
                 current_size=_format_decimal(size_coin),

@@ -491,7 +491,14 @@ def _account_positions(credentials: Dict[str, str]) -> Dict[str, Any]:
     accounts = payload.get("accounts")
     if not isinstance(accounts, list) or not accounts:
         raise RuntimeError("Aftermath positions response did not include the configured account")
-    return next((row for row in accounts if _strip_bigint(row.get("accountId")) == credentials["account_id"]), accounts[0])
+    matches = [
+        row for row in accounts
+        if isinstance(row, Mapping)
+        and _strip_bigint(row.get("accountId")) == credentials["account_id"]
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("Aftermath configured account not uniquely identified")
+    return matches[0]
 
 
 def _markets(credentials: Dict[str, str], market_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -1178,12 +1185,18 @@ def _pending_orders_for_market(
             raise
         return []
     if isinstance(response, list):
+        if strict and any(not isinstance(r, dict) for r in response):
+            raise RuntimeError("Aftermath pending orders contain invalid rows")
         return [r for r in response if isinstance(r, dict)]
     if isinstance(response, dict):
         for key in ("orders", "pendingOrders", "data", "result"):
             rows = response.get(key)
             if isinstance(rows, list):
+                if strict and any(not isinstance(r, dict) for r in rows):
+                    raise RuntimeError("Aftermath pending orders contain invalid rows")
                 return [r for r in rows if isinstance(r, dict)]
+    if strict:
+        raise RuntimeError("Aftermath pending-order read returned an unexpected payload")
     return []
 
 
@@ -3747,7 +3760,21 @@ def _resolve_open_order_ids(
     open_orders = _open_orders_for(credentials, ch_id)
     side_filter = _side_text(side) if side else ""
     if side_filter:
-        open_orders = [o for o in open_orders if str(o.get("side") or "").lower() == side_filter]
+        explicit_set = {
+            _normalize_order_id(value)
+            for value in (explicit_ids or [])
+        }
+        for order in open_orders:
+            order_id = _normalize_order_id(
+                order.get("id") or order.get("orderId")
+            )
+            order_side = str(order.get("side") or "").lower()
+            if order_id in explicit_set and order_side != side_filter:
+                raise RuntimeError("Aftermath cancellation ID does not match requested direction")
+        open_orders = [
+            o for o in open_orders
+            if str(o.get("side") or "").lower() == side_filter
+        ]
     return resolved_symbol, ch_id, open_orders
 
 
@@ -3907,7 +3934,9 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
     explicit_ids = [_normalize_order_id(x) for x in _order_ids_from_request(request) if _normalize_order_id(x)]
     dry_run = _is_dry_run(request)
     try:
-        resolved_symbol, ch_id, open_orders = _resolve_open_order_ids(credentials, symbol, side)
+        resolved_symbol, ch_id, open_orders = _resolve_open_order_ids(
+            credentials, symbol, side, explicit_ids=explicit_ids
+        )
         display_symbol = resolved_symbol
     except ValueError:
         if not explicit_ids:
@@ -4204,11 +4233,15 @@ def _close_position(credentials: Dict[str, str], request: Mapping[str, Any]) -> 
             )
 
         def _remaining_positions(snapshot: Any) -> List[str]:
-            rows = snapshot.get("positions") if isinstance(snapshot, Mapping) else []
+            if not isinstance(snapshot, Mapping):
+                raise RuntimeError("Aftermath close verification returned an invalid snapshot")
+            rows = snapshot.get("positions")
+            if not isinstance(rows, list):
+                raise RuntimeError("Aftermath close verification returned invalid positions")
             remaining: List[str] = []
-            for row in rows or []:
+            for row in rows:
                 if not isinstance(row, Mapping):
-                    continue
+                    raise RuntimeError("Aftermath close verification returned an invalid position")
                 if market_id and str(row.get("marketId") or "") != market_id:
                     continue
                 size = _decimal(row.get("baseAssetAmount"), "0")
@@ -4905,7 +4938,11 @@ def _set_tp_sl(credentials: Dict[str, str], request: Mapping[str, Any], operatio
     size = abs(_decimal(pos.get("baseAssetAmount"), "0"))
     if size == 0:
         raise ValueError("matching position has zero size")
-    price = request.get("price") or request.get("tp") or request.get("sl")
+    price = request.get("price")
+    if price is None:
+        price = request.get("tp")
+    if price is None:
+        price = request.get("sl")
     if price is None:
         raise ValueError(f"{operation} requires price")
     current_side = _position_side(_decimal(pos.get("baseAssetAmount"), "0"))

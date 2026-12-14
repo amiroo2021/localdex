@@ -1485,6 +1485,80 @@ def cancellation_state(desk, selection):
     return response
 
 
+def non_mt5_cancellation_scope_safe(groups, symbol, side):
+    """Reject ambiguous symbol-level cancellation scope."""
+
+    if not isinstance(groups, (list, tuple)):
+        return False
+
+    if not isinstance(symbol, str) or not symbol.strip():
+        return False
+
+    if side not in {"buy", "sell"}:
+        return False
+
+    def normalized(value):
+        return value.strip().upper().replace("/", "")
+
+    target = normalized(symbol)
+
+    if not target:
+        return False
+
+    matching = 0
+
+    for row in groups:
+
+        other_symbol = getattr(row, "symbol", None)
+
+        if not isinstance(other_symbol, str):
+            return False
+
+        if not other_symbol.strip():
+            return False
+
+        if normalized(other_symbol) != target:
+            continue
+
+        other_side = cancel_side(
+            getattr(row, "side", None)
+        )
+
+        count = getattr(row, "order_count", None)
+
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count <= 0
+        ):
+            return False
+
+        if other_symbol != symbol or other_side != side:
+            return False
+
+        matching += 1
+
+        if matching > 1:
+            return False
+
+        kind = str(
+            getattr(row, "display_type", "") or ""
+        ).upper()
+
+        classification = str(
+            getattr(row, "classification", "") or ""
+        ).lower()
+
+        if (
+            kind != "LIMIT"
+            or classification not in ("", "entry_limit")
+            or getattr(row, "reduce_only", False)
+        ):
+            return False
+
+    return matching == 1
+
+
 def cancellation_controls(session, desk, selection):
     response = cancellation_state(desk, selection)
     groups = cancellation_groups(
@@ -1511,6 +1585,23 @@ def cancellation_controls(session, desk, selection):
             + (" " + kind if kind else "")
             + " — " + str(group["count"]) + " orders"
         )
+
+        if (
+            selection["exchange"].lower() != "mt5"
+            and not non_mt5_cancellation_scope_safe(
+                getattr(response, "order_groups", None),
+                symbol,
+                side,
+            )
+        ):
+            forms.append(
+                '<p class="notice">'
+                + esc(label)
+                + ' — Cancellation unavailable: '
+                'ambiguous or protected order scope.'
+                '</p>'
+            )
+            continue
 
         forms.append(
             '<form method="post" action="/futures/cancel-preview">'
@@ -1616,6 +1707,51 @@ def _original_execute_group_cancellation(desk, request):
         request["exchange"]
     ):
         raise ValueError("Cancellation unavailable")
+
+    if request["exchange"].lower() == "mt5":
+        selection = {
+            "exchange": request["exchange"],
+            "account": request["account"],
+            "chain": request.get("chain", ""),
+        }
+
+        reviewed = request.get("tickets")
+
+        if (
+            not isinstance(reviewed, (list, tuple))
+            or not reviewed
+            or any(
+                not isinstance(ticket, str)
+                or not ticket.isascii()
+                or not ticket.isdecimal()
+                or int(ticket) <= 0
+                for ticket in reviewed
+            )
+            or len(set(reviewed)) != len(reviewed)
+        ):
+            return "Cancellation scope changed — review again", None
+
+        try:
+            fresh, count = _original_prepare_group_cancellation(
+                desk,
+                {
+                    **selection,
+                    "symbol": request["symbol"],
+                    "side": request["side"],
+                    "order_type": request.get("order_type", ""),
+                },
+            )
+        except (ValueError, RuntimeError):
+            return "Cancellation scope changed — review again", None
+
+        current = fresh.get("tickets", [])
+
+        if (
+            count != len(reviewed)
+            or len(current) != len(reviewed)
+            or sorted(current) != sorted(reviewed)
+        ):
+            return "Cancellation scope changed — review again", None
 
     live = dict(request)
     live["dry_run"] = False
@@ -2136,6 +2272,79 @@ def position_fingerprint(row):
     )
 
 
+# Directional qualifications are operation-specific.
+# Add entries only after adapter-level contract tests establish
+# native scope isolation and protection preservation.
+DIRECTIONAL_SCOPE_QUALIFICATIONS = frozenset()
+
+DIRECTIONAL_SCOPE_OPERATIONS = frozenset({
+    "close_position",
+    "set_tp",
+    "set_sl",
+    "cancel_order_group",
+})
+
+
+def directional_scope_qualified(exchange, operation):
+    """Return whether an exact adapter operation is qualified."""
+    if not isinstance(exchange, str):
+        return False
+
+    if not isinstance(operation, str):
+        return False
+
+    if not exchange or exchange != exchange.strip():
+        return False
+
+    if operation not in DIRECTIONAL_SCOPE_OPERATIONS:
+        return False
+
+    # MT5 uses its separate exact-ticket management path.
+    if exchange.lower() == "mt5":
+        return False
+
+    return (
+        exchange,
+        operation,
+    ) in DIRECTIONAL_SCOPE_QUALIFICATIONS
+
+
+def non_mt5_position_scope_safe(positions, symbol, side):
+    """Reject ambiguous symbol-level management on hedged positions."""
+
+    if not isinstance(symbol, str) or not symbol.strip():
+        return False
+
+    if side not in {"buy", "sell"}:
+        return False
+
+    def normalized(value):
+        return value.strip().upper().replace("/", "")
+
+    target = normalized(symbol)
+
+    if not target:
+        return False
+
+    selected = positions.get((symbol, side), [])
+
+    if len(selected) != 1:
+        return False
+
+    for (other_symbol, other_side), rows in positions.items():
+
+        if not rows:
+            continue
+
+        if normalized(other_symbol) != target:
+            continue
+
+        if (other_symbol, other_side) != (symbol, side):
+            return False
+
+    return True
+
+
 def non_mt5_position_controls(session, desk, selection):
     response = non_mt5_position_state(desk, selection)
     positions = non_mt5_position_index(response)
@@ -2154,11 +2363,15 @@ def non_mt5_position_controls(session, desk, selection):
             + '</strong>'
         )
 
-        if len(rows) != 1:
+        if not non_mt5_position_scope_safe(
+            positions, symbol, side
+        ):
             content += (
-                '<p>Ambiguous position identity. '
-                'Management is unavailable for this selection.</p>'
-                '</div>'
+                '<p class="notice">'
+                'Ambiguous or hedged position scope. '
+                'Management is unavailable for this selection '
+                'because opposite-side protection cannot be guaranteed.'
+                '</p></div>'
             )
             continue
 
@@ -2186,6 +2399,10 @@ def non_mt5_position_controls(session, desk, selection):
             if operation == "close_position":
                 content += order_hidden_fields({"price": ""})
             else:
+                if selection["exchange"] in {"aftermath", "mexc"}:
+                    content += (
+                        '<p>Enter 0 to remove this protection.</p>'
+                    )
                 content += (
                     '<label>' + esc(label) + ' price'
                     '<input name="price" inputmode="decimal" '
@@ -2228,8 +2445,12 @@ def prepare_non_mt5_position_action(desk, form):
     key = (form["symbol"], form["side"])
     rows = positions.get(key, [])
 
-    if len(rows) != 1:
-        raise ValueError("Position unavailable or ambiguous")
+    if not non_mt5_position_scope_safe(
+        positions, key[0], key[1]
+    ):
+        raise ValueError(
+            "Position unavailable, ambiguous or hedged"
+        )
 
     row = rows[0]
 
@@ -2254,7 +2475,14 @@ def prepare_non_mt5_position_action(desk, form):
         if form["price"]:
             raise ValueError("Unexpected price")
     else:
-        request["price"] = positive_order_decimal(form["price"])
+        raw_price = form["price"].strip()
+        if (
+            exchange in {"aftermath", "mexc"}
+            and raw_price == "0"
+        ):
+            request["price"] = "0"
+        else:
+            request["price"] = positive_order_decimal(raw_price)
 
     return request
 
@@ -2328,7 +2556,9 @@ def execute_non_mt5_position_action(desk, request):
     )
 
     if (
-        len(rows) != 1
+        not non_mt5_position_scope_safe(
+            positions, request["symbol"], request["side"]
+        )
         or position_fingerprint(rows[0])
             != request["_web_position_snapshot"]
     ):
@@ -2471,6 +2701,13 @@ def non_mt5_cancellation_snapshot(desk, selection, symbol, side):
 
     if groups is None:
         raise ValueError("Order groups unavailable")
+
+    if not non_mt5_cancellation_scope_safe(
+        groups, symbol, side
+    ):
+        raise ValueError(
+            "Ambiguous or protected cancellation scope"
+        )
 
     matching = [
         row for row in groups
@@ -4646,7 +4883,7 @@ def prepare_spot_ladder(desk, form):
 
     count = int(raw_count)
 
-    if not 1 <= count <= 1000:
+    if not 1 <= count <= 500:
         raise ValueError("Invalid order count")
 
     start = Decimal(
@@ -4905,6 +5142,180 @@ def spot_ladder_confirmation_form(session, confirmation):
     )
 
 
+SPOT_LADDER_EXECUTION_ID_LENGTHS = {'hyperliquid': 16, 'mexc': 8}
+
+
+def spot_ladder_execution_id(exchange):
+    """Generate an ID matching the venue's reconciliation contract."""
+    import uuid
+
+    length = SPOT_LADDER_EXECUTION_ID_LENGTHS.get(
+        exchange, 24
+    )
+
+    return uuid.uuid4().hex[:length]
+
+
+def spot_ladder_submission_counts(
+    response, result, execution_id, expected
+):
+    """Reconcile actual venue submission counts without guessing."""
+    data = getattr(response, "data", None)
+
+    if not isinstance(data, dict):
+        raise ValueError("Missing ladder submission details")
+
+    if data.get("execution_id") != execution_id:
+        raise ValueError("Ladder execution ID mismatch")
+
+    counts = {}
+
+    for key in (
+        "accepted",
+        "rejected",
+        "unknown",
+        "not_attempted",
+    ):
+        value = data.get(key)
+
+        if type(value) is not int or not 0 <= value <= expected:
+            raise ValueError("Invalid ladder submission count")
+
+        alias = key + "_count"
+
+        if alias in data and (
+            type(data[alias]) is not int
+            or data[alias] != value
+        ):
+            raise ValueError("Conflicting ladder submission counts")
+
+        counts[key] = value
+
+    if sum(counts.values()) != expected:
+        raise ValueError("Incomplete ladder submission accounting")
+
+    accepted = counts["accepted"]
+    omitted = expected - accepted
+
+    for field, value in (
+        ("requested_order_count", expected),
+        ("submitted_order_count", accepted),
+        ("accepted_child_count", accepted),
+        ("omitted_order_count", omitted),
+    ):
+        actual = getattr(result, field, None)
+
+        if type(actual) is not int or actual != value:
+            raise ValueError("Canonical ladder count mismatch")
+
+    for field, key in (
+        ("rejected_child_count", "rejected"),
+        ("uncertain_child_count", "unknown"),
+        ("not_attempted_child_count", "not_attempted"),
+    ):
+        actual = getattr(result, field, None)
+
+        if actual is not None and (
+            type(actual) is not int
+            or actual != counts[key]
+        ):
+            raise ValueError("Conflicting canonical ladder details")
+
+    if "planned_child_count" in data and (
+        type(data["planned_child_count"]) is not int
+        or data["planned_child_count"] != expected
+    ):
+        raise ValueError("Planned child count mismatch")
+
+    return counts
+
+
+def spot_ladder_submission_outcome(
+    response, result, execution_id, expected
+):
+    """Classify the venue result conservatively."""
+    try:
+        counts = spot_ladder_submission_counts(
+            response, result, execution_id, expected
+        )
+    except (ValueError, TypeError, AttributeError):
+        return "uncertain"
+
+    status = str(
+        getattr(result, "status", "") or ""
+    ).strip().lower()
+
+    if status in {
+        "", "unknown", "uncertain", "timeout",
+        "serialization_failed", "dry_run",
+        "preview", "built", "simulated",
+    }:
+        return "uncertain"
+
+    if counts["unknown"]:
+        return "uncertain"
+
+    if getattr(response, "success", False) is not True:
+        return "uncertain"
+
+    if (
+        counts["rejected"]
+        or counts["not_attempted"]
+        or counts["accepted"] < expected
+        or getattr(result, "partial", False)
+        or getattr(result, "rate_limited", False)
+    ):
+        return "partial"
+
+    if (
+        counts["accepted"] == expected
+        and getattr(result, "verified", False) is True
+        and getattr(result, "partial", None) is False
+        and status == "success"
+    ):
+        return "verified"
+
+    return "unconfirmed"
+
+
+class SpotLadderDisplayResult:
+    """Presentation-only view of an immutable adapter result."""
+
+    def __init__(self, result, counts=None):
+        self._result = result
+        self._counts = counts
+
+    def __getattr__(self, name):
+        fields = {
+            "accepted_child_count": "accepted",
+            "rejected_child_count": "rejected",
+            "uncertain_child_count": "unknown",
+            "not_attempted_child_count": "not_attempted",
+        }
+
+        if name in fields:
+            if self._counts is None:
+                return None
+
+            return self._counts[fields[name]]
+
+        return getattr(self._result, name)
+
+
+def spot_ladder_display_result(
+    response, result, execution_id, expected
+):
+    """Expose validated submission details without mutating the result."""
+    try:
+        counts = spot_ladder_submission_counts(
+            response, result, execution_id, expected
+        )
+    except (ValueError, TypeError, AttributeError):
+        counts = None
+
+    return SpotLadderDisplayResult(result, counts)
+
+
 def execute_confirmed_spot_ladder(desk, stored):
     import uuid
 
@@ -4940,7 +5351,7 @@ def execute_confirmed_spot_ladder(desk, stored):
         if old_plan != new_plan:
             return "changed", None, None
 
-        execution_id = uuid.uuid4().hex[:24]
+        execution_id = spot_ladder_execution_id(current["exchange"])
 
         children = []
 
@@ -4973,6 +5384,9 @@ def execute_confirmed_spot_ladder(desk, stored):
             "execution_id": execution_id,
             "dry_run": False,
         }
+
+        if current["exchange"] in SPOT_LADDER_EXECUTION_ID_LENGTHS:
+            live["instrument"] = dict(fresh["instrument"])
 
         if current.get("chain"):
             live["chain"] = current["chain"]
@@ -5029,6 +5443,25 @@ def execute_confirmed_spot_ladder(desk, stored):
             or result.distribution != current["distribution"]
         ):
             return "uncertain", result, execution_id
+
+        # Actual Spot adapters publish detailed submission
+        # accounting separately from CanonicalLadderResult.
+        if current["exchange"] in SPOT_LADDER_EXECUTION_ID_LENGTHS:
+            outcome = spot_ladder_submission_outcome(
+                response,
+                result,
+                execution_id,
+                expected,
+            )
+
+            result = spot_ladder_display_result(
+                response,
+                result,
+                execution_id,
+                expected,
+            )
+
+            return outcome, result, execution_id
 
         counts = {}
 
@@ -5374,6 +5807,137 @@ def spot_cancel_supported(desk, exchange):
     )
 
 
+CANONICAL_SPOT_CANCEL_EXCHANGES = frozenset(('hyperliquid', 'mexc'))
+
+
+def spot_canonical_group_count(group):
+    """Read the canonical count, retaining legacy test compatibility."""
+    if hasattr(group, "order_count"):
+        return group.order_count
+
+    return getattr(group, "count", None)
+
+
+def spot_order_group_key(symbol, side):
+    if not isinstance(symbol, str):
+        raise ValueError("Invalid spot order symbol")
+
+    if not isinstance(side, str):
+        raise ValueError("Invalid spot order side")
+
+    symbol = symbol.strip().upper().replace("/", "")
+    side = side.strip().upper()
+
+    if not symbol or side not in {"BUY", "SELL"}:
+        raise ValueError("Invalid spot order identity")
+
+    return symbol, side
+
+
+def spot_canonical_order_ids(response):
+    """Reconcile every raw order ID with its canonical group."""
+    groups = getattr(response, "order_groups", None)
+
+    if not isinstance(groups, (list, tuple)):
+        raise ValueError("Order groups unavailable")
+
+    expected = {}
+
+    for group in groups:
+        key = spot_order_group_key(
+            getattr(group, "symbol", None),
+            getattr(group, "side", None),
+        )
+
+        count = getattr(group, "order_count", None)
+
+        if type(count) is not int or count <= 0:
+            raise ValueError("Invalid canonical order count")
+
+        if key in expected:
+            raise ValueError("Ambiguous canonical order group")
+
+        expected[key] = count
+
+    reported = getattr(response, "open_order_count", None)
+
+    if reported is not None and (
+        type(reported) is not int
+        or reported != sum(expected.values())
+    ):
+        raise ValueError("Canonical order count mismatch")
+
+    data = getattr(response, "data", None)
+
+    if not isinstance(data, dict):
+        raise ValueError("Raw order records unavailable")
+
+    rows = data.get("orders")
+
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("Raw order records unavailable")
+
+    collected = {key: [] for key in expected}
+    seen = set()
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid raw order record")
+
+        symbol = (
+            row.get("display_symbol")
+            or row.get("symbol")
+            or row.get("pair")
+        )
+
+        key = spot_order_group_key(
+            symbol, row.get("side")
+        )
+
+        if key not in expected:
+            raise ValueError("Raw order group mismatch")
+
+        value = row.get("order_id")
+
+        if isinstance(value, bool) or not isinstance(
+            value, (str, int)
+        ):
+            raise ValueError("Missing or invalid raw order ID")
+
+        if isinstance(value, int) and value <= 0:
+            raise ValueError("Invalid numeric order ID")
+
+        order_id = str(value)
+
+        if (
+            not order_id
+            or order_id != order_id.strip()
+            or order_id.lower() in {"none", "null"}
+            or any(
+                ord(c) < 32 or ord(c) == 127
+                for c in order_id
+            )
+        ):
+            raise ValueError("Invalid raw order ID")
+
+        identity = (key[0], order_id)
+
+        if identity in seen:
+            raise ValueError("Duplicate raw order ID")
+
+        seen.add(identity)
+        collected[key].append(order_id)
+
+    for key, count in expected.items():
+        if len(collected[key]) != count:
+            raise ValueError("Incomplete raw order IDs")
+
+    return {
+        key: tuple(sorted(ids))
+        for key, ids in collected.items()
+    }
+
+
 def spot_cancel_snapshot(desk, selection):
     exchange = selection["exchange"]
     account = selection["account"]
@@ -5417,6 +5981,26 @@ def spot_cancel_snapshot(desk, selection):
     if not isinstance(groups, (list, tuple)):
         raise ValueError("Order groups unavailable")
 
+    canonical_ids = None
+
+    if exchange in CANONICAL_SPOT_CANCEL_EXCHANGES:
+        # Real supported spot venues must provide canonical
+        # groups and complete individual order records.
+        # Never fall back to embedded group IDs.
+        canonical_ids = spot_canonical_order_ids(response)
+
+    elif any(
+        hasattr(group, "order_count")
+        for group in groups
+    ):
+        canonical_ids = spot_canonical_order_ids(response)
+
+    elif not groups:
+        data = getattr(response, "data", None)
+
+        if isinstance(data, dict) and "orders" in data:
+            canonical_ids = spot_canonical_order_ids(response)
+
     snapshot = {}
 
     for group in groups:
@@ -5431,7 +6015,7 @@ def spot_cancel_snapshot(desk, selection):
         if side not in {"BUY", "SELL"} or not symbol:
             raise ValueError("Invalid order group")
 
-        size = getattr(group, "count", None)
+        size = spot_canonical_group_count(group)
 
         if type(size) is not int or size <= 0:
             raise ValueError("Invalid order count")
@@ -5441,7 +6025,12 @@ def spot_cancel_snapshot(desk, selection):
         if key in snapshot:
             raise ValueError("Ambiguous order group")
 
-        raw_ids = getattr(group, "order_ids", None)
+        if canonical_ids is not None:
+            raw_ids = canonical_ids[
+                spot_order_group_key(symbol, side)
+            ]
+        else:
+            raw_ids = getattr(group, "order_ids", None)
 
         ids = ()
 

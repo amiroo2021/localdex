@@ -293,6 +293,7 @@ def test_group_cancel_live_exact_scope():
         d, cancellation_form()
     )
 
+    state = d.execute.return_value
     d.reset_mock()
 
     result = SimpleNamespace(
@@ -303,13 +304,15 @@ def test_group_cancel_live_exact_scope():
         status="success",
     )
 
-    d.execute.return_value = SimpleNamespace(
+    response = SimpleNamespace(
         operation="cancel_order_group",
         exchange="mt5",
         account="account1",
         success=True,
         cancel_group=result,
     )
+
+    d.execute.side_effect = [state, response]
 
     heading, returned = W.execute_group_cancellation(
         d, request
@@ -318,9 +321,17 @@ def test_group_cancel_live_exact_scope():
     assert heading == "Cancellation verified"
     assert returned is result
 
-    d.execute.assert_called_once_with({
+    assert d.execute.call_count == 2
+
+    assert d.execute.call_args_list[0].args[0] == {
+        "operation": "positions_orders",
+        "exchange": "mt5",
+        "account": "account1",
+    }
+
+    assert d.execute.call_args_list[1].args[0] == {
         **request, "dry_run": False,
-    })
+    }
 
 
 def test_group_cancel_timeout_not_retried():
@@ -329,13 +340,22 @@ def test_group_cancel_timeout_not_retried():
         d, cancellation_form()
     )
 
+    state = d.execute.return_value
     d.reset_mock()
-    d.execute.side_effect = TimeoutError()
+    d.execute.side_effect = [state, TimeoutError()]
 
     with pytest.raises(TimeoutError):
         W.execute_group_cancellation(d, request)
 
-    assert d.execute.call_count == 1
+    assert d.execute.call_count == 2
+
+    assert d.execute.call_args_list[0].args[0][
+        "operation"
+    ] == "positions_orders"
+
+    assert d.execute.call_args_list[1].args[0] == {
+        **request, "dry_run": False,
+    }
 
 
 def test_cancel_request_cannot_execute_as_new_order():
@@ -626,6 +646,9 @@ def non_mt5_management_desk():
         state.positions[2],
     ]
 
+    # Non-MT5 ordinary execution fixture is unhedged.
+    state.positions[1].symbol = "SOLUSD"
+
     for row in state.positions:
         row.tickets = None
         row.count = None
@@ -670,7 +693,7 @@ def test_non_mt5_position_request(action, price):
 
 
 @pytest.mark.parametrize("symbol,side", [
-    ("BTCUSD", "sell"),
+    ("SOLUSD", "sell"),
     ("ETHUSD", "buy"),
 ])
 def test_non_mt5_position_selection(symbol, side):
@@ -1127,7 +1150,7 @@ def test_non_mt5_cancel_preserves_other_scopes():
 
     d.execute.return_value.order_groups.extend([
         SimpleNamespace(
-            symbol="BTCUSD",
+            symbol='SOLUSD',
             side="sell",
             display_type="STOP",
             order_count=1,
