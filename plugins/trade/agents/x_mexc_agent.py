@@ -1037,21 +1037,30 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
 # ---------------------------------------------------------------------------
 
 
-def _ladder_prices(start: Decimal, end: Decimal, count: int, tick: Decimal) -> List[Decimal]:
+def _ladder_prices(
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    tick: Decimal,
+) -> List[Decimal]:
+    """Build in-range prices using shared ladder mathematics."""
+    from ..ladder_math import build_ladder_prices
+
     if count <= 0:
         return []
-    if count == 1:
-        raw = [start]
-    else:
-        raw = [start + (end - start) * Decimal(i) / Decimal(count - 1) for i in range(count)]
-    out: List[Decimal] = []
-    for value in raw:
-        if tick <= 0:
-            out.append(value)
-            continue
-        units = (value / tick).to_integral_value(rounding=ROUND_HALF_UP)
-        out.append(units * tick)
-    return out
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("Invalid MEXC price increment")
+
+    return build_ladder_prices(
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        price_increment=tick,
+        rounding="nearest",
+        single_order="start",
+        allow_duplicate_prices=True,
+    )
 
 
 def _ladder_sizes(
@@ -1061,44 +1070,240 @@ def _ladder_sizes(
     distribution: str,
     min_size: Decimal = Decimal("0"),
 ) -> List[Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from ..ladder_math import allocate_constrained_ladder_sizes
+
+    if count < 1:
+        raise ValueError("Invalid order count")
+
     key = str(distribution or "").strip().lower().replace(" ", "_")
-    if key == "uniform":
-        weights = [Decimal(1)] * count
-    elif key == "half_gaussian":
-        if count == 1:
-            weights = [Decimal(1)]
-        else:
-            span = Decimal(count - 1)
-            weights = [
-                Decimal(
-                    str(
-                        math.exp(
-                            -(float(Decimal("3") * (span - Decimal(i)) / span) ** 2) / 2
-                        )
-                    )
-                )
-                for i in range(count)
-            ]
-    else:
-        raise ValueError(f"Unsupported ladder distribution: {distribution}")
-    if increment <= 0:
-        raise ValueError("Invalid size increment")
-    minimum_units = int((min_size / increment).to_integral_value(rounding=ROUND_DOWN)) if min_size > 0 else 0
-    total_units = int((total / increment).to_integral_value(rounding=ROUND_DOWN))
-    if total_units <= 0:
-        raise ValueError("Total volume rounds to zero at the size step")
-    if total_units < minimum_units * count:
-        raise ValueError("Total volume is too small for the exchange minimum on every ladder child")
-    distributable = total_units - minimum_units * count
-    weight_sum = sum(weights)
-    raw = [Decimal(distributable) * w / weight_sum for w in weights]
-    allocated = [minimum_units + int(x) for x in raw]
-    residual = total_units - sum(allocated)
-    remainders = [raw[i] - int(raw[i]) for i in range(count)]
-    order = sorted(range(count), key=lambda i: (remainders[i], -i), reverse=True)
-    for i in order[: max(residual, 0)]:
-        allocated[i] += 1
-    return [Decimal(x) * increment for x in allocated]
+
+    return allocate_constrained_ladder_sizes(
+        prices=[Decimal("1")] * count,
+        total_volume=total,
+        size_increment=increment,
+        distribution=key,
+        min_qty=min_size,
+    )
+
+
+def _build_mexc_ladder_plan(
+    *,
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    total: Decimal,
+    side: str,
+    distribution: str,
+    meta: Mapping[str, Any],
+) -> Tuple[List[Decimal], List[Decimal]]:
+    """Build a coin-denominated ladder compatible with integer contracts."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if not 1 <= count <= LADDER_ABSOLUTE_MAX_ORDERS:
+        raise ValueError("Invalid MEXC ladder order count")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (start, end, total)
+    ):
+        raise ValueError("Invalid MEXC ladder price or volume")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("Invalid MEXC ladder side")
+
+    if side == "buy" and end >= start:
+        raise ValueError("Invalid BUY ladder direction")
+
+    if side == "sell" and end <= start:
+        raise ValueError("Invalid SELL ladder direction")
+
+    raw = meta.get("raw")
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("Missing original MEXC contract metadata")
+
+    def positive_decimal(value, label):
+        try:
+            number = Decimal(str(value))
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid MEXC {label}"
+            ) from exc
+
+        if not number.is_finite() or number <= 0:
+            raise ValueError(f"Invalid MEXC {label}")
+
+        return number
+
+    def required_constraint(normalized_key, raw_key):
+        if normalized_key not in meta or raw_key not in raw:
+            raise ValueError(
+                f"Missing MEXC contract constraint: {raw_key}"
+            )
+
+        normalized = positive_decimal(
+            meta[normalized_key], normalized_key
+        )
+
+        original = positive_decimal(
+            raw[raw_key], raw_key
+        )
+
+        if normalized != original:
+            raise ValueError(
+                f"Inconsistent MEXC contract constraint: {raw_key}"
+            )
+
+        return normalized
+
+    contract_size = required_constraint(
+        "contract_size", "contractSize"
+    )
+
+    tick = required_constraint(
+        "price_unit", "priceUnit"
+    )
+
+    vol_unit = required_constraint(
+        "vol_unit", "volUnit"
+    )
+
+    min_vol = required_constraint(
+        "min_vol", "minVol"
+    )
+
+    # Existing submission converts volume to integer contracts.
+    # Reject fractional contract metadata rather than silently truncating.
+    if vol_unit != vol_unit.to_integral_value():
+        raise ValueError(
+            "Fractional MEXC contract increments are unsupported"
+        )
+
+    if min_vol != min_vol.to_integral_value():
+        raise ValueError(
+            "Fractional MEXC minimum contracts are unsupported"
+        )
+
+    step = contract_size * vol_unit
+
+    min_coin = max(
+        step,
+        contract_size * min_vol,
+    )
+
+    max_coin = Decimal("0")
+
+    if raw.get("maxVol") not in (None, ""):
+        max_vol = positive_decimal(
+            raw["maxVol"], "maxVol"
+        )
+
+        if max_vol != max_vol.to_integral_value():
+            raise ValueError(
+                "Fractional MEXC maximum contracts are unsupported"
+            )
+
+        if max_vol < min_vol:
+            raise ValueError(
+                "MEXC maximum contracts below minimum"
+            )
+
+        max_coin = contract_size * max_vol
+
+    prices = _ladder_prices(
+        start, end, count, tick
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=step,
+        distribution=distribution,
+        min_qty=min_coin,
+        max_qty=max_coin,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("MEXC ladder child count mismatch")
+
+    if sum(sizes, Decimal("0")) > total:
+        raise ValueError("MEXC ladder exceeds volume budget")
+
+    for price, size in zip(prices, sizes):
+        if not min(start, end) <= price <= max(start, end):
+            raise ValueError(
+                "MEXC ladder price outside requested range"
+            )
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=min_coin,
+            max_qty=max_coin,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        # Validate the actual existing submission conversions.
+        px = _quantize_price(price, meta)
+
+        contracts = _coin_to_contracts(
+            size, meta
+        )
+
+        if px != price:
+            raise ValueError(
+                "MEXC submission price mismatch"
+            )
+
+        if contracts <= 0 or Decimal(contracts) < min_vol:
+            raise ValueError(
+                "MEXC child below minimum contracts"
+            )
+
+        if Decimal(contracts) % vol_unit:
+            raise ValueError(
+                "MEXC contract increment mismatch"
+            )
+
+        if max_coin > 0 and (
+            Decimal(contracts) * contract_size > max_coin
+        ):
+            raise ValueError(
+                "MEXC child exceeds maximum contracts"
+            )
+
+        actual_coin = _contracts_to_coin(
+            Decimal(contracts), meta
+        )
+
+        if actual_coin != size:
+            raise ValueError(
+                "MEXC coin-to-contract conversion loses volume"
+            )
+
+        # Existing transport sends price as a JSON float.
+        # Reject prices that cannot survive that conversion.
+        try:
+            wire_price = Decimal(str(float(px)))
+        except (ArithmeticError, OverflowError, ValueError) as exc:
+            raise ValueError(
+                "Invalid MEXC wire price"
+            ) from exc
+
+        if not wire_price.is_finite() or wire_price != px:
+            raise ValueError(
+                "MEXC price loses precision in JSON transport"
+            )
+
+    return prices, sizes
 
 
 def _is_mexc_rate_limit(message: Any) -> bool:
@@ -1289,7 +1494,10 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message=f"order_count exceeds safety cap ({LADDER_ABSOLUTE_MAX_ORDERS}).",
         )
-    if total <= 0 or start <= 0 or end <= 0:
+    if not all(
+        value.is_finite() and value > 0
+        for value in (total, start, end)
+    ):
         return make_failure(
             operation="ladder",
             exchange=name,
@@ -1313,23 +1521,26 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message="For a SELL ladder, end_price must be higher than start_price.",
         )
-    if distribution not in {"uniform", "half_gaussian"}:
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
         return make_failure(
             operation="ladder",
             exchange=name,
             account=credentials["account"],
             code="INVALID_REQUEST",
-            message="distribution must be uniform or half_gaussian.",
+            message="distribution must be uniform, half_gaussian or gaussian.",
         )
     try:
         meta = _resolve_meta(credentials, requested_symbol)
         native = str(meta["symbol"])
-        tick = meta["price_unit"]
-        # coin size step = one contract
-        step = meta["contract_size"] * meta["vol_unit"]
-        min_coin = _contracts_to_coin(Decimal(str(int(meta.get("min_vol") or 1))), meta)
-        prices = _ladder_prices(start, end, count, tick)
-        sizes = _ladder_sizes(total, count, step, distribution, min_coin)
+        prices, sizes = _build_mexc_ladder_plan(
+            start=start,
+            end=end,
+            count=count,
+            total=total,
+            side=side_in,
+            distribution=distribution,
+            meta=meta,
+        )
 
         lev = _position_leverage(credentials, native)
         if not lev:
