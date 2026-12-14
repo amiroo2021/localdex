@@ -120,6 +120,79 @@ do
     fi
 done
 
+
+echo "===== AUTOMATIC MEMORY PREPARATION ====="
+
+RAM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+SWAP_KB=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+
+if [ "$SWAP_KB" -gt 0 ]; then
+
+    echo "Existing swap preserved."
+
+elif [ "$RAM_KB" -le 4194304 ]; then
+
+    SWAP_PATH="/swapfile"
+
+    if [ "$RAM_KB" -le 1048576 ]; then
+        SWAP_GB=2
+    else
+        SWAP_GB=4
+    fi
+
+    AVAILABLE=$(df -B1 --output=avail / | tail -1)
+
+    # Preserve at least 2 GiB for application installation.
+    if [ "$AVAILABLE" -lt "$(( (SWAP_GB + 2) * 1073741824 ))" ]; then
+        SWAP_GB=2
+    fi
+
+    if [ "$AVAILABLE" -lt 4294967296 ]; then
+        echo "Insufficient disk space for safe swap creation."
+        exit 1
+    fi
+
+    if [ -e "$SWAP_PATH" ] || [ -L "$SWAP_PATH" ]; then
+
+        echo "Existing inactive swap file detected."
+        echo "Refusing to overwrite it."
+        exit 1
+
+    fi
+
+    echo "Creating ${SWAP_GB} GiB persistent swap."
+
+    (
+        umask 077
+        fallocate -l "${SWAP_GB}G" "$SWAP_PATH"
+    )
+
+    chmod 600 "$SWAP_PATH"
+
+    mkswap "$SWAP_PATH"
+    swapon "$SWAP_PATH"
+
+    cp -a /etc/fstab \
+        "/etc/fstab.backup.$(date +%Y%m%d-%H%M%S)"
+
+    if ! grep -Eq '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+        printf '\n/swapfile none swap sw 0 0\n' >> /etc/fstab
+    fi
+
+    echo "Persistent swap enabled."
+
+else
+
+    echo "Physical RAM exceeds 4 GiB."
+    echo "Automatic swap creation not required."
+
+fi
+
+free -h
+swapon --show
+df -h /
+
+
 echo "===== INSTALL SYSTEM PACKAGES ====="
 
 export DEBIAN_FRONTEND=noninteractive

@@ -81,6 +81,9 @@ if [ "$(ps -p 1 -o comm=)" != systemd ]; then
     exit 1
 fi
 
+
+RESUME=0
+
 if [ -e "$INSTALL_ROOT" ]; then
     if [ ! -d "$INSTALL_ROOT" ]; then
         echo "Installation path is not a directory."
@@ -88,10 +91,42 @@ if [ -e "$INSTALL_ROOT" ]; then
     fi
 
     if [ -n "$(ls -A -- "$INSTALL_ROOT")" ]; then
-        echo "Installation directory is not empty."
-        echo "Existing files have been preserved."
-        echo "Choose a new directory for fresh installation."
-        exit 1
+
+        if [ -d "$INSTALL_ROOT/.git" ] &&
+           [ -f "$INSTALL_ROOT/install_dependencies.sh" ] &&
+           [ -f "$INSTALL_ROOT/scripts/install_runtime.sh" ]; then
+
+            EXISTING_REMOTE="$(git -C "$INSTALL_ROOT" \
+                remote get-url origin 2>/dev/null || true)"
+
+            case "$EXISTING_REMOTE" in
+                https://github.com/amiroo2021/localdex.git|\
+                https://github.com/amiroo2021/localdex|\
+                git@github.com:amiroo2021/localdex.git)
+                    ;;
+                *)
+                    echo "Unrecognized repository."
+                    exit 1
+                    ;;
+            esac
+
+            if [ -n "$(git -C "$INSTALL_ROOT" status \
+                --porcelain --untracked-files=no)" ]; then
+                echo "Existing source contains local modifications."
+                echo "Refusing to overwrite them."
+                exit 1
+            fi
+
+            RESUME=1
+
+            echo "Existing PortableDex installation detected."
+            echo "Installation will resume without deleting files."
+
+        else
+            echo "Unrelated nonempty directory detected."
+            echo "Existing files have been preserved."
+            exit 1
+        fi
     fi
 fi
 
@@ -139,8 +174,20 @@ echo "===== CLONE APPLICATION ====="
 
 mkdir -p -- "$(dirname "$INSTALL_ROOT")"
 
-git clone --branch main --single-branch \
-    "$REPOSITORY" "$INSTALL_ROOT"
+
+if [ "$RESUME" -eq 1 ]; then
+
+    echo "Updating interrupted installation."
+
+    git -C "$INSTALL_ROOT" fetch origin main
+    git -C "$INSTALL_ROOT" merge --ff-only origin/main
+
+else
+
+    git clone --branch main --single-branch \
+        "$REPOSITORY" "$INSTALL_ROOT"
+
+fi
 
 cd "$INSTALL_ROOT"
 
