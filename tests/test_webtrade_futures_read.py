@@ -297,7 +297,7 @@ def test_discovery_menu(discovery_desk, session):
     assert status == 200
     assert "operation=balance" in body
     assert "operation=positions_orders" in body
-    assert "operation=new_order" not in body
+    assert "operation=new_order" in body
     assert "operation=ladder" not in body
     discovery_desk.execute.assert_not_called()
 
@@ -328,7 +328,6 @@ def test_unsupported_capability(discovery_desk, session):
 @pytest.mark.parametrize("query", [
     "operation=balance",
     "exchange=example&operation=balance",
-    "exchange=example&account=account1&operation=new_order",
     "exchange=example&account=account1&operation=ladder",
     "exchange=example&account=account1&operation=balance&operation=balance",
 ])

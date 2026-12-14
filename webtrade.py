@@ -732,6 +732,205 @@ def futures_read_page(desk, exchange, account, chain, operation):
         )
 
 
+
+def instrument_selection(session, selection):
+    hidden = "".join(
+        '<input type="hidden" name="' + esc(key)
+        + '" value="' + esc(value) + '">'
+        for key, value in {
+            **selection, "csrf": session.csrf
+        }.items()
+    )
+
+    return (
+        '<h3>New Order</h3>'
+        '<p>Select instrument</p>'
+        '<form method="post" action="/futures/resolve">'
+        + hidden
+        + '<div class="tiles">'
+        + "".join(
+            '<button class="button" type="submit" '
+            'name="symbol" value="' + symbol + '">'
+            + symbol + '</button>'
+            for symbol in ("BTC", "ETH", "SOL", "HYPE")
+        )
+        + '</div></form>'
+        '<h3>Other instrument</h3>'
+        '<form method="post" action="/futures/resolve">'
+        + hidden
+        + '<label for="symbol">Symbol</label>'
+        '<input id="symbol" name="symbol" '
+        'maxlength="80" required '
+        'placeholder="e.g. ZEC">'
+        '<button type="submit">Resolve instrument</button>'
+        '</form>'
+    )
+
+
+def resolve_futures_instrument(desk, selection, symbol):
+    symbol = symbol.strip()
+
+    if (
+        not symbol
+        or len(symbol) > 80
+        or not all(
+            c.isascii() and (
+                c.isalnum() or c in "_-./:#"
+            )
+            for c in symbol
+        )
+    ):
+        return 400, None
+
+    exchange = selection["exchange"]
+    account = selection["account"]
+    chain = selection.get("chain", "")
+
+    if exchange not in desk.list_exchanges():
+        return 404, None
+
+    accounts = account_options(
+        desk.list_accounts(exchange)
+    )
+
+    if (account, chain) not in accounts:
+        return 404, None
+
+    caps = set(desk.capabilities(exchange) or [])
+
+    if not caps.intersection({"new_order", "market_order"}):
+        return 404, None
+
+    request = {
+        "operation": "resolve_instrument",
+        "exchange": exchange,
+        "account": account,
+        "symbol": symbol,
+    }
+
+    if chain:
+        request["chain"] = chain
+
+    response = desk.execute(request)
+
+    if (
+        response.operation != "resolve_instrument"
+        or response.exchange != exchange
+        or response.account != account
+    ):
+        return 502, None
+
+    return 200, response
+
+
+def instrument_resolution_page(
+    session, desk, selection, symbol
+):
+    back = discovery_link(
+        "/futures", "Back to instrument selection",
+        **selection, operation="new_order"
+    )
+
+    def render(status, content):
+        return status, page(
+            '<section class="panel">'
+            + header(session)
+            + '<h2>New Order</h2>'
+            + read_fields([
+                ("Exchange", selection["exchange"]),
+                ("Account", selection["account"]),
+                ("Requested instrument", symbol),
+            ])
+            + content + back + '</section>'
+        )
+
+    try:
+        status, response = resolve_futures_instrument(
+            desk, selection, symbol
+        )
+
+        if response is None:
+            return render(
+                status,
+                '<p class="error">'
+                'Instrument resolution unavailable.</p>'
+            )
+
+        instrument = getattr(response, "instrument", None)
+
+        if isinstance(instrument, dict):
+            info = instrument
+        elif instrument is not None:
+            from dataclasses import asdict, is_dataclass
+            info = (
+                asdict(instrument)
+                if is_dataclass(instrument)
+                else {}
+            )
+        else:
+            info = {}
+
+        candidates = info.get("candidates") or []
+
+        if candidates:
+            content = '<h3>Matching instruments</h3>'
+
+            for candidate in candidates:
+                native = (
+                    candidate.get("symbol")
+                    if isinstance(candidate, dict)
+                    else candidate
+                )
+
+                if isinstance(native, str) and native:
+                    content += (
+                        '<div class="tile">'
+                        + read_value(native) + '</div>'
+                    )
+
+            return render(
+                200,
+                content
+                + '<p>Select an exact native symbol '
+                  'using Other instrument.</p>'
+            )
+
+        if not response.success or not info.get("symbol"):
+            return render(
+                422,
+                '<p class="error">'
+                'Instrument could not be resolved.</p>'
+            )
+
+        content = (
+            '<h3>Instrument resolved</h3>'
+            '<div class="tile">'
+            + read_fields([
+                ("Native instrument", info.get("symbol")),
+                ("Market", info.get("market_type")),
+                ("Price tick", info.get("price_tick")),
+                ("Size increment", info.get("size_step")),
+                ("Minimum size", info.get("min_qty")),
+                ("Contract size", info.get("contract_size")),
+                ("Volume step", info.get("volume_step")),
+                ("Bid", info.get("bid")),
+                ("Ask", info.get("ask")),
+            ])
+            + '</div>'
+            '<p class="notice">Instrument resolution complete. '
+            'Order entry will be enabled in the next patch.</p>'
+        )
+
+        return render(200, content)
+
+    except Exception:
+        return render(
+            502,
+            '<p class="error">'
+            'Instrument resolution failed. Try again.</p>'
+        )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -770,7 +969,7 @@ def discovery_page(session, path, desk, query):
             (operation and not account)
             or (operation and path != "/futures")
             or (operation and operation not in
-                FUTURES_READ_OPERATIONS.values())
+                {*FUTURES_READ_OPERATIONS.values(), "new_order"})
             or (account and not exchange)
             or (chain and not account)
             or any(not v[0] for v in params.values()
@@ -859,6 +1058,23 @@ def discovery_page(session, path, desk, query):
         if path == "/futures" and label in operations
     }
 
+    if operation == "new_order":
+        if "New Order" not in operations:
+            return render(
+                '<p class="error">Operation unavailable.</p>',
+                404,
+            )
+
+        return render(
+            navigation
+            + '<p>Account: '
+            + esc(accounts[(account, chain)]) + '</p>'
+            + discovery_link(
+                path, "Back to operations", **selection
+            )
+            + instrument_selection(session, selection)
+        )
+
     if operation:
         if operation not in enabled_reads.values():
             return render(
@@ -885,6 +1101,9 @@ def discovery_page(session, path, desk, query):
             ),
             status,
         )
+
+    if path == "/futures" and "New Order" in operations:
+        enabled_reads["New Order"] = "new_order"
 
     tiles = "".join(
         discovery_link(
@@ -1129,7 +1348,9 @@ class WebTradeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
 
-        if path not in {"/login", "/logout"}:
+        if path not in {
+            "/login", "/logout", "/futures/resolve"
+        }:
             self._respond(404, page("<h2>Not found</h2>"))
             return
 
@@ -1141,6 +1362,46 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         token = self._token()
         csrf = form.get("csrf", "")
+
+        if path == "/futures/resolve":
+            session = self.server.auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if set(form) != {
+                "csrf", "exchange", "account",
+                "chain", "symbol"
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            selection = {
+                key: form[key]
+                for key in ("exchange", "account", "chain")
+            }
+
+            status, content = instrument_resolution_page(
+                session,
+                self.server.desk("/futures"),
+                selection,
+                form["symbol"],
+            )
+
+            self._respond(status, content)
+            return
 
         if path == "/logout":
             if not self.server.auth.logout(token, csrf):
