@@ -191,6 +191,7 @@ from apexomni.http_private_sign import HttpPrivateRwaSign
 from lighter import SignerClient
 from hyperliquid.exchange import Exchange
 from nacl.signing import SigningKey
+from solders.keypair import Keypair
 from telegram.ext import Application
 from dotenv import dotenv_values
 
@@ -198,6 +199,20 @@ print("ApeX SDK: OK")
 print("Lighter SDK: OK")
 print("Hyperliquid SDK: OK")
 print("PyNaCl: OK")
+
+# Verify Pacifica's lazy signing dependency offline.
+key = Keypair.from_seed(bytes(range(32)))
+restored = Keypair.from_bytes(bytes(key))
+message = b"LocalDex installer signing verification"
+signature = key.sign_message(message)
+
+if restored.pubkey() != key.pubkey():
+    raise SystemExit("Pacifica keypair restoration failed")
+
+if not signature.verify(key.pubkey(), message):
+    raise SystemExit("Pacifica signature verification failed")
+
+print("Pacifica solders signing: OK")
 print("Telegram SDK: OK")
 print("Python dotenv: OK")
 PY
