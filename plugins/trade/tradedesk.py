@@ -22,6 +22,8 @@ available. We do NOT maintain a hard-coded registry.
 
 from __future__ import annotations
 
+from .runtime import coordinated
+
 import importlib
 import importlib.util
 import logging
@@ -192,6 +194,7 @@ class TradeDesk:
 
     # -- discovery --------------------------------------------------------
 
+    @coordinated
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
@@ -214,6 +217,7 @@ class TradeDesk:
                 module.name, path.name,
             )
 
+    @coordinated
     def list_exchanges(self) -> List[str]:
         """Return sorted list of currently loaded exchange names."""
         self._ensure_loaded()
@@ -221,6 +225,7 @@ class TradeDesk:
 
     # -- per-exchange operations -----------------------------------------
 
+    @coordinated
     def list_accounts(self, exchange: str) -> List[Any]:
         """Return normalized account entries for ``exchange``.
 
@@ -274,6 +279,7 @@ class TradeDesk:
 
         return sorted(normalized, key=_sort_key)
 
+    @coordinated
     def capabilities(self, exchange: str) -> List[str]:
         """Return the list of operations the agent supports."""
         self._ensure_loaded()
@@ -289,6 +295,7 @@ class TradeDesk:
             return []
         return [c for c in caps if isinstance(c, str)]
 
+    @coordinated
     def ladder_max_orders_per_instrument(self, exchange: str) -> Optional[int]:
         """Return the exchange's per-instrument open-order cap, or None.
 
@@ -330,6 +337,7 @@ class TradeDesk:
             return value if value > 0 else None
         return None
 
+    @coordinated
     def execute(self, request: Dict[str, Any]) -> CanonicalResponse:
         """Dispatch a canonical request to the resolved agent.
 
@@ -407,6 +415,7 @@ class TradeDesk:
 _default_desk: Optional[TradeDesk] = None
 
 
+@coordinated
 def get_tradedesk() -> TradeDesk:
     """Return the process-wide TradeDesk singleton."""
     global _default_desk

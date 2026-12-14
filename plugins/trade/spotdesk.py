@@ -8,6 +8,8 @@ are considered here; normal
 
 from __future__ import annotations
 
+from .runtime import coordinated
+
 import importlib.util
 import json
 import logging
@@ -138,6 +140,7 @@ class SpotDesk:
         self._loaded = False
         self._agents_dir = Path(agents_dir) if agents_dir is not None else _agents_dir()
 
+    @coordinated
     def _ensure_loaded(self) -> None:
         if self._loaded:
             return
@@ -153,10 +156,12 @@ class SpotDesk:
             self._agents[module.name] = module
             logger.debug("SpotDesk registered agent: %s (from %s)", module.name, path.name)
 
+    @coordinated
     def list_exchanges(self) -> List[str]:
         self._ensure_loaded()
         return sorted(self._agents.keys())
 
+    @coordinated
     def list_accounts(self, exchange: str) -> List[Any]:
         self._ensure_loaded()
         agent = self._agents.get(exchange)
@@ -208,6 +213,7 @@ class SpotDesk:
 
         return sorted(normalized, key=_sort_key)
 
+    @coordinated
     def capabilities(self, exchange: str) -> List[str]:
         self._ensure_loaded()
         agent = self._agents.get(exchange)
@@ -222,11 +228,13 @@ class SpotDesk:
             return []
         return [c for c in caps if isinstance(c, str)]
 
+    @coordinated
     def agent_for(self, exchange: str) -> Optional[Any]:
         """Return a discovered agent for generic read-only adapter bridges."""
         self._ensure_loaded()
         return self._agents.get(exchange)
 
+    @coordinated
     def plan_ladder(self, request: Dict[str, Any]) -> CanonicalResponse:
         """Canonical exchange-neutral ladder-planning seam.
 
@@ -240,6 +248,7 @@ class SpotDesk:
         routed["operation"] = "plan_ladder"
         return self.execute(routed)
 
+    @coordinated
     def execute(self, request: Dict[str, Any]) -> CanonicalResponse:
         operation = request.get("operation") if isinstance(request, dict) else None
         exchange = request.get("exchange") if isinstance(request, dict) else None
@@ -311,6 +320,7 @@ class SpotDesk:
 _default_desk: Optional[SpotDesk] = None
 
 
+@coordinated
 def get_spotdesk() -> SpotDesk:
     global _default_desk
     if _default_desk is None:
