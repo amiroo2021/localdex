@@ -78,6 +78,7 @@ class AuthStore:
         self.sessions = {}
         self.attempts = {}
         self.global_attempts = []
+        self.order_previews = {}
 
     def _prune(self):
         now = self.clock()
@@ -85,6 +86,10 @@ class AuthStore:
         for token, session in list(self.sessions.items()):
             if session.expires <= now:
                 del self.sessions[token]
+
+        for token, preview in list(self.order_previews.items()):
+            if token not in self.sessions or preview[1] <= now:
+                del self.order_previews[token]
 
         for ip, attempts in list(self.attempts.items()):
             recent = [
@@ -127,6 +132,7 @@ class AuthStore:
     def revoke(self, token):
         with self.lock:
             self.sessions.pop(token, None)
+            self.order_previews.pop(token, None)
 
     def login(self, ip, token, csrf, password, expected):
         with self.lock:
@@ -191,114 +197,7 @@ class AuthStore:
             return True
 
 
-CSS = """
-:root {
-    color-scheme: light dark;
-    --bg: #f4f6fa;
-    --panel: #ffffff;
-    --text: #172033;
-    --muted: #64748b;
-    --border: #dbe2ea;
-    --blue: #2563eb;
-}
-@media (prefers-color-scheme: dark) {
-    :root {
-        --bg: #10141c;
-        --panel: #19212d;
-        --text: #e5eaf2;
-        --muted: #a0aec0;
-        --border: #344155;
-        --blue: #3b82f6;
-    }
-}
-* { box-sizing: border-box; }
-body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font: 16px system-ui, sans-serif;
-}
-main {
-    max-width: 760px;
-    margin: 48px auto;
-    padding: 20px;
-}
-.panel {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 28px;
-}
-.login { max-width: 420px; margin: auto; }
-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 28px;
-}
-h1 { font-size: 30px; margin: 0; }
-h2 { font-size: 22px; }
-p { line-height: 1.5; }
-.muted, small { color: var(--muted); }
-label { display: block; margin-bottom: 8px; }
-input {
-    width: 100%;
-    padding: 14px;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-}
-button, .button {
-    display: inline-block;
-    padding: 12px 18px;
-    border: 0;
-    border-radius: 9px;
-    background: var(--blue);
-    color: white;
-    cursor: pointer;
-    font: inherit;
-    text-decoration: none;
-}
-.login button { width: 100%; margin-top: 16px; }
-.secondary {
-    background: var(--bg);
-    color: var(--text);
-    border: 1px solid var(--border);
-}
-.tile {
-    display: block;
-    color: var(--text);
-    text-decoration: none;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 22px;
-    margin-top: 14px;
-}
-.tile:hover { border-color: var(--blue); }
-.tile strong { display: block; font-size: 20px; }
-.tile span { display: block; margin-top: 6px; }
-details { margin-top: 20px; }
-summary { cursor: pointer; color: var(--muted); }
-.error { color: #dc2626; }
-.notice {
-    padding: 14px;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-}
-footer {
-    margin-top: 24px;
-    text-align: center;
-    color: var(--muted);
-    font-size: 13px;
-}
-@media (max-width: 480px) {
-    main { margin: 12px auto; padding: 12px; }
-    .panel { padding: 20px; }
-}
-"""
+CSS = '\n:root {\n    color-scheme: light dark;\n    --bg: #f4f6fa;\n    --panel: #ffffff;\n    --text: #172033;\n    --muted: #64748b;\n    --border: #dbe2ea;\n    --blue: #2563eb;\n}\n@media (prefers-color-scheme: dark) {\n    :root {\n        --bg: #10141c;\n        --panel: #19212d;\n        --text: #e5eaf2;\n        --muted: #a0aec0;\n        --border: #344155;\n        --blue: #3b82f6;\n    }\n}\n* { box-sizing: border-box; }\nbody {\n    margin: 0;\n    background: var(--bg);\n    color: var(--text);\n    font: 16px system-ui, sans-serif;\n}\nmain {\n    max-width: 760px;\n    margin: 48px auto;\n    padding: 20px;\n}\n.panel {\n    background: var(--panel);\n    border: 1px solid var(--border);\n    border-radius: 16px;\n    padding: 28px;\n}\n.login { max-width: 420px; margin: auto; }\nheader {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 12px;\n    margin-bottom: 28px;\n}\nh1 { font-size: 30px; margin: 0; }\nh2 { font-size: 22px; }\np { line-height: 1.5; }\n.muted, small { color: var(--muted); }\nlabel { display: block; margin-bottom: 8px; }\ninput {\n    width: 100%;\n    padding: 14px;\n    border: 1px solid var(--border);\n    border-radius: 9px;\n    background: var(--bg);\n    color: var(--text);\n    font: inherit;\n}\nbutton, .button {\n    display: inline-block;\n    padding: 12px 18px;\n    border: 0;\n    border-radius: 9px;\n    background: var(--blue);\n    color: white;\n    cursor: pointer;\n    font: inherit;\n    text-decoration: none;\n}\n.login button { width: 100%; margin-top: 16px; }\n.secondary {\n    background: var(--bg);\n    color: var(--text);\n    border: 1px solid var(--border);\n}\n.tile {\n    display: block;\n    color: var(--text);\n    text-decoration: none;\n    border: 1px solid var(--border);\n    border-radius: 12px;\n    padding: 22px;\n    margin-top: 14px;\n}\n.tile:hover { border-color: var(--blue); }\n.tile strong { display: block; font-size: 20px; }\n.tile span { display: block; margin-top: 6px; }\ndetails { margin-top: 20px; }\nsummary { cursor: pointer; color: var(--muted); }\n.error { color: #dc2626; }\n.notice {\n    padding: 14px;\n    border: 1px solid var(--border);\n    border-radius: 9px;\n}\nfooter {\n    margin-top: 24px;\n    text-align: center;\n    color: var(--muted);\n    font-size: 13px;\n}\n@media (max-width: 480px) {\n    main { margin: 12px auto; padding: 12px; }\n    .panel { padding: 20px; }\n}\n\n.order-directions {\n    display: grid;\n    grid-template-columns: 1fr 1fr;\n    gap: 12px;\n    margin: 12px 0;\n}\n.order-directions label {\n    padding: 12px;\n    border-radius: 8px;\n    font-weight: 600;\n}\n.order-buy {\n    color: #2563eb;\n    border: 1px solid #2563eb;\n}\n.order-sell {\n    color: #dc2626;\n    border: 1px solid #dc2626;\n}\n.order-directions input {\n    width: auto;\n}\nselect {\n    width: 100%;\n    padding: 10px;\n    border-radius: 8px;\n    font: inherit;\n}\nbutton:disabled {\n    opacity: 0.55;\n    cursor: not-allowed;\n}\n'
 
 
 def esc(value):
@@ -733,6 +632,244 @@ def futures_read_page(desk, exchange, account, chain, operation):
 
 
 
+
+ORDER_PREVIEW_TTL = 300
+
+
+def order_hidden_fields(values):
+    return "".join(
+        '<input type="hidden" name="' + esc(str(key))
+        + '" value="' + esc(str(value)) + '">'
+        for key, value in values.items()
+    )
+
+
+def instrument_info(response):
+    from dataclasses import asdict, is_dataclass
+
+    instrument = getattr(response, "instrument", None)
+
+    if isinstance(instrument, dict):
+        info = dict(instrument)
+    elif is_dataclass(instrument):
+        info = asdict(instrument)
+    else:
+        info = {}
+
+    data = getattr(response, "data", None)
+
+    if isinstance(data, dict):
+        for key in (
+            "candidates", "bid", "ask",
+            "contract_size", "volume_step",
+            "volume_min", "volume_max",
+        ):
+            if key in data and not info.get(key):
+                info[key] = data[key]
+
+    return info
+
+
+def order_market_supported(desk, exchange):
+    return "market_order" in set(
+        desk.capabilities(exchange) or []
+    )
+
+
+def positive_order_decimal(value):
+    import re
+    from decimal import Decimal
+
+    value = str(value).strip()
+
+    if not re.fullmatch(
+        r"[0-9]{1,18}(?:[.][0-9]{1,18})?",
+        value,
+    ):
+        raise ValueError("Invalid numeric value.")
+
+    number = Decimal(value)
+
+    if not number.is_finite() or number <= 0:
+        raise ValueError("Value must be positive.")
+
+    return format(number, "f")
+
+
+def order_entry_form(session, desk, selection, info):
+    native = str(info.get("symbol") or "")
+
+    if not native:
+        return '<p class="error">Instrument unavailable.</p>'
+
+    hidden = order_hidden_fields({
+        **selection,
+        "csrf": session.csrf,
+        "symbol": native,
+    })
+
+    market_option = (
+        '<option value="market">Market</option>'
+        if order_market_supported(
+            desk, selection["exchange"]
+        )
+        else ""
+    )
+
+    return (
+        '<h3>Order details</h3>'
+        '<form method="post" action="/futures/order-preview">'
+        + hidden
+        + '<label>Direction</label>'
+        '<div class="order-directions">'
+        '<label class="order-buy">'
+        '<input type="radio" name="side" '
+        'value="buy" required> BUY / LONG</label>'
+        '<label class="order-sell">'
+        '<input type="radio" name="side" '
+        'value="sell" required> SELL / SHORT</label>'
+        '</div>'
+        '<label for="order_type">Order type</label>'
+        '<select id="order_type" name="order_type">'
+        '<option value="limit">Limit</option>'
+        + market_option
+        + '</select>'
+        '<label for="volume">Volume</label>'
+        '<input id="volume" name="volume" '
+        'inputmode="decimal" maxlength="37" required>'
+        '<p class="muted">Use the same volume units '
+        'as the Telegram trading wizard.</p>'
+        '<label for="price">Limit price</label>'
+        '<input id="price" name="price" '
+        'inputmode="decimal" maxlength="37">'
+        '<p class="muted">Leave price empty for Market.</p>'
+        '<button type="submit">Review order</button>'
+        '</form>'
+    )
+
+
+def prepare_futures_order(desk, form):
+    selection = {
+        key: form[key]
+        for key in ("exchange", "account", "chain")
+    }
+
+    side = form["side"]
+    order_type = form["order_type"]
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("Invalid direction.")
+
+    if order_type not in {"limit", "market"}:
+        raise ValueError("Invalid order type.")
+
+    volume = positive_order_decimal(form["volume"])
+
+    if order_type == "limit":
+        price = positive_order_decimal(form["price"])
+    else:
+        if form["price"].strip():
+            raise ValueError("Market price must be empty.")
+        price = None
+
+    status, response = resolve_futures_instrument(
+        desk, selection, form["symbol"]
+    )
+
+    if status != 200 or response is None:
+        raise ValueError("Instrument unavailable.")
+
+    info = instrument_info(response)
+
+    if (
+        not response.success
+        or info.get("candidates")
+        or not info.get("symbol")
+    ):
+        raise ValueError("Select an exact instrument.")
+
+    native = str(info["symbol"])
+
+    if native != form["symbol"]:
+        raise ValueError("Instrument changed.")
+
+    caps = set(
+        desk.capabilities(selection["exchange"]) or []
+    )
+
+    if "new_order" not in caps:
+        raise ValueError("New orders unavailable.")
+
+    if (
+        order_type == "market"
+        and not order_market_supported(
+            desk, selection["exchange"]
+        )
+    ):
+        raise ValueError("Market orders unavailable.")
+
+    request = {
+        "operation": "new_order",
+        "exchange": selection["exchange"],
+        "account": selection["account"],
+        "symbol": native,
+        "side": side,
+        "order_type": order_type,
+        "volume": volume,
+    }
+
+    if selection["chain"]:
+        request["chain"] = selection["chain"]
+
+    if price is not None:
+        request["price"] = price
+
+    return request
+
+
+def order_preview_page(session, request):
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    direction = (
+        "🔵 BUY" if request["side"] == "buy"
+        else "🔴 SELL"
+    )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Confirm New Order</h2>'
+        + '<div class="tile">'
+        + read_fields([
+            ("Exchange", request["exchange"]),
+            ("Account", request["account"]),
+            ("Instrument", request["symbol"]),
+            ("Direction", direction),
+            ("Type", request["order_type"].upper()),
+            ("Volume", request["volume"]),
+            ("Price", request.get("price", "Market")),
+        ])
+        + '</div>'
+        '<p class="notice">Live submission '
+        'will require explicit confirmation.</p>'
+        '<button type="button" disabled>'
+        'Confirm Order - not yet enabled</button>'
+        + discovery_link(
+            "/futures", "Edit order",
+            **selection, operation="new_order"
+        )
+        + discovery_link(
+            "/futures", "Back to operations",
+            **selection
+        )
+        + '</section>'
+    )
+
+
 def instrument_selection(session, selection):
     hidden = "".join(
         '<input type="hidden" name="' + esc(key)
@@ -856,19 +993,7 @@ def instrument_resolution_page(
                 'Instrument resolution unavailable.</p>'
             )
 
-        instrument = getattr(response, "instrument", None)
-
-        if isinstance(instrument, dict):
-            info = instrument
-        elif instrument is not None:
-            from dataclasses import asdict, is_dataclass
-            info = (
-                asdict(instrument)
-                if is_dataclass(instrument)
-                else {}
-            )
-        else:
-            info = {}
+        info = instrument_info(response)
 
         candidates = info.get("candidates") or []
 
@@ -884,15 +1009,22 @@ def instrument_resolution_page(
 
                 if isinstance(native, str) and native:
                     content += (
-                        '<div class="tile">'
-                        + read_value(native) + '</div>'
+                        '<form method="post" '
+                        'action="/futures/resolve">'
+                        + order_hidden_fields({
+                            **selection,
+                            "csrf": session.csrf,
+                            "symbol": native,
+                        })
+                        + '<button type="submit">'
+                        + esc(native)
+                        + '</button></form>'
                     )
 
             return render(
                 200,
                 content
-                + '<p>Select an exact native symbol '
-                  'using Other instrument.</p>'
+                + '<p>Select an exact instrument.</p>'
             )
 
         if not response.success or not info.get("symbol"):
@@ -908,17 +1040,22 @@ def instrument_resolution_page(
             + read_fields([
                 ("Native instrument", info.get("symbol")),
                 ("Market", info.get("market_type")),
-                ("Price tick", info.get("price_tick")),
-                ("Size increment", info.get("size_step")),
-                ("Minimum size", info.get("min_qty")),
+                ("Price tick", info.get("price_increment")
+                    or info.get("price_tick")),
+                ("Size increment", info.get("size_increment")
+                    or info.get("size_step")),
+                ("Minimum size", info.get("minimum_size")
+                    or info.get("min_qty")),
+                ("Minimum notional", info.get("minimum_notional")),
                 ("Contract size", info.get("contract_size")),
                 ("Volume step", info.get("volume_step")),
                 ("Bid", info.get("bid")),
                 ("Ask", info.get("ask")),
             ])
             + '</div>'
-            '<p class="notice">Instrument resolution complete. '
-            'Order entry will be enabled in the next patch.</p>'
+            + order_entry_form(
+                session, desk, selection, info
+            )
         )
 
         return render(200, content)
@@ -1270,7 +1407,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             raw.decode("utf-8"),
             keep_blank_values=True,
             strict_parsing=True,
-            max_num_fields=8,
+            max_num_fields=9,
             errors="strict",
         )
 
@@ -1349,7 +1486,8 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
 
         if path not in {
-            "/login", "/logout", "/futures/resolve"
+            "/login", "/logout", "/futures/resolve",
+            "/futures/order-preview",
         }:
             self._respond(404, page("<h2>Not found</h2>"))
             return
@@ -1362,6 +1500,74 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         token = self._token()
         csrf = form.get("csrf", "")
+
+        if path == "/futures/order-preview":
+            session = self.server.auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain",
+                "symbol", "side", "order_type",
+                "volume", "price",
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            try:
+                request = prepare_futures_order(
+                    self.server.desk("/futures"), form
+                )
+            except ValueError:
+                self._respond(
+                    422,
+                    page(
+                        '<h2>Invalid order details</h2>'
+                        '<p>Check instrument, type, '
+                        'volume and price.</p>'
+                        '<a href="/futures">Trade Futures</a>'
+                    ),
+                )
+                return
+            except Exception:
+                self._respond(
+                    502,
+                    page("<h2>Order preparation unavailable</h2>")
+                )
+                return
+
+            with self.server.auth.lock:
+                current = self.server.auth.get(token)
+
+                if current is not session:
+                    self._respond(
+                        403, page("<h2>Session expired</h2>")
+                    )
+                    return
+
+                self.server.auth.order_previews[token] = (
+                    secrets.token_urlsafe(32),
+                    self.server.auth.clock() + ORDER_PREVIEW_TTL,
+                    dict(request),
+                )
+
+            self._respond(
+                200, order_preview_page(session, request)
+            )
+            return
 
         if path == "/futures/resolve":
             session = self.server.auth.get(token)
