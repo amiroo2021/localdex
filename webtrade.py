@@ -3399,6 +3399,8 @@ def futures_ladder_result_page(session, request, outcome, response):
                 "submitted_volume",
             ),
             ("Backend verified", "verified"),
+            ("Exchange rejection reason", "exchange_reason"),
+            ("Rate limited", "rate_limited"),
         ):
             fields.append((
                 label,
