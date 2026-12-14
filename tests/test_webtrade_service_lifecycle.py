@@ -29,7 +29,7 @@ def make_installation(tmp_path, name, port):
     root = tmp_path / name
     root.mkdir()
 
-    for filename in ("webtrade.py", "paths.py"):
+    for filename in ("webtrade.py", "paths.py", "webtrade_tls.py"):
         shutil.copy2(ROOT / filename, root / filename)
 
     scripts = root / "scripts"

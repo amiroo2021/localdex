@@ -8,6 +8,10 @@ import hmac
 import html
 import ipaddress
 import secrets
+import ssl
+from webtrade_tls import renew_certificate
+import logging
+from pathlib import Path
 import threading
 import time
 
@@ -37,6 +41,29 @@ class WebConfig:
     hint: str = ""
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
+    https: bool = False
+    ssl_cert: str = ""
+    ssl_key: str = ""
+    public_ip: str = ""
+    certbot: str = ""
+
+    def tls_context(self):
+        if not self.https:
+            return None
+
+        if not self.ssl_cert or not self.ssl_key:
+            raise ValueError(
+                "HTTPS requires WEB_SSL_CERT and WEB_SSL_KEY"
+            )
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.options |= ssl.OP_NO_COMPRESSION
+        context.load_cert_chain(
+            certfile=self.ssl_cert,
+            keyfile=self.ssl_key,
+        )
+        return context
 
     @classmethod
     def load(cls):
@@ -54,11 +81,32 @@ class WebConfig:
 
         ipaddress.IPv4Address(host)
 
+        https_value = (
+            values.get("WEB_HTTPS") or "0"
+        ).strip().lower()
+
+        if https_value not in (
+            "0", "1", "false", "true", "no", "yes"
+        ):
+            raise ValueError("Invalid WEB_HTTPS value")
+
+        https = https_value in ("1", "true", "yes")
+
+        if https and len(password) < 12:
+            raise ValueError(
+                "HTTPS requires a password of at least 12 characters"
+            )
+
         return cls(
             password=password,
             hint=values.get("WEB_HINT") or "",
             host=host,
             port=port,
+            https=https,
+            ssl_cert=values.get("WEB_SSL_CERT") or "",
+            ssl_key=values.get("WEB_SSL_KEY") or "",
+            public_ip=values.get("WEB_PUBLIC_IP") or "",
+            certbot=values.get("WEB_CERTBOT") or "",
         )
 
 
@@ -6981,10 +7029,13 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         value = "" if clear else token
         max_age = 0 if clear else SESSION_TTL
 
-        return (
+        cookie = (
             f"{COOKIE_NAME}={value}; Path=/; "
             f"Max-Age={max_age}; HttpOnly; SameSite=Strict"
         )
+        if self.server.config.https:
+            cookie += "; Secure"
+        return cookie
 
     def _respond(
         self, status, content="", *,
@@ -8278,6 +8329,92 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         )
 
 
+
+class HTTPSWebTradeServer(WebTradeServer):
+    """Native TLS transport for the existing WebTrade backend."""
+
+    def __init__(self, address, config, *args, **kwargs):
+        self._tls_context = config.tls_context()
+        self._connection_slots = threading.BoundedSemaphore(32)
+        super().__init__(address, config, *args, **kwargs)
+
+        self._renewal_stop = threading.Event()
+        self._renewal_thread = None
+
+        if config.certbot and config.public_ip:
+            self._renewal_thread = threading.Thread(
+                target=self._certificate_renewal_loop,
+                name="webtrade-certificate-renewal",
+                daemon=True,
+            )
+            self._renewal_thread.start()
+
+    def _certificate_renewal_loop(self):
+        logger = logging.getLogger("webtrade.https")
+        config = self.config
+
+        while not self._renewal_stop.is_set():
+            delay = 6 * 60 * 60
+
+            try:
+                renew_certificate(
+                    config.certbot,
+                    config.public_ip,
+                )
+
+                # Load a new context before replacing the old one.
+                # Existing TLS connections retain their old context.
+                new_context = config.tls_context()
+                self._tls_context = new_context
+
+                logger.info("WebTrade TLS context refreshed")
+
+            except Exception as exc:
+                logger.warning(
+                    "Certificate renewal unavailable (%s); "
+                    "retaining existing HTTPS context; "
+                    "retrying in 30 minutes",
+                    type(exc).__name__,
+                )
+                delay = 30 * 60
+
+            self._renewal_stop.wait(delay)
+
+    def server_close(self):
+        if hasattr(self, "_renewal_stop"):
+            self._renewal_stop.set()
+
+        super().server_close()
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        connection = request
+        try:
+            request.settimeout(10)
+            connection = self._tls_context.wrap_socket(
+                request,
+                server_side=True,
+            )
+            connection.settimeout(30)
+            super().process_request_thread(
+                connection, client_address
+            )
+        except (ssl.SSLError, OSError):
+            self.shutdown_request(connection)
+        finally:
+            self._connection_slots.release()
+
+
 def main():
     parser = argparse.ArgumentParser(description="WebTrade")
     parser.add_argument(
@@ -8289,16 +8426,22 @@ def main():
 
     try:
         config = WebConfig.load()
+        config.tls_context()
     except (ValueError, OSError) as exc:
         parser.exit(2, f"WebTrade configuration error: {exc}\n")
 
     if args.check_config:
         print("WebTrade configuration valid")
         print(f"Bind address: {config.host}:{config.port}")
+        print("Transport: HTTPS" if config.https else "Transport: HTTP")
         return
 
     try:
-        with WebTradeServer(
+        server_class = (
+            HTTPSWebTradeServer if config.https
+            else WebTradeServer
+        )
+        with server_class(
             (config.host, config.port), config
         ) as server:
             print(
@@ -8306,10 +8449,13 @@ def main():
                 f"{config.host}:{config.port}",
                 flush=True,
             )
-            print(
-                "WARNING: HTTP transport is not encrypted.",
-                flush=True,
-            )
+            if config.https:
+                print("Native HTTPS enabled.", flush=True)
+            else:
+                print(
+                    "WARNING: HTTP transport is not encrypted.",
+                    flush=True,
+                )
             server.serve_forever()
     except KeyboardInterrupt:
         pass

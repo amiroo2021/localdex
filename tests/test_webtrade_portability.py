@@ -21,7 +21,7 @@ def installation(tmp_path):
         root = tmp_path / name
         root.mkdir()
 
-        for filename in ("webtrade.py", "paths.py"):
+        for filename in ("webtrade.py", "paths.py", "webtrade_tls.py"):
             shutil.copy2(
                 SOURCE_ROOT / filename,
                 root / filename,

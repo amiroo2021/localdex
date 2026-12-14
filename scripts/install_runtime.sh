@@ -316,6 +316,26 @@ fi
 .venv/bin/python scripts/configure_installation.py \
     "${CONFIG_ARGS[@]}"
 
+echo "===== SELECT WEBTRADE ACCESS MODE ====="
+
+echo "1. Private HTTP through SSH tunnel (default)"
+echo "2. Public HTTPS using a trusted IP certificate"
+
+read -r -p "WebTrade access mode [1]: " ACCESS_MODE
+
+case "${ACCESS_MODE:-1}" in
+    1)
+        echo "Existing transport configuration preserved."
+        ;;
+    2)
+        bash scripts/setup_https.sh "$SERVICE_NAME"
+        ;;
+    *)
+        echo "Invalid WebTrade access mode."
+        exit 1
+        ;;
+esac
+
 echo "===== VALIDATE WEBTRADE CONFIGURATION ====="
 
 .venv/bin/python webtrade.py --check-config
@@ -405,7 +425,7 @@ for UNIT in "${UNITS[@]}"; do
         --property=Id,ActiveState,SubState,MainPID,NRestarts
 done
 
-echo "===== WEBTRADE HTTP CHECK ====="
+echo "===== WEBTRADE TRANSPORT CHECK ====="
 
 WEB_PORT="$(.venv/bin/python - <<'PY_PORT'
 from dotenv import dotenv_values
@@ -416,6 +436,20 @@ print(int(values.get("WEB_PORT") or "9001"))
 PY_PORT
 )"
 
+WEB_URL="$(.venv/bin/python - <<'PY_URL'
+from webtrade import WebConfig
+
+config = WebConfig.load()
+
+if config.https:
+    if not config.public_ip:
+        raise SystemExit("Missing WEB_PUBLIC_IP")
+    print(f"https://{config.public_ip}:{config.port}")
+else:
+    print(f"http://127.0.0.1:{config.port}")
+PY_URL
+)"
+
 HTTP_CODE=""
 
 for ATTEMPT in $(seq 1 15); do
@@ -424,7 +458,7 @@ for ATTEMPT in $(seq 1 15); do
         --output /dev/null \
         --write-out '%{http_code}' \
         --max-time 3 \
-        "http://127.0.0.1:$WEB_PORT/" || true)"
+        "$WEB_URL/" || true)"
 
     case "$HTTP_CODE" in
         200|302|303|401|403)
@@ -437,7 +471,7 @@ done
 
 case "$HTTP_CODE" in
     200|302|303|401|403)
-        echo "WebTrade HTTP response: $HTTP_CODE"
+        echo "WebTrade response: $HTTP_CODE"
         ;;
     *)
         echo "WebTrade HTTP verification failed: $HTTP_CODE"
@@ -461,11 +495,16 @@ echo "Telegram commands:"
 echo "  /trade"
 echo "  /tradespot"
 echo
-echo "WebTrade access through SSH tunnel:"
-echo "  ssh -N -L $WEB_PORT:127.0.0.1:$WEB_PORT root@SERVER_IP"
-echo
-echo "Then open:"
-echo "  http://localhost:$WEB_PORT"
+if [[ "$WEB_URL" == https://* ]]; then
+    echo "Public WebTrade HTTPS access:"
+    echo "  $WEB_URL"
+else
+    echo "WebTrade access through SSH tunnel:"
+    echo "  ssh -N -L $WEB_PORT:127.0.0.1:$WEB_PORT root@SERVER_IP"
+    echo "Then open:"
+    echo "  http://localhost:$WEB_PORT"
+fi
+
 echo
 echo "Service management:"
 echo "  systemctl status $SERVICE_NAME"
