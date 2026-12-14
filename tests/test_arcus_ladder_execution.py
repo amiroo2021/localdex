@@ -132,14 +132,14 @@ def test_complete_signed_ladder(distribution, side):
         orders = json.loads(kwargs["data"])["orders"]
         headers = kwargs["headers"]
 
-        assert len(orders) == 100
+        assert len(orders) == 10
         assert headers["X-Signature"] == (
             orders[0]["signature"]
         )
 
         batches.append((headers, orders))
 
-        offset = (len(batches) - 1) * 100
+        offset = (len(batches) - 1) * 10
 
         response = Mock()
         response.status_code = 200
@@ -182,7 +182,7 @@ def test_complete_signed_ladder(distribution, side):
     ):
         result = agent._execute_ladder(request)
 
-    assert len(batches) == 5
+    assert len(batches) == 50
     assert len(signed_messages) == 500
 
     timestamps = [
@@ -190,7 +190,7 @@ def test_complete_signed_ladder(distribution, side):
         for headers, _ in batches
     ]
 
-    assert len(set(timestamps)) == 5
+    assert len(set(timestamps)) == 50
 
     orders = [
         order
@@ -228,7 +228,7 @@ def test_complete_signed_ladder(distribution, side):
         assert typed["r"] == 0
 
         assert typed["ct"] == int(
-            timestamps[i // 100]
+            timestamps[i // 10]
         )
 
         assert typed["ct"] == int(order["clientTime"])
@@ -248,7 +248,7 @@ def test_complete_signed_ladder(distribution, side):
 
     print(
         f"{distribution} {side}: "
-        "500 children, 5 batches, "
+        "500 children, 50 batches, "
         "500 verified signatures"
     )
 
@@ -269,7 +269,7 @@ def test_complete_signed_ladder(distribution, side):
     assert ladder.accepted_child_count == 500
     assert ladder.omitted_order_count == 0
     assert ladder.omitted_below_minimum == 0
-    assert ladder.batch_count == 5
+    assert ladder.batch_count == 50
     assert ladder.verified is True
     assert ladder.partial is False
     assert ladder.status == "success"
@@ -280,12 +280,12 @@ def test_complete_signed_ladder(distribution, side):
     assert len(ladder.child_order_ids) == 500
     assert len(set(ladder.child_order_ids)) == 500
 
-    assert len(ladder.batches) == 5
+    assert len(ladder.batches) == 50
 
     for batch in ladder.batches:
-        assert batch["submitted"] == 100
-        assert batch["accepted"] == 100
-        assert batch["response_count"] == 100
+        assert batch["submitted"] == 10
+        assert batch["accepted"] == 10
+        assert batch["response_count"] == 10
         assert batch["ok"] is True
 
     serialized = result.to_dict()
@@ -337,3 +337,117 @@ def test_impossible_ladder_never_submitted(distribution):
     assert result.ladder is None
 
     print("Canonical rejection result verified.")
+
+
+@pytest.mark.parametrize(
+    "scenario,accepted,rejected,uncertain,not_attempted,calls",
+    [
+        ("rejection", 9, 1, 0, 40, 1),
+        ("missing", 9, 0, 1, 40, 1),
+        ("second_batch", 19, 1, 0, 30, 2),
+        ("timeout", 0, 0, 10, 40, 1),
+    ],
+)
+def test_partial_ladder_accounting(
+    scenario, accepted, rejected,
+    uncertain, not_attempted, calls
+):
+    request = request_for("uniform", "sell", volume="100")
+    request["order_count"] = 50
+
+    attempted = []
+    acknowledged_volume = D("0")
+
+    def fake_submit(credentials, children):
+        nonlocal acknowledged_volume
+
+        attempted.append(list(children))
+        batch_number = len(attempted)
+
+        assert len(children) == 10
+
+        if scenario == "timeout":
+            raise agent.requests.exceptions.Timeout(
+                "Synthetic timeout"
+            )
+
+        complete = (
+            scenario == "second_batch"
+            and batch_number == 1
+        )
+
+        count = 10 if complete else 9
+
+        rows = [
+            {"orderId": format(
+                batch_number * 100 + i + 1, "x"
+            )}
+            for i in range(count)
+        ]
+
+        if scenario != "missing":
+            acknowledged_volume += sum(
+                child["size"]
+                for child in children[:count]
+            )
+
+        if not complete and scenario != "missing":
+            rows.append({
+                "error": "Synthetic order rejection"
+            })
+
+        return {"responses": rows}
+
+    with (
+        patch.object(
+            agent, "_lookup_credentials",
+            return_value=CREDENTIALS
+        ),
+        patch.object(
+            agent, "_resolve_market",
+            return_value=MARKET
+        ),
+        patch.object(
+            agent, "_submit_arcus_ladder_batch",
+            side_effect=fake_submit
+        ),
+        patch.object(
+            agent.requests, "post",
+            side_effect=AssertionError(
+                "Live HTTP forbidden"
+            )
+        ),
+    ):
+        result = agent._execute_ladder(request)
+
+    ladder = result.ladder
+
+    assert ladder is not None
+    assert ladder.requested_order_count == 50
+    assert ladder.submitted_order_count == accepted
+    assert ladder.accepted_child_count == accepted
+    assert ladder.rejected_child_count == rejected
+    assert ladder.uncertain_child_count == uncertain
+    assert ladder.not_attempted_child_count == not_attempted
+
+    assert (
+        accepted + rejected + uncertain + not_attempted
+    ) == 50
+
+    assert ladder.verified is False
+    assert ladder.partial is (accepted > 0)
+    assert ladder.batch_count == calls
+    assert len(attempted) == calls
+    assert len(ladder.batches) == calls
+
+    assert D(ladder.submitted_volume) == acknowledged_volume
+
+    if scenario == "missing":
+        assert ladder.batches[0]["accepted_volume"] is None
+
+    if scenario == "timeout":
+        assert ladder.status == "uncertain"
+        assert result.success is False
+    else:
+        assert ladder.status == "partial"
+        assert result.success is True

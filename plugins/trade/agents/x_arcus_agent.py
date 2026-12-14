@@ -1418,7 +1418,7 @@ def _fetch_open_orders_for_account(credentials: Dict[str, Any]) -> List[Dict[str
 # Reduce-only ladders are not supported by this path.
 
 
-_ARCUS_BATCH_SIZE = 100  # documented batchPlaceOrders maximum
+_ARCUS_BATCH_SIZE = 10  # preserved Classic placement batch contract
 _ARCUS_MIN_NOTIONAL_USD = Decimal("5")  # documented fallback
 
 
@@ -1559,7 +1559,7 @@ def _submit_arcus_ladder_batch(
     timestamp_ns: Optional[int] = None,
     good_til_time_us: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """POST /v1/batchPlaceOrders for one chunk of children (≤100).
+    """POST /v1/batchPlaceOrders for one chunk of children (≤10).
 
     Each child is signed with its own typed payload; the `X-Signature` header
     is set to the first child's signature (Arcus verifies per-element). The
@@ -1786,89 +1786,186 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     # remaining batches all fail. The submission helper generates the fresh
     # `ct` internally when called without a timestamp argument.
     accepted_child_count = 0
+    accepted_volume = Decimal("0")
+    rejected_count = 0
+    uncertain_count = 0
+    attempted_count = 0
     child_order_ids: List[int] = []
     batches: List[Dict[str, Any]] = []
-    try:
-        for chunk_start in range(0, len(children), _ARCUS_BATCH_SIZE):
-            chunk = children[chunk_start: chunk_start + _ARCUS_BATCH_SIZE]
+    exchange_reason = None
+    rate_limited = False
+
+    for chunk_start in range(0, len(children), _ARCUS_BATCH_SIZE):
+        chunk = children[chunk_start: chunk_start + _ARCUS_BATCH_SIZE]
+        batch_index = len(batches)
+        attempted_count += len(chunk)
+
+        accepted_in_batch = 0
+        rejected_in_batch = 0
+        uncertain_in_batch = 0
+        reasons = []
+
+        try:
             response = _submit_arcus_ladder_batch(credentials, chunk)
-            responses = response.get("responses") or []
-            batch_index = len(batches)
-            accepted_in_batch = 0
-            for response_row, source_child in zip(responses, chunk):
-                if not isinstance(response_row, dict):
-                    continue
-                if response_row.get("error"):
-                    batches.append({
-                        "batch_index": batch_index,
-                        "submitted": len(chunk),
-                        "accepted": accepted_in_batch,
-                        "ok": False,
-                        "reason": response_row.get("error"),
-                        "child_errors": [response_row],
-                    })
-                    continue
-                raw_oid = response_row.get("orderId")
-                if raw_oid:
-                    try:
-                        if isinstance(raw_oid, str):
-                            oid_int = int(raw_oid, 16) if all(c in "0123456789abcdefABCDEF" for c in raw_oid) else int(raw_oid)
-                        else:
-                            oid_int = int(raw_oid)
-                        child_order_ids.append(oid_int)
-                    except (TypeError, ValueError):
-                        child_order_ids.append(raw_oid)  # type: ignore[arg-type]
-                    accepted_in_batch += 1
-                    accepted_child_count += 1
+        except Exception as exc:
+            rate_limited = isinstance(exc, _ArcusRateLimitedError)
+            exchange_reason = sanitize_error_message(str(exc))
+            uncertain_count += len(chunk)
             batches.append({
                 "batch_index": batch_index,
                 "submitted": len(chunk),
-                "accepted": accepted_in_batch,
-                "ok": accepted_in_batch == len(chunk),
-                "response_count": len(responses),
+                "accepted": 0,
+                "rejected": 0,
+                "uncertain": len(chunk),
+                "ok": False,
+                "reason": exchange_reason,
             })
-    except Exception as exc:
-        ladder = CanonicalLadderResult(
-            symbol=requested_symbol, side=requested_side, distribution=distribution,
-            requested_order_count=order_count, submitted_order_count=accepted_child_count,
-            requested_volume=_decimal_text(total_volume),
-            submitted_volume=_decimal_text(kept_volume),
-            batch_count=len(batches),
-            verified=False, partial=accepted_child_count > 0,
-            status="partial" if accepted_child_count > 0 else "failed",
-            accepted_child_count=accepted_child_count,
-            omitted_order_count=order_count - kept_count,
-            omitted_below_minimum=omitted_below_minimum,
-            child_order_ids=child_order_ids or None,
-            batches=batches or None,
-        )
-        return make_failure(
-            operation="ladder", exchange=name, account=account,
-            code="LADDER_SUBMISSION_FAILED",
-            message=sanitize_error_message(str(exc)),
-            ladder=ladder,
+            break
+
+        responses = response.get("responses")
+        if not isinstance(responses, list):
+            responses = []
+
+        # Preserve positional response accounting. If the response
+        # cardinality is incomplete, acknowledged volume cannot be
+        # reliably attributed without explicit child identifiers.
+        aligned = len(responses) == len(chunk)
+        batch_volume = Decimal("0")
+
+        for i, response_row in enumerate(responses[:len(chunk)]):
+            if not isinstance(response_row, dict):
+                uncertain_in_batch += 1
+                continue
+
+            if response_row.get("error"):
+                rejected_in_batch += 1
+                reasons.append(
+                    sanitize_error_message(str(response_row["error"]))
+                )
+                continue
+
+            raw_oid = response_row.get("orderId")
+            if not raw_oid:
+                uncertain_in_batch += 1
+                continue
+
+            try:
+                if isinstance(raw_oid, str):
+                    oid = int(raw_oid, 16) if all(
+                        c in "0123456789abcdefABCDEF"
+                        for c in raw_oid
+                    ) else int(raw_oid)
+                else:
+                    oid = int(raw_oid)
+            except (TypeError, ValueError):
+                oid = raw_oid
+
+            if oid in child_order_ids:
+                uncertain_in_batch += 1
+                continue
+
+            child_order_ids.append(oid)
+            accepted_in_batch += 1
+
+            if aligned:
+                batch_volume += chunk[i]["size"]
+
+        uncertain_in_batch += max(0, len(chunk) - len(responses))
+
+        accepted_child_count += accepted_in_batch
+        accepted_volume += batch_volume
+        rejected_count += rejected_in_batch
+        uncertain_count += uncertain_in_batch
+
+        ok = (
+            aligned
+            and accepted_in_batch == len(chunk)
+            and rejected_in_batch == 0
+            and uncertain_in_batch == 0
         )
 
-    verified = accepted_child_count == kept_count
-    status = "success" if verified else "partial"
+        if not aligned:
+            reasons.append(
+                "Incomplete or mismatched batch response; "
+                "acknowledged volume not attributed for this batch."
+            )
+
+        batches.append({
+            "batch_index": batch_index,
+            "submitted": len(chunk),
+            "accepted": accepted_in_batch,
+            "rejected": rejected_in_batch,
+            "uncertain": uncertain_in_batch,
+            "response_count": len(responses),
+            "accepted_volume": (
+                _decimal_text(batch_volume) if aligned else None
+            ),
+            "ok": ok,
+            "reasons": reasons,
+        })
+
+        if not ok:
+            exchange_reason = (
+                reasons[0] if reasons
+                else "Arcus batch not fully acknowledged."
+            )
+            break
+
+    not_attempted_count = max(0, order_count - attempted_count)
+
+    verified = (
+        accepted_child_count == order_count
+        and rejected_count == 0
+        and uncertain_count == 0
+        and not_attempted_count == 0
+        and all(batch["ok"] for batch in batches)
+    )
+
+    status = (
+        "success" if verified else
+        "partial" if accepted_child_count else
+        "uncertain" if uncertain_count else
+        "failed"
+    )
+
     ladder = CanonicalLadderResult(
-        symbol=requested_symbol, side=requested_side, distribution=distribution,
+        symbol=requested_symbol,
+        side=requested_side,
+        distribution=distribution,
         requested_order_count=order_count,
         submitted_order_count=accepted_child_count,
         requested_volume=_decimal_text(total_volume),
-        submitted_volume=_decimal_text(kept_volume),
+        submitted_volume=_decimal_text(accepted_volume),
         batch_count=len(batches),
         verified=verified,
-        partial=not verified,
+        partial=not verified and accepted_child_count > 0,
         status=status,
         accepted_child_count=accepted_child_count,
         omitted_order_count=order_count - kept_count,
         omitted_below_minimum=omitted_below_minimum,
         child_order_ids=child_order_ids or None,
         batches=batches or None,
+        rejected_child_count=rejected_count,
+        uncertain_child_count=uncertain_count,
+        not_attempted_child_count=not_attempted_count,
+        exchange_reason=exchange_reason,
+        rate_limited=rate_limited,
     )
+
+    if not verified and accepted_child_count == 0:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=account,
+            code="LADDER_SUBMISSION_FAILED",
+            message=exchange_reason or "No acknowledged children.",
+            ladder=ladder,
+        )
+
     return make_success(
-        operation="ladder", exchange=name, account=credentials["account"],
+        operation="ladder",
+        exchange=name,
+        account=credentials["account"],
         ladder=ladder,
     )
 
