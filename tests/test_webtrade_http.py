@@ -3,6 +3,7 @@
 import http.client
 import re
 import threading
+from unittest.mock import Mock
 
 from http.cookies import SimpleCookie
 from urllib.parse import urlencode
@@ -27,6 +28,15 @@ def server():
     instance = W.WebTradeServer(
         ("127.0.0.1", 0), config
     )
+
+    for path in ("/futures", "/spot"):
+        desk = Mock()
+        desk.list_exchanges.return_value = ["synthetic"]
+        desk.list_accounts.return_value = ["test-account"]
+        desk.capabilities.return_value = [
+            "balance", "new_order", "ladder"
+        ]
+        instance.desks[path] = desk
 
     worker = threading.Thread(
         target=instance.serve_forever,
@@ -209,7 +219,11 @@ def test_authenticated_navigation(server, path, title):
     assert status == 200
     assert title in body
     assert "Home" in body
-    assert "not yet available" in body
+    if path == "/backtest":
+        assert "not yet available" in body
+    else:
+        assert "Select exchange" in body
+        assert "synthetic" in body
     assert PASSWORD not in body
 
 
@@ -622,3 +636,268 @@ def test_concurrent_login_token_single_use(server):
         assert not worker.is_alive()
 
     assert sorted(results) == [303, 403]
+
+
+@pytest.mark.parametrize("path", ["/futures", "/spot"])
+def test_exchange_discovery_requires_login(server, path):
+    status, headers, _ = request(
+        server, "GET", path + "?exchange=synthetic"
+    )
+
+    assert status == 303
+    assert headers["location"] == "/login"
+
+    server.desks[path].list_exchanges.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/futures", "/spot"])
+def test_exchange_and_account_discovery(server, path):
+    cookie = authenticate(server)
+    desk = server.desks[path]
+
+    status, _, body = request(
+        server, "GET",
+        path + "?exchange=synthetic",
+        cookie=cookie,
+    )
+
+    assert status == 200
+    assert "Select account" in body
+    assert "test-account" in body
+
+    desk.list_accounts.assert_called_once_with("synthetic")
+
+    status, _, body = request(
+        server, "GET",
+        path + "?exchange=synthetic&account=test-account",
+        cookie=cookie,
+    )
+
+    assert status == 200
+    assert "Trading operations" in body
+    assert "Balance" in body
+    assert "New Order" in body
+    assert "Ladder" in body
+    assert "Not yet enabled" in body
+    assert "Cancel Orders" not in body
+
+    desk.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/futures", "/spot"])
+def test_unknown_exchange_rejected(server, path):
+    cookie = authenticate(server)
+
+    status, _, body = request(
+        server, "GET",
+        path + "?exchange=unknown",
+        cookie=cookie,
+    )
+
+    assert status == 404
+    assert "Exchange unavailable" in body
+
+    server.desks[path].list_accounts.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["/futures", "/spot"])
+def test_unknown_account_rejected(server, path):
+    cookie = authenticate(server)
+
+    status, _, body = request(
+        server, "GET",
+        path + "?exchange=synthetic&account=unknown",
+        cookie=cookie,
+    )
+
+    assert status == 404
+    assert "Account unavailable" in body
+
+    server.desks[path].capabilities.assert_not_called()
+
+
+@pytest.mark.parametrize("query", [
+    "exchange=synthetic&exchange=other",
+    "account=test-account",
+    "chain=network",
+    "unexpected=value",
+    "exchange=",
+    "exchange=%FF",
+])
+def test_invalid_discovery_query(server, query):
+    cookie = authenticate(server)
+
+    status, _, _ = request(
+        server, "GET",
+        "/futures?" + query,
+        cookie=cookie,
+    )
+
+    assert status == 400
+
+
+def test_structured_accounts(server):
+    cookie = authenticate(server)
+
+    server.desks["/futures"].list_accounts.return_value = [
+        {
+            "account": "wallet",
+            "label": "Wallet <one>",
+            "chain": "ethereum",
+            "private_key": "must-not-appear",
+        },
+        {
+            "account": "wallet",
+            "label": "Wallet two",
+            "chain": "arbitrum",
+        },
+    ]
+
+    status, _, body = request(
+        server, "GET",
+        "/futures?exchange=synthetic",
+        cookie=cookie,
+    )
+
+    assert status == 200
+    assert "Wallet &lt;one&gt;" in body
+    assert "ethereum" in body
+    assert "arbitrum" in body
+    assert "must-not-appear" not in body
+
+    status, _, body = request(
+        server, "GET",
+        "/futures?exchange=synthetic"
+        "&account=wallet&chain=ethereum",
+        cookie=cookie,
+    )
+
+    assert status == 200
+    assert "Wallet &lt;one&gt;" in body
+
+    status, _, _ = request(
+        server, "GET",
+        "/futures?exchange=synthetic"
+        "&account=wallet&chain=unknown",
+        cookie=cookie,
+    )
+
+    assert status == 404
+
+
+def test_empty_exchange_list(server):
+    cookie = authenticate(server)
+
+    server.desks["/futures"].list_exchanges.return_value = []
+
+    status, _, body = request(
+        server, "GET", "/futures", cookie=cookie
+    )
+
+    assert status == 200
+    assert "No exchanges available" in body
+
+
+def test_empty_account_list(server):
+    cookie = authenticate(server)
+
+    server.desks["/spot"].list_accounts.return_value = []
+
+    status, _, body = request(
+        server, "GET",
+        "/spot?exchange=synthetic",
+        cookie=cookie,
+    )
+
+    assert status == 200
+    assert "No configured accounts" in body
+
+
+def test_discovery_error_is_sanitized(server):
+    cookie = authenticate(server)
+
+    server.desks["/futures"].list_exchanges.side_effect = (
+        RuntimeError("synthetic-sensitive-value")
+    )
+
+    status, _, body = request(
+        server, "GET", "/futures", cookie=cookie
+    )
+
+    assert status == 503
+    assert "Trading discovery unavailable" in body
+    assert "synthetic-sensitive-value" not in body
+
+
+def test_futures_full_capability_menu():
+    assert W.operation_options("/futures", [
+        "balance",
+        "positions_orders",
+        "new_order",
+        "ladder",
+        "cancel_order_group",
+        "close_position",
+    ]) == [
+        "Balance",
+        "Open Positions & Orders",
+        "New Order",
+        "Ladder",
+        "Cancel Orders",
+        "Manage Positions",
+    ]
+
+
+def test_spot_full_capability_menu():
+    assert W.operation_options("/spot", [
+        "balance",
+        "open_orders",
+        "new_order",
+        "ladder",
+        "cancel_orders",
+    ]) == [
+        "Balance",
+        "Holdings & Open Orders",
+        "New Order",
+        "Ladder",
+        "Cancel Orders",
+    ]
+
+
+def test_read_only_exchange_menu():
+    assert W.operation_options(
+        "/futures", ["balance"]
+    ) == ["Balance"]
+
+
+def test_unsupported_capabilities_hidden():
+    assert W.operation_options(
+        "/futures", ["candles", "market_price"]
+    ) == []
+
+
+def test_desk_instance_reused(server, monkeypatch):
+    factory = Mock(return_value=Mock())
+
+    monkeypatch.setattr(W, "create_desk", factory)
+
+    server.desks.clear()
+
+    first = server.desk("/futures")
+    second = server.desk("/futures")
+
+    assert first is second
+    factory.assert_called_once_with("/futures")
+
+
+def test_discovery_never_executes_order(server):
+    cookie = authenticate(server)
+
+    status, _, _ = request(
+        server, "POST",
+        "/futures?exchange=synthetic&account=test-account",
+        cookie=cookie,
+        form={"operation": "new_order"},
+    )
+
+    assert status == 404
+    server.desks["/futures"].execute.assert_not_called()

@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from dotenv import dotenv_values
 from paths import env_file
@@ -413,6 +413,228 @@ def module_page(session, path):
     )
 
 
+def create_desk(path):
+    """Reuse existing backend classes, loaded only when needed."""
+    if path == "/futures":
+        from plugins.trade.tradedesk import TradeDesk
+        return TradeDesk()
+
+    if path == "/spot":
+        from plugins.trade.spotdesk import SpotDesk
+        return SpotDesk()
+
+    raise ValueError("Unknown trading module")
+
+
+def account_options(entries):
+    """Expose only normalized account aliases and display labels."""
+    options = {}
+
+    for entry in entries:
+        if isinstance(entry, str):
+            alias = entry.strip()
+            label = alias
+            chain = ""
+        elif isinstance(entry, dict):
+            alias = str(entry.get("account") or "").strip()
+            label = str(entry.get("label") or alias)
+            chain = str(entry.get("chain") or "")
+        else:
+            continue
+
+        if not alias:
+            continue
+
+        key = (alias, chain)
+        if chain:
+            label += " (" + chain + ")"
+
+        options[key] = label
+
+    return options
+
+
+def operation_options(path, caps):
+    caps = set(caps or [])
+
+    if path == "/futures":
+        definitions = (
+            ("Balance", {"balance"}),
+            ("Open Positions & Orders", {"positions_orders"}),
+            ("New Order", {"new_order", "market_order"}),
+            ("Ladder", {"ladder"}),
+            ("Cancel Orders", {
+                "cancel_orders", "cancel_order",
+                "cancel_order_group", "cancel_all_orders",
+            }),
+            ("Manage Positions", {
+                "positions_management", "close_position",
+                "set_tp", "set_sl",
+            }),
+        )
+    else:
+        definitions = (
+            ("Balance", {"balance"}),
+            ("Holdings & Open Orders", {
+                "balance", "orders", "open_orders",
+            }),
+            ("New Order", {"new_order", "market_order"}),
+            ("Ladder", {"ladder"}),
+            ("Cancel Orders", {
+                "cancel_orders", "cancel_order",
+                "cancel_order_group", "cancel_all_orders",
+            }),
+        )
+
+    return [
+        label for label, required in definitions
+        if caps.intersection(required)
+    ]
+
+
+def discovery_link(path, label, **params):
+    href = path
+
+    if params:
+        href += "?" + urlencode(params)
+
+    return (
+        '<a class="tile" href="' + esc(href) + '">'
+        '<strong>' + esc(label) + '</strong></a>'
+    )
+
+
+def discovery_page(session, path, desk, query):
+    title = MODULES[path][0]
+
+    def render(content, status=200):
+        return status, page(
+            '<section class="panel">'
+            + header(session)
+            + '<a class="button secondary" href="/">Home</a>'
+            + '<h2>' + esc(title) + '</h2>'
+            + content
+            + '</section>'
+        )
+
+    try:
+        params = parse_qs(
+            query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=3,
+            errors="strict",
+        )
+
+        if (
+            any(k not in {"exchange", "account", "chain"}
+                for k in params)
+            or any(len(v) != 1 for v in params.values())
+        ):
+            raise ValueError("Invalid selection")
+
+        exchange = params.get("exchange", [""])[0]
+        account = params.get("account", [""])[0]
+        chain = params.get("chain", [""])[0]
+
+        if (
+            (account and not exchange)
+            or (chain and not account)
+            or any(not v[0] for v in params.values()
+                   if v is not params.get("chain"))
+        ):
+            raise ValueError("Invalid selection")
+
+    except (ValueError, UnicodeError):
+        return render(
+            '<p class="error">Invalid selection.</p>', 400
+        )
+
+    exchanges = desk.list_exchanges()
+
+    if not exchange:
+        links = "".join(
+            discovery_link(path, name, exchange=name)
+            for name in exchanges
+        )
+
+        return render(
+            '<h3>Select exchange</h3>'
+            + (links or '<p>No exchanges available.</p>')
+        )
+
+    if exchange not in exchanges:
+        return render(
+            '<p class="error">Exchange unavailable.</p>'
+            + discovery_link(path, "Select exchange"),
+            404,
+        )
+
+    accounts = account_options(
+        desk.list_accounts(exchange)
+    )
+
+    navigation = (
+        '<p class="muted">Exchange: ' + esc(exchange) + '</p>'
+        + discovery_link(path, "Change exchange")
+    )
+
+    if not account:
+        links = "".join(
+            discovery_link(
+                path, label,
+                exchange=exchange,
+                account=alias,
+                chain=network,
+            )
+            for (alias, network), label in accounts.items()
+        )
+
+        return render(
+            navigation
+            + '<h3>Select account</h3>'
+            + (links or '<p>No configured accounts.</p>')
+        )
+
+    if (account, chain) not in accounts:
+        return render(
+            navigation
+            + '<p class="error">Account unavailable.</p>',
+            404,
+        )
+
+    # Futures and spot both reuse the existing agent capability contract.
+    capability_method = getattr(desk, "capabilities", None)
+
+    if callable(capability_method):
+        caps = capability_method(exchange)
+    else:
+        agent = desk.agent_for(exchange)
+        caps = agent.capabilities() if agent else []
+
+    operations = operation_options(path, caps)
+
+    tiles = "".join(
+        '<div class="tile">'
+        '<strong>' + esc(label) + '</strong>'
+        '<span class="muted">Not yet enabled</span></div>'
+        for label in operations
+    )
+
+    return render(
+        navigation
+        + '<p>Account: '
+        + esc(accounts[(account, chain)]) + '</p>'
+        + discovery_link(
+            path, "Change account", exchange=exchange
+        )
+        + '<h3>Trading operations</h3>'
+        + (tiles or '<p>No supported operations.</p>')
+        + '<p class="notice">Discovery is available. '
+          'Trading operations are not yet available.</p>'
+    )
+
+
 class WebTradeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -421,8 +643,17 @@ class WebTradeServer(ThreadingHTTPServer):
     def __init__(self, address, config):
         self.config = config
         self.auth = AuthStore()
+        self.desks = {}
+        self.desk_lock = threading.RLock()
         self.connection_slots = threading.BoundedSemaphore(32)
         super().__init__(address, WebTradeHandler)
+
+    def desk(self, path):
+        with self.desk_lock:
+            if path not in self.desks:
+                self.desks[path] = create_desk(path)
+
+            return self.desks[path]
 
     def get_request(self):
         sock, address = super().get_request()
@@ -569,6 +800,25 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 self._redirect("/")
             elif path == "/":
                 self._respond(200, home_page(session))
+            elif path in {"/futures", "/spot"}:
+                try:
+                    status, content = discovery_page(
+                        session, path,
+                        self.server.desk(path),
+                        urlsplit(self.path).query,
+                    )
+                except Exception:
+                    status = 503
+                    content = page(
+                        '<section class="panel">'
+                        + header(session)
+                        + '<a href="/">Home</a>'
+                        + '<p class="error">'
+                          'Trading discovery unavailable. '
+                          'Please try again later.</p></section>'
+                    )
+
+                self._respond(status, content)
             else:
                 self._respond(200, module_page(session, path))
             return

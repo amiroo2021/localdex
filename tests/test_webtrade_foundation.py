@@ -258,12 +258,10 @@ def test_no_hardcoded_installation():
         assert forbidden not in source
 
 
-def test_no_trading_dependencies():
+def test_no_direct_exchange_execution_dependencies():
     source = inspect.getsource(W)
 
     for forbidden in (
-        "TradeDesk",
-        "SpotDesk",
         "x_lighter_agent",
         "dry_run",
         "subprocess",
