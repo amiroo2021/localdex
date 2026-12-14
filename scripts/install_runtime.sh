@@ -321,10 +321,7 @@ fi
 .venv/bin/python scripts/configure_installation.py \
     "${CONFIG_ARGS[@]}"
 
-echo "===== SELECT WEBTRADE ACCESS MODE ====="
-
-echo "1. Private HTTP through SSH tunnel (default)"
-echo "2. Public HTTPS using a trusted IP certificate"
+echo "===== CONFIGURE WEBTRADE ACCESS ====="
 
 ACCESS_MODE="$(.venv/bin/python - <<'PY_MODE'
 from dotenv import dotenv_values
@@ -347,10 +344,11 @@ PY_MODE
 if [ -n "$ACCESS_MODE" ]; then
     echo "Existing WebTrade access preference reused."
 else
-    read -r -p "WebTrade access mode [1]: " ACCESS_MODE
+    ACCESS_MODE=2
+    echo "Public HTTPS selected automatically (default)."
 fi
 
-case "${ACCESS_MODE:-1}" in
+case "$ACCESS_MODE" in
     1)
         .venv/bin/python - <<'PY_PRIVATE'
 from paths import env_file, read_private_text, atomic_write_text
@@ -368,7 +366,7 @@ print("Private HTTP restricted to loopback.")
 PY_PRIVATE
         ;;
     2)
-        bash scripts/setup_https.sh "$SERVICE_NAME"
+        bash scripts/setup_https.sh "$SERVICE_NAME" --automatic
         ;;
     *)
         echo "Invalid WebTrade access mode."

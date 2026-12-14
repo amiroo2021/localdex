@@ -7,8 +7,7 @@ Supported platform: Ubuntu 24.04 x86_64 with systemd.
 Run as root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/amiroo2021/localdex/main/install.sh -o install.sh
-bash install.sh
+curl -fL https://raw.githubusercontent.com/amiroo2021/localdex/main/install.sh -o /tmp/install.sh && bash /tmp/install.sh
 ```
 
 ## Automatic configuration discovery
@@ -55,8 +54,20 @@ The installation directory and service name are portable.
 
 ## Native HTTPS
 
-If WEB_HTTPS is already enabled in the imported
-configuration, the installer selects HTTPS automatically.
+Public HTTPS is the default for new installations.
+
+The installer automatically selects HTTPS, detects the
+public IPv4 address and provisions a trusted certificate
+without additional interactive prompts.
+
+An explicit WEB_HTTPS=0 in an existing configuration
+retains private HTTP restricted to loopback.
+
+If public IP detection or certificate provisioning fails,
+installation stops rather than falling back to HTTP.
+
+The initial installation confirmation covers automatic
+HTTPS provisioning.
 
 The new server's public IPv4 address is detected and
 its own trusted certificate is provisioned.

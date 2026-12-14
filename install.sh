@@ -324,6 +324,10 @@ echo "Telegram: $SERVICE_NAME.service"
 echo "WebTrade: $SERVICE_NAME-webtrade.service"
 echo "Repository: $REPOSITORY"
 echo "Operating system: $PRETTY_NAME"
+echo "WebTrade: public HTTPS by default"
+echo "An explicit WEB_HTTPS=0 retains private HTTP."
+echo "Public HTTPS requires reachable TCP port 80"
+echo "and the configured WebTrade port."
 echo
 
 read -r -p "Proceed with installation? [Y/n]: " \

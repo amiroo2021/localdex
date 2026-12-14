@@ -6,6 +6,12 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 SERVICE_NAME="${1:-$(basename "$ROOT")}"
+AUTOMATIC="${2:-}"
+
+if [[ -n "$AUTOMATIC" && "$AUTOMATIC" != "--automatic" ]]; then
+    echo "Invalid HTTPS setup option."
+    exit 1
+fi
 UNIT="${SERVICE_NAME}-webtrade.service"
 CERTBOT="/opt/certbot/bin/certbot"
 
@@ -25,8 +31,18 @@ echo "===== DETECT PUBLIC IPv4 ADDRESS ====="
 DETECTED_IP="$(curl -4fsS --max-time 15 \
     https://api.ipify.org || true)"
 
-read -r -p "Public IPv4 address [$DETECTED_IP]: " PUBLIC_IP
-PUBLIC_IP="${PUBLIC_IP:-$DETECTED_IP}"
+if [ "$AUTOMATIC" = "--automatic" ]; then
+    if [ -z "$DETECTED_IP" ]; then
+        echo "Automatic public IPv4 detection failed."
+        exit 1
+    fi
+
+    PUBLIC_IP="$DETECTED_IP"
+    echo "Public IPv4 detected automatically: $PUBLIC_IP"
+else
+    read -r -p "Public IPv4 address [$DETECTED_IP]: " PUBLIC_IP
+    PUBLIC_IP="${PUBLIC_IP:-$DETECTED_IP}"
+fi
 
 .venv/bin/python - "$PUBLIC_IP" <<'PY'
 import ipaddress
@@ -58,12 +74,16 @@ echo "Public HTTPS will expose the WebTrade login to the internet."
 echo "TCP port 80 is required for certificate validation."
 echo "Your configured WebTrade port must also be reachable."
 
-read -r -p "Enable public HTTPS? [y/N]: " CONFIRM
+if [ "$AUTOMATIC" = "--automatic" ]; then
+    echo "Automatic public HTTPS provisioning enabled."
+else
+    read -r -p "Enable public HTTPS? [y/N]: " CONFIRM
 
-case "$CONFIRM" in
-    y|Y|yes|YES) ;;
-    *) echo "HTTPS setup cancelled."; exit 1 ;;
-esac
+    case "$CONFIRM" in
+        y|Y|yes|YES) ;;
+        *) echo "HTTPS setup cancelled."; exit 1 ;;
+    esac
+fi
 
 echo "===== PREPARE CERTBOT ====="
 
