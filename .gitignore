@@ -20,3 +20,6 @@ backups/
 /cache/
 
 .webtrade-https-backup-*/
+
+# Installation-specific generated systemd units
+/systemd/*.service
