@@ -1,0 +1,89 @@
+# Portable installation
+
+Supported platform: Ubuntu 24.04 x86_64 with systemd.
+
+## Install on a new VPS
+
+Run as root:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amiroo2021/localdex/main/install.sh -o install.sh
+bash install.sh
+```
+
+## Automatic configuration discovery
+
+To migrate an existing configuration, first copy your
+.env into a dedicated installation directory, for example:
+
+    /root/a-dex/.env
+
+The installer searches /root, /home, /opt and /srv
+for compatible configuration files, up to five levels.
+
+Hidden directories, backups, symbolic links and unsafe
+directory ownership or permissions are excluded.
+
+If one compatible configuration is discovered, its
+directory is automatically selected as the installation
+home. The service name defaults to the directory name.
+
+If multiple configurations are discovered, the installer
+asks which installation to use.
+
+If no compatible configuration is discovered, the normal
+interactive installation wizard is available.
+
+A configuration-only directory can receive the repository
+without overwriting its existing .env.
+
+## Configuration reuse
+
+Valid existing values are reused:
+
+- TELEGRAM_BOT_TOKEN
+- TELEGRAM_ALLOWED_USERS
+- WEB_PASSWORD
+- WEB_HINT
+- WEB_PORT
+
+Missing required settings are requested interactively.
+Existing exchange credentials are preserved.
+
+WebTrade defaults to port 9001.
+The installation directory and service name are portable.
+
+## Native HTTPS
+
+If WEB_HTTPS is already enabled in the imported
+configuration, the installer selects HTTPS automatically.
+
+The new server's public IPv4 address is detected and
+its own trusted certificate is provisioned.
+
+Previous server certificate paths are not blindly reused.
+
+WebTrade manages certificate renewal directly.
+No Nginx, domain name or Hermes installation is required.
+
+Public HTTPS requires TCP port 80 for certificate
+validation and the configured WebTrade port for access.
+
+Public HTTPS disables the public password hint.
+
+See WEBTRADE_HTTPS.md for certificate details.
+
+## Safety
+
+Use a dedicated Telegram bot token for each running
+installation. Stop the previous bot before migrating
+the same token to another server.
+
+Existing completed installations are protected against
+accidental reinstallation.
+
+Configuration files and private backups are excluded
+from Git. Keep .env private with permissions 600.
+
+The installer does not submit test trades or modify
+firewall rules.

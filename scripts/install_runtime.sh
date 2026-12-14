@@ -305,12 +305,17 @@ echo "containing your exchange credentials."
 echo "Use a dedicated Telegram bot token for this installation."
 echo
 
-read -r -p "Existing .env path (Enter to configure manually): " ENV_SOURCE
-
 CONFIG_ARGS=()
 
-if [ -n "$ENV_SOURCE" ]; then
-    CONFIG_ARGS+=(--env-file "$ENV_SOURCE")
+if [ -f .env ] && [ ! -L .env ]; then
+    echo "Installation-local .env found."
+    echo "Existing configuration will be reused."
+else
+    read -r -p "Existing .env path (Enter to configure manually): " ENV_SOURCE
+
+    if [ -n "$ENV_SOURCE" ]; then
+        CONFIG_ARGS+=(--env-file "$ENV_SOURCE")
+    fi
 fi
 
 .venv/bin/python scripts/configure_installation.py \
@@ -321,11 +326,46 @@ echo "===== SELECT WEBTRADE ACCESS MODE ====="
 echo "1. Private HTTP through SSH tunnel (default)"
 echo "2. Public HTTPS using a trusted IP certificate"
 
-read -r -p "WebTrade access mode [1]: " ACCESS_MODE
+ACCESS_MODE="$(.venv/bin/python - <<'PY_MODE'
+from dotenv import dotenv_values
+from paths import env_file
+
+values = dotenv_values(env_file(), interpolate=False)
+mode = (values.get("WEB_HTTPS") or "").strip().lower()
+
+if mode in ("1", "true", "yes"):
+    print("2")
+elif mode in ("0", "false", "no"):
+    print("1")
+elif not mode:
+    print("")
+else:
+    raise SystemExit("Invalid WEB_HTTPS configuration.")
+PY_MODE
+)"
+
+if [ -n "$ACCESS_MODE" ]; then
+    echo "Existing WebTrade access preference reused."
+else
+    read -r -p "WebTrade access mode [1]: " ACCESS_MODE
+fi
 
 case "${ACCESS_MODE:-1}" in
     1)
-        echo "Existing transport configuration preserved."
+        .venv/bin/python - <<'PY_PRIVATE'
+from paths import env_file, read_private_text, atomic_write_text
+
+target = env_file()
+original = read_private_text(target)
+
+atomic_write_text(
+    target,
+    original.rstrip("\n")
+    + "\nWEB_HTTPS=0\nWEB_HOST=127.0.0.1\n",
+)
+
+print("Private HTTP restricted to loopback.")
+PY_PRIVATE
         ;;
     2)
         bash scripts/setup_https.sh "$SERVICE_NAME"
@@ -450,10 +490,22 @@ else:
 PY_URL
 )"
 
+CURL_ARGS=(--noproxy '*')
+
+if [[ "$WEB_URL" == https://* ]]; then
+    PUBLIC_IP="${WEB_URL#https://}"
+    PUBLIC_IP="${PUBLIC_IP%:*}"
+
+    CURL_ARGS+=(
+        --connect-to
+        "$PUBLIC_IP:$WEB_PORT:127.0.0.1:$WEB_PORT"
+    )
+fi
+
 HTTP_CODE=""
 
 for ATTEMPT in $(seq 1 15); do
-    HTTP_CODE="$(curl \
+    HTTP_CODE="$(curl "${CURL_ARGS[@]}" \
         --silent \
         --output /dev/null \
         --write-out '%{http_code}' \

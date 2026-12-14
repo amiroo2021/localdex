@@ -18,3 +18,5 @@ backups/
 *.zip
 /azverse_journal/
 /cache/
+
+.webtrade-https-backup-*/

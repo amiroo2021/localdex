@@ -68,7 +68,10 @@ def main():
         values[key] = value
         updates[key] = value
 
-    if not values.get("TELEGRAM_BOT_TOKEN"):
+    if not re.fullmatch(
+        r"[0-9]+:[A-Za-z0-9_-]+",
+        values.get("TELEGRAM_BOT_TOKEN") or "",
+    ):
         set_value(
             "TELEGRAM_BOT_TOKEN",
             ask_secret("Telegram bot token")
@@ -79,7 +82,7 @@ def main():
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise SystemExit("Invalid Telegram bot token format.")
 
-    if not values.get("TELEGRAM_ALLOWED_USERS"):
+    if not valid_users(values.get("TELEGRAM_ALLOWED_USERS") or ""):
         while True:
             users = input(
                 "Authorized Telegram user IDs "
@@ -95,7 +98,7 @@ def main():
     if not valid_users(values["TELEGRAM_ALLOWED_USERS"]):
         raise SystemExit("Invalid TELEGRAM_ALLOWED_USERS.")
 
-    if not values.get("WEB_PASSWORD"):
+    if len(values.get("WEB_PASSWORD") or "") < 12:
         while True:
             password = ask_secret("WebTrade password")
 
@@ -121,9 +124,21 @@ def main():
     if not values.get("WEB_HOST"):
         set_value("WEB_HOST", "127.0.0.1")
 
-    if not values.get("WEB_PORT"):
-        port = input("WebTrade port [9001]: ").strip() or "9001"
-        set_value("WEB_PORT", port)
+    def valid_port(value):
+        try:
+            return 1 <= int(value) <= 65535
+        except (ValueError, TypeError):
+            return False
+
+    if not valid_port(values.get("WEB_PORT")):
+        while True:
+            port = input("WebTrade port [9001]: ").strip() or "9001"
+
+            if valid_port(port):
+                set_value("WEB_PORT", port)
+                break
+
+            print("Enter a valid port between 1 and 65535.")
 
     try:
         port = int(values["WEB_PORT"])
