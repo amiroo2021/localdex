@@ -504,6 +504,234 @@ def discovery_link(path, label, **params):
     )
 
 
+
+FUTURES_READ_OPERATIONS = {
+    "Balance": "balance",
+    "Open Positions & Orders": "positions_orders",
+}
+
+
+def read_value(value):
+    if value is None or value == "":
+        return "—"
+    return esc(str(value))
+
+
+def read_direction(value):
+    side = str(value or "").upper()
+    if side in {"BUY", "LONG"}:
+        return "🔵 " + esc(side)
+    if side in {"SELL", "SHORT"}:
+        return "🔴 " + esc(side)
+    return read_value(value)
+
+
+def read_pnl(value):
+    from decimal import Decimal, InvalidOperation
+
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite():
+            return "—"
+        if amount > 0:
+            return "🟢 +" + esc(format(amount, "f"))
+        if amount < 0:
+            return "🔴 " + esc(format(amount, "f"))
+        return esc(format(amount, "f"))
+    except (InvalidOperation, ValueError, TypeError):
+        return "—"
+
+
+def read_fields(fields):
+    return "".join(
+        '<p><strong>' + esc(label) + ':</strong> '
+        + read_value(value) + '</p>'
+        for label, value in fields
+    )
+
+
+def read_protection(value, count):
+    result = read_value(value)
+    if count is not None:
+        result += " (" + read_value(count) + " orders)"
+    return result
+
+
+def futures_positions(positions):
+    content = '<h3>Current Positions</h3>'
+
+    if positions is None:
+        return content + '<p>Position data unavailable.</p>'
+
+    if not positions:
+        return content + '<p>No open positions.</p>'
+
+    for position in positions:
+        content += (
+            '<div class="tile">'
+            '<strong>'
+            + read_direction(position.side)
+            + ' ' + read_value(position.symbol)
+            + '</strong>'
+            + read_fields([
+                ("Size", position.size),
+                ("Entry", position.entry_price),
+                ("Mark", getattr(position, "mark", None)),
+            ])
+            + '<p><strong>PnL:</strong> '
+            + read_pnl(position.pnl) + '</p>'
+            + '<p><strong>TP:</strong> '
+            + read_protection(
+                position.tp,
+                getattr(position, "tp_count", None),
+            ) + '</p>'
+            + '<p><strong>SL:</strong> '
+            + read_protection(
+                position.sl,
+                getattr(position, "sl_count", None),
+            ) + '</p>'
+        )
+
+        count = getattr(position, "count", None)
+        if count is not None:
+            content += read_fields([("Tickets", count)])
+
+        content += '</div>'
+
+    return content
+
+
+def futures_order_groups(response):
+    count = response.open_order_count
+    groups = response.order_groups
+
+    content = (
+        '<h3>Open Orders</h3>'
+        + read_fields([("Open orders", count)])
+    )
+
+    if groups is None:
+        return content + '<p>Order details unavailable.</p>'
+
+    if not groups:
+        if count == 0:
+            return content + '<p>No open orders.</p>'
+        return content + '<p>No order groups reported.</p>'
+
+    for group in groups:
+        content += (
+            '<div class="tile">'
+            '<strong>'
+            + read_direction(group.side)
+            + ' ' + read_value(group.symbol)
+            + ' ' + read_value(group.display_type)
+            + '</strong>'
+            + read_fields([
+                ("Orders", group.order_count),
+                ("Total size", group.total_size),
+                ("VWAP", group.vwap),
+                ("Minimum price", group.min_price),
+                ("Maximum price", group.max_price),
+            ])
+        )
+
+        if getattr(group, "reduce_only", False):
+            content += '<p>Reduce only</p>'
+
+        for label, field in (
+            ("Trigger price", "trigger_price"),
+            ("Limit price", "limit_price"),
+        ):
+            value = getattr(group, field, None)
+            if value is not None:
+                content += read_fields([(label, value)])
+
+        content += '</div>'
+
+    return content
+
+
+def futures_read_page(desk, exchange, account, chain, operation):
+    if operation not in FUTURES_READ_OPERATIONS.values():
+        return 400, '<p class="error">Invalid operation.</p>'
+
+    request = {
+        "operation": operation,
+        "exchange": exchange,
+        "account": account,
+    }
+
+    if chain:
+        request["chain"] = chain
+
+    try:
+        response = desk.execute(request)
+
+        if (
+            response.operation != operation
+            or response.exchange != exchange
+            or response.account != account
+        ):
+            return 502, (
+                '<p class="error">'
+                'Unexpected backend response.</p>'
+            )
+
+        if not response.success:
+            return 502, (
+                '<p class="error">'
+                'Exchange request failed. '
+                'Refresh to try again.</p>'
+            )
+
+        if operation == "balance":
+            balance = response.balance
+
+            if balance is None:
+                return 502, (
+                    '<p class="error">'
+                    'Balance unavailable.</p>'
+                )
+
+            content = (
+                '<h3>Balance</h3>'
+                '<div class="tile"><strong>'
+                + read_value(balance.value)
+                + ' ' + read_value(balance.unit)
+                + '</strong></div>'
+            )
+
+            summary = response.portfolio_summary
+            if summary is not None:
+                content += '<h3>Portfolio Summary</h3>'
+                content += read_fields([
+                    ("Currency", summary.unit),
+                    ("Account value", summary.account_value),
+                    ("Withdrawable", summary.withdrawable),
+                    ("Margin used", summary.margin_used),
+                    ("Total position value",
+                     summary.total_position_value),
+                ])
+
+            if response.positions is not None:
+                content += futures_positions(response.positions)
+
+            return 200, content
+
+        return 200, (
+            futures_positions(response.positions)
+            + futures_order_groups(response)
+        )
+
+    except Exception:
+        # Never expose raw SDK exceptions or credentials.
+        return 502, (
+            '<p class="error">'
+            'Account data unavailable. '
+            'Refresh to try again.</p>'
+        )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -522,12 +750,12 @@ def discovery_page(session, path, desk, query):
             query,
             keep_blank_values=True,
             strict_parsing=True,
-            max_num_fields=3,
+            max_num_fields=4,
             errors="strict",
         )
 
         if (
-            any(k not in {"exchange", "account", "chain"}
+            any(k not in {"exchange", "account", "chain", "operation"}
                 for k in params)
             or any(len(v) != 1 for v in params.values())
         ):
@@ -536,9 +764,14 @@ def discovery_page(session, path, desk, query):
         exchange = params.get("exchange", [""])[0]
         account = params.get("account", [""])[0]
         chain = params.get("chain", [""])[0]
+        operation = params.get("operation", [""])[0]
 
         if (
-            (account and not exchange)
+            (operation and not account)
+            or (operation and path != "/futures")
+            or (operation and operation not in
+                FUTURES_READ_OPERATIONS.values())
+            or (account and not exchange)
             or (chain and not account)
             or any(not v[0] for v in params.values()
                    if v is not params.get("chain"))
@@ -614,7 +847,51 @@ def discovery_page(session, path, desk, query):
 
     operations = operation_options(path, caps)
 
+    selection = {
+        "exchange": exchange,
+        "account": account,
+        "chain": chain,
+    }
+
+    enabled_reads = {
+        label: action
+        for label, action in FUTURES_READ_OPERATIONS.items()
+        if path == "/futures" and label in operations
+    }
+
+    if operation:
+        if operation not in enabled_reads.values():
+            return render(
+                navigation
+                + '<p class="error">Operation unavailable.</p>',
+                404,
+            )
+
+        status, content = futures_read_page(
+            desk, exchange, account, chain, operation
+        )
+
+        return render(
+            navigation
+            + '<p>Account: '
+            + esc(accounts[(account, chain)]) + '</p>'
+            + discovery_link(
+                path, "Back to operations", **selection
+            )
+            + content
+            + discovery_link(
+                path, "Refresh",
+                **selection, operation=operation
+            ),
+            status,
+        )
+
     tiles = "".join(
+        discovery_link(
+            path, label, **selection,
+            operation=enabled_reads[label]
+        )
+        if label in enabled_reads else
         '<div class="tile">'
         '<strong>' + esc(label) + '</strong>'
         '<span class="muted">Not yet enabled</span></div>'
@@ -630,8 +907,13 @@ def discovery_page(session, path, desk, query):
         )
         + '<h3>Trading operations</h3>'
         + (tiles or '<p>No supported operations.</p>')
-        + '<p class="notice">Discovery is available. '
-          'Trading operations are not yet available.</p>'
+        + (
+            '<p class="notice">Balance and positions are read-only. '
+            'Order submission is not yet available.</p>'
+            if path == "/futures" else
+            '<p class="notice">Discovery is available. '
+            'Trading operations are not yet available.</p>'
+        )
     )
 
 
