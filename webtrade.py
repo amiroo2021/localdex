@@ -1054,7 +1054,16 @@ def order_preview_page(session, request, confirmation=None):
     )
 
 
-def instrument_selection(session, selection):
+def instrument_selection(session, selection, flow="new_order"):
+    if flow not in {"new_order", "ladder"}:
+        raise ValueError("Invalid instrument flow")
+
+    title = "Ladder" if flow == "ladder" else "New Order"
+    route = (
+        "/futures/ladder-resolve"
+        if flow == "ladder" else "/futures/resolve"
+    )
+
     hidden = "".join(
         '<input type="hidden" name="' + esc(key)
         + '" value="' + esc(value) + '">'
@@ -1064,9 +1073,9 @@ def instrument_selection(session, selection):
     )
 
     return (
-        '<h3>New Order</h3>'
+        '<h3>' + title + '</h3>' +
         '<p>Select instrument</p>'
-        '<form method="post" action="/futures/resolve">'
+        '<form method="post" action="' + route + '">'
         + hidden
         + '<div class="tiles">'
         + "".join(
@@ -1077,7 +1086,7 @@ def instrument_selection(session, selection):
         )
         + '</div></form>'
         '<h3>Other instrument</h3>'
-        '<form method="post" action="/futures/resolve">'
+        '<form method="post" action="' + route + '">'
         + hidden
         + '<label for="symbol">Symbol</label>'
         '<input id="symbol" name="symbol" '
@@ -1088,7 +1097,9 @@ def instrument_selection(session, selection):
     )
 
 
-def resolve_futures_instrument(desk, selection, symbol):
+def resolve_futures_instrument(
+    desk, selection, symbol, flow="new_order"
+):
     symbol = symbol.strip()
 
     if (
@@ -1119,8 +1130,14 @@ def resolve_futures_instrument(desk, selection, symbol):
 
     caps = set(desk.capabilities(exchange) or [])
 
-    if not caps.intersection({"new_order", "market_order"}):
-        return 404, None
+    if flow == "ladder":
+        if "ladder" not in caps:
+            return 404, None
+    elif flow == "new_order":
+        if not caps.intersection({"new_order", "market_order"}):
+            return 404, None
+    else:
+        return 400, None
 
     request = {
         "operation": "resolve_instrument",
@@ -1145,18 +1162,27 @@ def resolve_futures_instrument(desk, selection, symbol):
 
 
 def instrument_resolution_page(
-    session, desk, selection, symbol
+    session, desk, selection, symbol, flow="new_order"
 ):
+    if flow not in {"new_order", "ladder"}:
+        raise ValueError("Invalid instrument flow")
+
+    title = "Ladder" if flow == "ladder" else "New Order"
+    route = (
+        "/futures/ladder-resolve"
+        if flow == "ladder" else "/futures/resolve"
+    )
+
     back = discovery_link(
         "/futures", "Back to instrument selection",
-        **selection, operation="new_order"
+        **selection, operation=flow
     )
 
     def render(status, content):
         return status, page(
             '<section class="panel">'
             + header(session)
-            + '<h2>New Order</h2>'
+            + '<h2>' + title + '</h2>'
             + read_fields([
                 ("Exchange", selection["exchange"]),
                 ("Account", selection["account"]),
@@ -1167,7 +1193,7 @@ def instrument_resolution_page(
 
     try:
         status, response = resolve_futures_instrument(
-            desk, selection, symbol
+            desk, selection, symbol, flow=flow
         )
 
         if response is None:
@@ -1194,7 +1220,7 @@ def instrument_resolution_page(
                 if isinstance(native, str) and native:
                     content += (
                         '<form method="post" '
-                        'action="/futures/resolve">'
+                        'action="' + route + '">'
                         + order_hidden_fields({
                             **selection,
                             "csrf": session.csrf,
@@ -1237,8 +1263,14 @@ def instrument_resolution_page(
                 ("Ask", info.get("ask")),
             ])
             + '</div>'
-            + order_entry_form(
-                session, desk, selection, info
+            + (
+                ladder_entry_form(
+                    session, desk, selection, info
+                )
+                if flow == "ladder"
+                else order_entry_form(
+                    session, desk, selection, info
+                )
             )
         )
 
@@ -2560,6 +2592,802 @@ def execute_group_cancellation(desk, request):
     )
 
 
+
+
+WEB_LADDER_MAX_CHILDREN = 1000
+
+
+def ladder_metadata_decimal(info, *keys, default="0"):
+    from decimal import Decimal
+
+    for key in keys:
+        value = info.get(key)
+
+        if value not in (None, ""):
+            number = Decimal(str(value))
+
+            if not number.is_finite() or number < 0:
+                raise ValueError("Invalid instrument constraints.")
+
+            return number
+
+    return Decimal(default)
+
+
+def prepare_futures_ladder(desk, form):
+    import re
+    from decimal import Decimal
+    from plugins.trade.ladder_math import (
+        LADDER_DISTRIBUTION_IDS,
+        build_ladder_prices,
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    selection = {
+        key: form[key]
+        for key in ("exchange", "account", "chain")
+    }
+
+    side = form["side"]
+    distribution = form["distribution"]
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("Invalid direction.")
+
+    if distribution not in LADDER_DISTRIBUTION_IDS:
+        raise ValueError("Invalid distribution.")
+
+    raw_count = str(form["order_count"])
+
+    if not re.fullmatch(r"[0-9]{1,6}", raw_count):
+        raise ValueError("Invalid order count.")
+
+    count = int(raw_count)
+
+    if not 1 <= count <= WEB_LADDER_MAX_CHILDREN:
+        raise ValueError("Order count outside WebTrade limits.")
+
+    start = Decimal(positive_order_decimal(form["start_price"]))
+    end = Decimal(positive_order_decimal(form["end_price"]))
+    volume = Decimal(positive_order_decimal(form["total_volume"]))
+
+    status, response = resolve_futures_instrument(
+        desk, selection, form["symbol"], flow="ladder"
+    )
+
+    if status != 200 or response is None:
+        raise ValueError("Instrument unavailable.")
+
+    info = instrument_info(response)
+
+    if (
+        not response.success
+        or info.get("candidates")
+        or str(info.get("symbol") or "") != form["symbol"]
+    ):
+        raise ValueError("Select an exact instrument.")
+
+    maximum = desk.ladder_max_orders_per_instrument(
+        selection["exchange"]
+    )
+
+    is_mt5 = selection["exchange"].lower() == "mt5"
+
+    tick = ladder_metadata_decimal(
+        info, "price_increment", "price_tick", "tick_size"
+    )
+
+    contract = Decimal("1")
+
+    if is_mt5:
+        contract = ladder_metadata_decimal(
+            info, "contract_size"
+        )
+
+        step = ladder_metadata_decimal(
+            info, "volume_step"
+        )
+
+        minimum = ladder_metadata_decimal(
+            info, "volume_min"
+        )
+
+        max_qty = ladder_metadata_decimal(
+            info, "volume_max"
+        )
+
+        min_notional = Decimal("0")
+
+        if contract <= 0:
+            raise ValueError("MT5 contract size unavailable.")
+
+    else:
+        step = ladder_metadata_decimal(
+            info, "size_increment", "size_step"
+        )
+
+        minimum = ladder_metadata_decimal(
+            info, "minimum_size", "min_qty"
+        )
+
+        max_qty = ladder_metadata_decimal(
+            info, "maximum_size", "max_qty"
+        )
+
+        min_notional = ladder_metadata_decimal(
+            info, "minimum_notional", "min_notional"
+        )
+
+    if step <= 0:
+        raise ValueError("Size increment unavailable.")
+
+    if tick <= 0:
+        raise ValueError("Price increment unavailable.")
+
+    prices = build_ladder_prices(
+        start,
+        end,
+        count,
+        tick,
+        allow_duplicate_prices=True,
+    )
+
+    allocation = allocate_constrained_ladder_sizes(
+        prices,
+        volume / contract,
+        step,
+        distribution,
+        min_qty=minimum,
+        max_qty=max_qty,
+        min_notional=min_notional,
+    )
+
+    # Support the shared allocator's quantity-list contract.
+    # Also accept a (quantities, allocated_total) result
+    # if provided by a compatible engine revision.
+    if (
+        isinstance(allocation, tuple)
+        and len(allocation) == 2
+        and isinstance(allocation[0], (list, tuple))
+    ):
+        sizes, reported_total = allocation
+    else:
+        sizes = allocation
+        reported_total = None
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("Incomplete ladder calculation.")
+
+    children = []
+
+    for price, size in zip(prices, sizes):
+        price = Decimal(str(price))
+        size = Decimal(str(size))
+
+        if (
+            not price.is_finite()
+            or not size.is_finite()
+            or price <= 0
+            or size <= 0
+            or not min(start, end) <= price <= max(start, end)
+        ):
+            raise ValueError("Invalid calculated child order.")
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=minimum,
+            max_qty=max_qty,
+            min_notional=min_notional,
+        )
+
+        if error:
+            raise ValueError("Invalid child constraints.")
+
+        underlying = size * contract
+
+        children.append({
+            "price": format(price, "f"),
+            "size": format(underlying, "f"),
+            "native_size": format(size, "f"),
+        })
+
+    allocated = sum(
+        Decimal(c["size"]) for c in children
+    )
+
+    native_volume = sum(
+        Decimal(c["native_size"]) for c in children
+    )
+
+    notional = sum(
+        Decimal(c["price"]) * Decimal(c["size"])
+        for c in children
+    )
+
+    if allocated <= 0 or allocated > volume:
+        raise ValueError("Invalid allocated volume.")
+
+    if (
+        reported_total is not None
+        and native_volume != Decimal(str(reported_total))
+    ):
+        raise ValueError("Inconsistent allocated volume.")
+
+    request = {
+        "operation": "ladder",
+        "exchange": selection["exchange"],
+        "account": selection["account"],
+        "symbol": form["symbol"],
+        "side": side,
+        "distribution": distribution,
+        "order_count": str(count),
+        "total_volume": format(volume, "f"),
+        "start_price": format(start, "f"),
+        "end_price": format(end, "f"),
+    }
+
+    if selection["chain"]:
+        request["chain"] = selection["chain"]
+
+    preview = {
+        "children": children,
+        "allocated_volume": format(allocated, "f"),
+        "unallocated_volume": format(volume - allocated, "f"),
+        "estimated_notional": format(notional, "f"),
+        "vwap": format(notional / allocated, ".8f"),
+        "minimum_price": format(min(prices), "f"),
+        "maximum_price": format(max(prices), "f"),
+        "maximum_orders": (
+            maximum
+            if type(maximum) is int and maximum > 0
+            else None
+        ),
+        "contract_size": format(contract, "f"),
+        "native_volume": format(native_volume, "f"),
+        "native_volume_step": format(step, "f"),
+        "native_volume_min": format(minimum, "f"),
+        "native_volume_max": format(max_qty, "f"),
+        "price_increment": format(tick, "f"),
+        "minimum_notional": format(min_notional, "f"),
+        "volume_unit": str(
+            info.get("base_asset")
+            or info.get("base_currency")
+            or info.get("currency_base")
+            or ""
+        ),
+        "is_mt5": is_mt5,
+    }
+
+    return request, preview
+
+
+def ladder_preview_chart(request, preview):
+    from decimal import Decimal
+
+    children = preview["children"]
+
+    if not children:
+        return ""
+
+    quantities = [
+        Decimal(c["size"]) for c in children
+    ]
+
+    maximum = max(quantities)
+
+    if maximum <= 0:
+        return ""
+
+    width = 600
+    height = 180
+    baseline = 150
+    plot_height = 125
+    slot = 560 / len(children)
+
+    color = (
+        "#2563eb"
+        if request["side"] == "buy"
+        else "#dc2626"
+    )
+
+    bars = []
+
+    for index, quantity in enumerate(quantities):
+        bar_height = float(quantity / maximum) * plot_height
+        x = 20 + index * slot
+        y = baseline - bar_height
+        bar_width = max(0.25, slot * 0.86)
+
+        bars.append(
+            f'<rect x="{x:.3f}" y="{y:.3f}" '
+            f'width="{bar_width:.3f}" '
+            f'height="{bar_height:.3f}" '
+            f'fill="{color}"/>'
+        )
+
+    return (
+        '<h3>Estimated quantity distribution</h3>'
+        '<svg xmlns="http://www.w3.org/2000/svg" '
+        f'viewBox="0 0 {width} {height}" '
+        'width="100%" role="img" '
+        'aria-label="Estimated ladder quantity distribution">'
+        '<path d="M20 15 V150 H580" '
+        'stroke="currentColor" fill="none"/>'
+        + "".join(bars)
+        + '<text x="20" y="170" font-size="11" '
+        'fill="currentColor">'
+        + esc(request["start_price"])
+        + '</text>'
+        '<text x="580" y="170" font-size="11" '
+        'text-anchor="end" fill="currentColor">'
+        + esc(request["end_price"])
+        + '</text></svg>'
+        '<p class="muted">Horizontal axis: child order sequence '
+        'from Start to End. Vertical axis: estimated quantity.</p>'
+    )
+
+
+
+def ladder_confirmation_allowed(request, preview):
+    if request.get("operation") != "ladder":
+        return False
+
+    if request.get("exchange", "").lower() == "mt5":
+        from decimal import Decimal
+
+        try:
+            contract = Decimal(preview["contract_size"])
+            native = Decimal(preview["native_volume"])
+            step = Decimal(preview["native_volume_step"])
+            requested = Decimal(request["total_volume"])
+
+            if (
+                not preview.get("is_mt5")
+                or not all(
+                    n.is_finite()
+                    for n in (contract, native, step, requested)
+                )
+                or min(contract, native, step, requested) <= 0
+                or native * contract != requested
+                or native % step != 0
+            ):
+                return False
+
+        except (KeyError, ValueError, ArithmeticError):
+            return False
+
+    maximum = preview.get("maximum_orders")
+
+    if maximum and int(request["order_count"]) > maximum:
+        return False
+
+    return True
+
+
+def ladder_confirmation_form(session, request, preview, confirmation):
+    if not ladder_confirmation_allowed(request, preview):
+        return (
+            '<p class="notice">Live confirmation is unavailable '
+            'for this ladder. Check instrument compatibility '
+            'and order limits.</p>'
+            '<button disabled>Confirm Live Ladder</button>'
+        )
+
+    if not confirmation:
+        return '<button disabled>Confirm Live Ladder</button>'
+
+    return (
+        '<p class="notice">Confirmation submits real limit orders. '
+        'The displayed child allocation is estimated; '
+        'the exchange agent determines final executable quantities '
+        'and prices. Orders may fill immediately.</p>'
+        '<form method="post" action="/futures/ladder-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live Ladder</button>'
+        '</form>'
+    )
+
+
+def ladder_request_form(request):
+    return {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+        "symbol": request["symbol"],
+        "side": request["side"],
+        "distribution": request["distribution"],
+        "order_count": request["order_count"],
+        "total_volume": request["total_volume"],
+        "start_price": request["start_price"],
+        "end_price": request["end_price"],
+    }
+
+
+def execute_confirmed_futures_ladder(desk, stored):
+    import uuid
+
+    if stored.get("operation") != "ladder":
+        return "wrong_type", None
+
+    previous_preview = stored.get("_web_ladder_preview")
+
+    if not isinstance(previous_preview, dict):
+        return "unavailable", None
+
+    if not ladder_confirmation_allowed(stored, previous_preview):
+        return "unavailable", None
+
+    # Re-resolve the instrument and recalculate the preview.
+    # No write is performed if the reviewed plan has changed.
+
+    try:
+        request, current_preview = prepare_futures_ladder(
+            desk, ladder_request_form(stored)
+        )
+
+        if request != {
+            k: v for k, v in stored.items()
+            if k != "_web_ladder_preview"
+        }:
+            return "changed", None
+
+        if current_preview != previous_preview:
+            return "changed", None
+
+        if not ladder_confirmation_allowed(request, current_preview):
+            return "unavailable", None
+
+    except Exception:
+        return "unavailable", None
+
+    # Use exactly the existing Telegram ladder request contract.
+    # No preview data or browser-only fields reach the agent.
+
+    live = dict(request)
+
+    if live["exchange"].lower() == "mt5":
+        live["total_volume_underlying"] = request["total_volume"]
+        live["total_volume"] = current_preview["native_volume"]
+        live["size_increment"] = current_preview["native_volume_step"]
+        live["contract_size"] = current_preview["contract_size"]
+        live["volume_unit"] = current_preview["volume_unit"]
+
+    live["execution_id"] = uuid.uuid4().hex
+    live["dry_run"] = False
+
+    try:
+        response = desk.execute(live)
+
+    except Exception:
+        return "uncertain", None
+
+    if (
+        getattr(response, "operation", None) != "ladder"
+        or getattr(response, "exchange", None) != live["exchange"]
+        or getattr(response, "account", None) != live["account"]
+    ):
+        return "uncertain", None
+
+    result = getattr(response, "ladder", None)
+
+    if result is None:
+        return "uncertain", response
+
+    status = str(getattr(result, "status", "")).lower()
+
+    if status in {"dry_run", "preview", "built", "simulated"}:
+        return "unconfirmed", response
+
+    def count(field):
+        value = getattr(result, field, None)
+
+        if type(value) is int and value >= 0:
+            return value
+
+        return None
+
+    requested = int(live["order_count"])
+
+    if (
+        getattr(response, "success", False) is True
+        and getattr(result, "verified", False) is True
+        and status in {"success", "submitted", "verified", "complete", "completed"}
+        and count("requested_order_count") == requested
+        and count("submitted_order_count") == requested
+        and count("uncertain_child_count") in (None, 0)
+        and count("rejected_child_count") in (None, 0)
+        and count("not_attempted_child_count") in (None, 0)
+        and not getattr(result, "partial", False)
+    ):
+        return "verified", response
+
+    if count("uncertain_child_count"):
+        return "uncertain", response
+
+    if (
+        getattr(result, "partial", False)
+        or (
+            count("submitted_order_count") is not None
+            and 0 < count("submitted_order_count") < requested
+        )
+    ):
+        return "partial", response
+
+    return "unconfirmed", response
+
+
+def futures_ladder_result_page(session, request, outcome, response):
+    headings = {
+        "verified": "Backend reports verified ladder submission",
+        "partial": "Ladder partially submitted",
+        "unconfirmed": "Ladder submission not fully confirmed",
+        "uncertain": "Ladder submission outcome uncertain",
+        "changed": "Ladder preview changed — review again",
+        "unavailable": "Ladder execution unavailable",
+        "wrong_type": "Wrong confirmation type",
+    }
+
+    fields = [
+        ("Exchange", request.get("exchange")),
+        ("Account", request.get("account")),
+        ("Instrument", request.get("symbol")),
+        ("Direction", str(request.get("side", "")).upper()),
+        ("Requested orders", request.get("order_count")),
+        ("Requested volume", request.get("total_volume")),
+        ("Start price", request.get("start_price")),
+        ("End price", request.get("end_price")),
+    ]
+
+    result = getattr(response, "ladder", None)
+
+    if result is not None:
+        for label, attribute in (
+            ("Backend status", "status"),
+            ("Submitted orders", "submitted_order_count"),
+            ("Acknowledged orders", "accepted_child_count"),
+            ("Rejected orders", "rejected_child_count"),
+            ("Uncertain orders", "uncertain_child_count"),
+            ("Not attempted", "not_attempted_child_count"),
+            (
+                "Submitted volume (lots)"
+                if request.get("exchange", "").lower() == "mt5"
+                else "Submitted volume",
+                "submitted_volume",
+            ),
+            ("Backend verified", "verified"),
+        ):
+            fields.append((
+                label,
+                getattr(result, attribute, None),
+            ))
+
+    if outcome in {"changed", "unavailable", "wrong_type"}:
+        notice = "No ladder was submitted by this confirmation."
+
+    elif outcome == "verified":
+        notice = (
+            "The existing exchange agent reports verification. "
+            "Check Open Positions & Orders and exchange history "
+            "for current orders and fills."
+        )
+
+    else:
+        notice = (
+            "Some or all orders may already exist or have filled. "
+            "Do not resubmit the entire ladder. "
+            "Check exchange orders and fills first."
+        )
+
+    selection = {
+        "exchange": request.get("exchange", ""),
+        "account": request.get("account", ""),
+        "chain": request.get("chain", ""),
+    }
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(headings.get(outcome, "Outcome uncertain"))
+        + '</h2>'
+        + read_fields(fields)
+        + '<p class="notice">' + esc(notice) + '</p>'
+        + discovery_link(
+            "/futures", "Open Positions & Orders",
+            **selection, operation="positions_orders"
+        )
+        + discovery_link(
+            "/futures", "Back to operations", **selection
+        )
+        + '</section>'
+    )
+
+
+def futures_ladder_review(session, request, preview, confirmation=None):
+    from plugins.trade.ladder_math import (
+        ladder_distribution_label,
+    )
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    fields = [
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Direction", request["side"].upper()),
+        ("Order type", "LIMIT"),
+        ("Distribution", ladder_distribution_label(
+            request["distribution"]
+        )),
+        ("Orders", request["order_count"]),
+        ("Requested volume", request["total_volume"]),
+        ("Estimated allocated volume",
+            preview["allocated_volume"]),
+        ("Unallocated volume",
+            preview["unallocated_volume"]),
+        ("Start price", request["start_price"]),
+        ("End price", request["end_price"]),
+        ("Estimated minimum price",
+            preview["minimum_price"]),
+        ("Estimated maximum price",
+            preview["maximum_price"]),
+        ("Estimated VWAP", preview["vwap"]),
+        ("Estimated notional",
+            preview["estimated_notional"]),
+        ("Maximum orders per instrument",
+            preview["maximum_orders"] or "Unknown"),
+    ]
+
+    if preview["is_mt5"]:
+        fields.extend([
+            ("Contract size", preview["contract_size"]),
+            ("Estimated total lots", preview["native_volume"]),
+            ("Broker lot increment", preview["native_volume_step"]),
+            ("Minimum lots per order", preview["native_volume_min"]),
+            ("Maximum lots per order", preview["native_volume_max"]),
+        ])
+
+    rows = []
+
+    for index, child in enumerate(preview["children"], 1):
+        rows.append(
+            '<tr><td>' + str(index) + '</td>'
+            '<td>' + esc(child["price"]) + '</td>'
+            '<td>' + esc(child["size"]) + '</td>'
+            + (
+                '<td>' + esc(child["native_size"]) + '</td>'
+                if preview["is_mt5"] else ""
+            )
+            + '</tr>'
+        )
+
+    warning = ""
+
+    maximum = preview["maximum_orders"]
+
+    if maximum and int(request["order_count"]) > maximum:
+        warning = (
+            '<p class="error">Requested order count exceeds '
+            'the advertised per-instrument order cap.</p>'
+        )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Review Ladder</h2>'
+        + read_fields(fields)
+        + warning
+        + '<p class="notice">Estimated preview only. '
+        'The exchange agent remains responsible for final '
+        'rounding, constraints, capacity and execution. '
+        'No orders have been submitted.</p>'
+        + ladder_preview_chart(request, preview)
+        + '<details><summary>Estimated child orders</summary>'
+        '<table><thead><tr><th>#</th><th>Price</th>'
+        '<th>Quantity</th>'
+        + ('<th>Lots</th>' if preview["is_mt5"] else "")
+        + '</tr></thead><tbody>'
+        + "".join(rows)
+        + '</tbody></table></details>'
+        + ladder_confirmation_form(
+            session, request, preview, confirmation
+        )
+        + discovery_link(
+            "/futures", "Edit ladder",
+            **selection, operation="ladder"
+        )
+        + '</section>'
+    )
+
+
+def ladder_entry_form(session, desk, selection, info):
+    from plugins.trade.ladder_math import LADDER_DISTRIBUTIONS
+
+    native = str(info.get("symbol") or "")
+
+    if not native:
+        return '<p class="error">Instrument unavailable.</p>'
+
+    hidden = order_hidden_fields({
+        **selection,
+        "csrf": session.csrf,
+        "symbol": native,
+    })
+
+    maximum = desk.ladder_max_orders_per_instrument(
+        selection["exchange"]
+    )
+
+    maximum_label = (
+        str(maximum)
+        if type(maximum) is int and maximum > 0
+        else "Unknown"
+    )
+
+    options = "".join(
+        '<option value="' + esc(identifier) + '">'
+        + esc(label) + '</option>'
+        for identifier, label in LADDER_DISTRIBUTIONS
+    )
+
+    volume_note = (
+        "Enter underlying asset quantity, not lots."
+        if selection["exchange"].lower() == "mt5"
+        else "Use the same volume units as Telegram."
+    )
+
+    return (
+        '<h3>Ladder details</h3>'
+        + read_fields([
+            ("Order type", "LIMIT"),
+            ("Maximum orders per instrument", maximum_label),
+        ])
+        + '<form method="post" action="/futures/ladder-preview">'
+        + hidden
+        + '<label>Direction</label>'
+        '<div class="order-directions">'
+        '<label class="order-buy">'
+        '<input type="radio" name="side" '
+        'value="buy" required> BUY / LONG</label>'
+        '<label class="order-sell">'
+        '<input type="radio" name="side" '
+        'value="sell" required> SELL / SHORT</label>'
+        '</div>'
+        '<label for="start_price">Start price</label>'
+        '<input id="start_price" name="start_price" '
+        'inputmode="decimal" maxlength="37" required>'
+        '<label for="end_price">End price</label>'
+        '<input id="end_price" name="end_price" '
+        'inputmode="decimal" maxlength="37" required>'
+        '<label for="total_volume">Total volume</label>'
+        '<input id="total_volume" name="total_volume" '
+        'inputmode="decimal" maxlength="37" required>'
+        '<p class="muted">' + esc(volume_note) + '</p>'
+        '<label for="order_count">Number of orders</label>'
+        '<input id="order_count" name="order_count" '
+        'inputmode="numeric" maxlength="6" required>'
+        '<label for="distribution">Distribution</label>'
+        '<select id="distribution" name="distribution">'
+        + options
+        + '</select>'
+        '<p class="muted">Gaussian sigma is fixed at 1.</p>'
+        '<p class="notice">Review is read-only. '
+        'No orders will be submitted.</p>'
+        '<button type="submit">Review Ladder</button>'
+        '</form>'
+    )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -2598,7 +3426,7 @@ def discovery_page(session, path, desk, query):
             (operation and not account)
             or (operation and path != "/futures")
             or (operation and operation not in
-                {*(tuple(FUTURES_READ_OPERATIONS.values()) + tuple(FUTURES_MANAGEMENT_OPERATIONS.values()) + ('new_order',)), "new_order"})
+                {*(tuple(FUTURES_READ_OPERATIONS.values()) + tuple(FUTURES_MANAGEMENT_OPERATIONS.values()) + ('new_order',)), "new_order", "ladder"})
             or (account and not exchange)
             or (chain and not account)
             or any(not v[0] for v in params.values()
@@ -2694,8 +3522,10 @@ def discovery_page(session, path, desk, query):
             if label in operations
         })
 
-    if operation == "new_order":
-        if "New Order" not in operations:
+    if operation in {"new_order", "ladder"}:
+        label = "Ladder" if operation == "ladder" else "New Order"
+
+        if label not in operations:
             return render(
                 '<p class="error">Operation unavailable.</p>',
                 404,
@@ -2708,7 +3538,7 @@ def discovery_page(session, path, desk, query):
             + discovery_link(
                 path, "Back to operations", **selection
             )
-            + instrument_selection(session, selection)
+            + instrument_selection(session, selection, flow=operation)
         )
 
     if operation:
@@ -2786,6 +3616,9 @@ def discovery_page(session, path, desk, query):
     if path == "/futures" and "New Order" in operations:
         enabled_reads["New Order"] = "new_order"
 
+    if path == "/futures" and "Ladder" in operations:
+        enabled_reads["Ladder"] = "ladder"
+
     tiles = "".join(
         discovery_link(
             path, label, **selection,
@@ -2809,7 +3642,7 @@ def discovery_page(session, path, desk, query):
         + (tiles or '<p>No supported operations.</p>')
         + (
             '<p class="notice">Balance and positions are read-only. '
-            'Order submission is not yet available.</p>'
+            'Trading actions require explicit confirmation.</p>'
             if path == "/futures" else
             '<p class="notice">Discovery is available. '
             'Trading operations are not yet available.</p>'
@@ -2951,7 +3784,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             raw.decode("utf-8"),
             keep_blank_values=True,
             strict_parsing=True,
-            max_num_fields=9,
+            max_num_fields=11,
             errors="strict",
         )
 
@@ -3031,6 +3864,9 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         if path not in {
             "/login", "/logout", "/futures/resolve",
+            "/futures/ladder-resolve",
+            "/futures/ladder-preview",
+            "/futures/ladder-confirm",
             "/futures/order-preview",
             "/futures/order-confirm",
             "/futures/order-edit", "/futures/cancel-preview", "/futures/cancel-confirm", "/futures/position-preview", "/futures/position-confirm",
@@ -3278,6 +4114,12 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if request.get("operation") != "new_order":
+                self._respond(
+                    409, page("<h2>Wrong confirmation type</h2>")
+                )
+                return
+
             selection = {
                 "exchange": request["exchange"],
                 "account": request["account"],
@@ -3324,6 +4166,18 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if request.get("operation") != "new_order":
+                self._respond(
+                    409, page("<h2>Wrong confirmation type</h2>")
+                )
+                return
+
+            if request.get("operation") != "new_order":
+                self._respond(
+                    409, page("<h2>Wrong confirmation type</h2>")
+                )
+                return
+
             try:
                 desk = self.server.desk("/futures")
                 outcome, order = execute_confirmed_futures_order(
@@ -3338,6 +4192,148 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                     session, request, outcome, order
                 ),
             )
+            return
+
+
+
+        if path == "/futures/ladder-confirm":
+            if set(form) != {"csrf", "confirmation"}:
+                self._respond(
+                    400, page("<h2>Invalid confirmation</h2>")
+                )
+                return
+
+            status, session, request = consume_order_preview(
+                self.server.auth,
+                token,
+                csrf,
+                form["confirmation"],
+            )
+
+            if status != 200:
+                self._respond(
+                    status,
+                    page("<h2>Confirmation unavailable</h2>")
+                )
+                return
+
+            if request.get("operation") != "ladder":
+                self._respond(
+                    409, page("<h2>Wrong confirmation type</h2>")
+                )
+                return
+
+            try:
+                outcome, response = execute_confirmed_futures_ladder(
+                    self.server.desk("/futures"),
+                    request,
+                )
+
+                body = futures_ladder_result_page(
+                    session, request, outcome, response
+                )
+
+            except Exception:
+                self._respond(
+                    502,
+                    page(
+                        "<h2>Ladder outcome uncertain</h2>"
+                        "<p>Check orders and fills before retrying.</p>"
+                    )
+                )
+                return
+
+            status = (
+                409 if outcome == "changed"
+                else 422 if outcome == "unavailable"
+                else 502 if outcome == "uncertain"
+                else 200
+            )
+
+            self._respond(status, body)
+            return
+
+        if path == "/futures/ladder-preview":
+            auth = self.server.auth
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain",
+                "symbol", "side", "start_price",
+                "end_price", "total_volume",
+                "order_count", "distribution",
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            try:
+                request, preview = prepare_futures_ladder(
+                    self.server.desk("/futures"), form
+                )
+
+                confirmation = None
+
+                if ladder_confirmation_allowed(request, preview):
+                    confirmation = secrets.token_urlsafe(32)
+
+                body = futures_ladder_review(
+                    session, request, preview, confirmation
+                )
+
+            except (ValueError, ArithmeticError):
+                self._respond(
+                    422,
+                    page(
+                        "<h2>Invalid ladder details</h2>"
+                        "<p>Check prices, volume, order count "
+                        "and instrument constraints.</p>"
+                        '<a href="/futures">Trade Futures</a>'
+                    ),
+                )
+                return
+
+            except Exception:
+                self._respond(
+                    502, page("<h2>Ladder preview unavailable</h2>")
+                )
+                return
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(
+                        403, page("<h2>Session expired</h2>")
+                    )
+                    return
+
+                if confirmation:
+                    stored = dict(request)
+                    stored["_web_ladder_preview"] = preview
+
+                    auth.order_previews[token] = (
+                        confirmation,
+                        auth.clock() + ORDER_PREVIEW_TTL,
+                        stored,
+                    )
+
+            self._respond(200, body)
             return
 
         if path == "/futures/order-preview":
@@ -3415,7 +4411,10 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/futures/resolve":
+        if path in {
+            "/futures/resolve",
+            "/futures/ladder-resolve",
+        }:
             session = self.server.auth.get(token)
 
             if (
@@ -3453,6 +4452,11 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 self.server.desk("/futures"),
                 selection,
                 form["symbol"],
+                flow=(
+                    "ladder"
+                    if path == "/futures/ladder-resolve"
+                    else "new_order"
+                ),
             )
 
             self._respond(status, content)

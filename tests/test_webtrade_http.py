@@ -678,7 +678,10 @@ def test_exchange_and_account_discovery(server, path):
     assert "Balance" in body
     assert "New Order" in body
     assert "Ladder" in body
-    assert "Not yet enabled" in body
+    if path == "/futures":
+        assert "operation=ladder" in body
+    else:
+        assert "Not yet enabled" in body
     assert "Cancel Orders" not in body
 
     desk.execute.assert_not_called()
