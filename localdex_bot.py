@@ -80,15 +80,15 @@ async def restart(update, context):
         )
         return
 
+    # Only explicitly identified trading jobs block restart.
+    # Telegram polling and SDK infrastructure tasks are not
+    # trading operations and must not prevent an idle restart.
     current = asyncio.current_task()
     pending = [
         task for task in asyncio.all_tasks()
         if task is not current
         and not task.done()
-        and not task.get_name().startswith(
-            ("Application:", "Updater:")
-        )
-        and task.get_name() != "localdex-restart-notification"
+        and task.get_name().startswith("localdex-trading:")
     ]
 
     if pending:

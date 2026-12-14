@@ -191,11 +191,14 @@ def test_new_operation_blocked_during_restart(state, monkeypatch):
     assert B.ACTIVE_OPERATIONS == 0
 
 
-def test_background_task_blocks_restart(state):
+def test_trading_background_task_blocks_restart(state):
     update, context, marker = state
 
     async def scenario():
-        worker = asyncio.create_task(asyncio.sleep(60))
+        worker = asyncio.create_task(
+            asyncio.sleep(60),
+            name="localdex-trading:wizard",
+        )
 
         try:
             await B.restart(update, context)
@@ -209,3 +212,83 @@ def test_background_task_blocks_restart(state):
             )
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("task_name", [
+    "Task-100",
+    "Application:123:update_fetcher",
+    "Updater:123:polling",
+    "telegram-network-worker",
+    "localdex-restart-notification",
+])
+def test_idle_infrastructure_does_not_block_restart(
+    state, task_name
+):
+    update, context, marker = state
+
+    async def scenario():
+        worker = asyncio.create_task(
+            asyncio.sleep(60),
+            name=task_name,
+        )
+        try:
+            await B.restart(update, context)
+
+            assert B.RESTART_REQUESTED
+            assert marker.is_file()
+            context.application.stop_running.assert_called_once()
+        finally:
+            worker.cancel()
+            await asyncio.gather(
+                worker, return_exceptions=True
+            )
+
+    asyncio.run(scenario())
+
+
+def test_completed_trading_job_allows_restart(state):
+    update, context, marker = state
+
+    async def scenario():
+        worker = asyncio.create_task(
+            asyncio.sleep(0),
+            name="localdex-trading:wizard",
+        )
+        await worker
+
+        await B.restart(update, context)
+
+        assert B.RESTART_REQUESTED
+        assert marker.is_file()
+        context.application.stop_running.assert_called_once()
+
+    asyncio.run(scenario())
+
+
+def test_all_detached_wizard_jobs_are_named():
+    import ast
+    import inspect
+    from plugins.trade import wizard
+
+    tree = ast.parse(inspect.getsource(wizard))
+
+    jobs = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "create_task"
+        and node.args
+        and isinstance(node.args[0], ast.Call)
+        and isinstance(node.args[0].func, ast.Name)
+        and node.args[0].func.id == "_job"
+    ]
+
+    assert len(jobs) == 3
+
+    for job in jobs:
+        assert any(
+            kw.arg == "name"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value.startswith("localdex-trading:")
+            for kw in job.keywords
+        )

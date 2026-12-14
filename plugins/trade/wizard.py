@@ -5979,7 +5979,7 @@ async def _dispatch_protection_in_background(
                 metadata = _metadata_from_message(query_message)
                 await _send_screen(adapter, str(chat_id), view, metadata=metadata)
 
-    asyncio.create_task(_job())
+    asyncio.create_task(_job(), name="localdex-trading:wizard")
 
 
 def _cancel_progress_text(state: WizardState, *, done: Optional[int] = None, total: Optional[int] = None) -> str:
@@ -6167,7 +6167,7 @@ async def _dispatch_aftermath_ladder_in_background(
                 metadata = _metadata_from_message(query_message)
                 await _send_screen(adapter, str(chat_id), screen, metadata=metadata)
 
-    asyncio.create_task(_job())
+    asyncio.create_task(_job(), name="localdex-trading:wizard")
 
 
 async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_key: Tuple[Any, ...]) -> None:
@@ -6261,7 +6261,7 @@ async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_ke
                 metadata = _metadata_from_message(query_message)
                 await _send_screen(adapter, str(chat_id), screen, metadata=metadata)
 
-    asyncio.create_task(_job())
+    asyncio.create_task(_job(), name="localdex-trading:wizard")
 
 
 async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
