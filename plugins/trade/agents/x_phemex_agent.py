@@ -546,6 +546,22 @@ def _load_products(credentials: Mapping[str, str], *, force: bool = False) -> Di
             if symbol in by_symbol and ptype not in {"PerpetualV2", "Perpetual"}:
                 continue
             meta = {
+                "_ladder_raw_constraints": {
+                    key: row[key]
+                    for key in (
+                        "tickSize",
+                        "tickSizeRp",
+                        "qtyStepSize",
+                        "lotSize",
+                        "minOrderQtyRq",
+                        "minOrderValueRv",
+                        "maxOrderQtyRq",
+                        "maxOrderQty",
+                        "minPriceRp",
+                        "maxPriceRp",
+                    )
+                    if key in row
+                },
                 "symbol": symbol,
                 "type": ptype,
                 "display": str(row.get("displaySymbol") or symbol),
@@ -2048,14 +2064,30 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         )
 
 
-def _ladder_prices(start: Decimal, end: Decimal, count: int, tick: Decimal) -> List[Decimal]:
+def _ladder_prices(
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    tick: Decimal,
+) -> List[Decimal]:
+    """Build in-range prices using shared ladder mathematics."""
+    from ..ladder_math import build_ladder_prices
+
     if count <= 0:
         return []
-    if count == 1:
-        raw = [start]
-    else:
-        raw = [start + (end - start) * Decimal(i) / Decimal(count - 1) for i in range(count)]
-    return [_quantize(value, tick, rounding=ROUND_HALF_UP) for value in raw]
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("Invalid Phemex price increment")
+
+    return build_ladder_prices(
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        price_increment=tick,
+        rounding="nearest",
+        single_order="start",
+        allow_duplicate_prices=True,
+    )
 
 
 def _ladder_sizes(
@@ -2065,44 +2097,238 @@ def _ladder_sizes(
     distribution: str,
     min_size: Decimal = Decimal("0"),
 ) -> List[Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from ..ladder_math import allocate_constrained_ladder_sizes
+
+    if count < 1:
+        raise ValueError("Invalid order count")
+
     key = str(distribution or "").strip().lower().replace(" ", "_")
-    if key == "uniform":
-        weights = [Decimal(1)] * count
-    elif key == "half_gaussian":
-        if count == 1:
-            weights = [Decimal(1)]
-        else:
-            span = Decimal(count - 1)
-            weights = [
-                Decimal(
-                    str(
-                        math.exp(
-                            -(float(Decimal("3") * (span - Decimal(i)) / span) ** 2) / 2
-                        )
-                    )
+
+    return allocate_constrained_ladder_sizes(
+        prices=[Decimal("1")] * count,
+        total_volume=total,
+        size_increment=increment,
+        distribution=key,
+        min_qty=min_size,
+    )
+
+
+def _build_phemex_ladder_plan(
+    *,
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    total: Decimal,
+    side: str,
+    distribution: str,
+    meta: Mapping[str, Any],
+):
+    """Build a complete constraint-aware decimal ladder."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if not 1 <= count <= LADDER_ABSOLUTE_MAX_ORDERS:
+        raise ValueError("Invalid Phemex ladder order count")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (start, end, total)
+    ):
+        raise ValueError("Invalid Phemex ladder price or volume")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("Invalid Phemex ladder side")
+
+    if side == "buy" and end >= start:
+        raise ValueError("Invalid BUY ladder direction")
+
+    if side == "sell" and end <= start:
+        raise ValueError("Invalid SELL ladder direction")
+
+    raw = meta.get("_ladder_raw_constraints")
+
+    if not isinstance(raw, Mapping):
+        raise ValueError("Missing original Phemex constraints")
+
+    def parse_decimal(value, label):
+        try:
+            number = Decimal(str(value))
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid Phemex {label}"
+            ) from exc
+
+        if not number.is_finite() or number < 0:
+            raise ValueError(f"Invalid Phemex {label}")
+
+        return number
+
+    def constraint(
+        normalized_key,
+        raw_keys,
+        *,
+        required=False,
+        default=Decimal("0"),
+    ):
+        values = [
+            parse_decimal(raw[key], key)
+            for key in raw_keys
+            if raw.get(key) not in (None, "")
+        ]
+
+        if values:
+            original = values[0]
+
+            if any(v != original for v in values):
+                raise ValueError(
+                    f"Conflicting Phemex constraints: {normalized_key}"
                 )
-                for i in range(count)
-            ]
-    else:
-        raise ValueError(f"Unsupported ladder distribution: {distribution}")
-    if increment <= 0:
-        raise ValueError("Invalid size increment")
-    minimum_units = int((min_size / increment).to_integral_value(rounding=ROUND_DOWN)) if min_size > 0 else 0
-    total_units = int((total / increment).to_integral_value(rounding=ROUND_DOWN))
-    if total_units <= 0:
-        raise ValueError("Total volume rounds to zero at the size step")
-    if total_units < minimum_units * count:
-        raise ValueError("Total volume is too small for the exchange minimum on every ladder child")
-    distributable = total_units - minimum_units * count
-    weight_sum = sum(weights)
-    raw = [Decimal(distributable) * w / weight_sum for w in weights]
-    allocated = [minimum_units + int(x) for x in raw]
-    residual = total_units - sum(allocated)
-    remainders = [raw[i] - int(raw[i]) for i in range(count)]
-    order = sorted(range(count), key=lambda i: (remainders[i], -i), reverse=True)
-    for i in order[: max(residual, 0)]:
-        allocated[i] += 1
-    return [Decimal(x) * increment for x in allocated]
+
+        elif required:
+            raise ValueError(
+                f"Missing Phemex constraint: {normalized_key}"
+            )
+
+        else:
+            original = default
+
+        if required and original <= 0:
+            raise ValueError(
+                f"Invalid Phemex constraint: {normalized_key}"
+            )
+
+        normalized = parse_decimal(
+            meta.get(normalized_key, default),
+            normalized_key,
+        )
+
+        if normalized != original:
+            raise ValueError(
+                f"Inconsistent Phemex constraint: {normalized_key}"
+            )
+
+        return original
+
+    tick = constraint(
+        "tick_size",
+        ("tickSize", "tickSizeRp"),
+        required=True,
+    )
+
+    step = constraint(
+        "qty_step",
+        ("qtyStepSize", "lotSize"),
+        required=True,
+    )
+
+    # Preserve the catalog's minimum-quantity fallback.
+    min_qty_default = (
+        step
+        if raw.get("qtyStepSize") not in (None, "")
+        else Decimal("0")
+    )
+
+    min_qty = max(
+        step,
+        constraint(
+            "min_qty",
+            ("minOrderQtyRq",),
+            default=min_qty_default,
+        ),
+    )
+
+    min_notional = constraint(
+        "min_notional",
+        ("minOrderValueRv",),
+    )
+
+    max_qty = constraint(
+        "max_qty",
+        ("maxOrderQtyRq", "maxOrderQty"),
+    )
+
+    min_price = constraint(
+        "min_price",
+        ("minPriceRp",),
+    )
+
+    max_price = constraint(
+        "max_price",
+        ("maxPriceRp",),
+    )
+
+    if max_qty > 0 and max_qty < min_qty:
+        raise ValueError("Phemex maximum quantity below minimum")
+
+    if max_price > 0 and max_price < min_price:
+        raise ValueError("Invalid Phemex market price bounds")
+
+    prices = _ladder_prices(
+        start, end, count, tick
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=step,
+        distribution=distribution,
+        min_qty=min_qty,
+        max_qty=max_qty,
+        min_notional=min_notional,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("Phemex ladder child count mismatch")
+
+    if sum(sizes, Decimal("0")) > total:
+        raise ValueError("Phemex ladder exceeds volume budget")
+
+    for price, size in zip(prices, sizes):
+        if not min(start, end) <= price <= max(start, end):
+            raise ValueError(
+                "Phemex ladder price outside requested range"
+            )
+
+        if min_price > 0 and price < min_price:
+            raise ValueError(
+                "Phemex child below market minimum price"
+            )
+
+        if max_price > 0 and price > max_price:
+            raise ValueError(
+                "Phemex child above market maximum price"
+            )
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=min_qty,
+            max_qty=max_qty,
+            min_notional=min_notional,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        # Ensure exact decimal formatting for the existing wire fields.
+        if Decimal(_format_decimal(price)) != price:
+            raise ValueError("Phemex wire price loses precision")
+
+        if Decimal(_format_decimal(size)) != size:
+            raise ValueError("Phemex wire quantity loses precision")
+
+        if _quantize(price, tick, rounding=ROUND_HALF_UP) != price:
+            raise ValueError("Phemex price quantization mismatch")
+
+        if _quantize(size, step, rounding=ROUND_DOWN) != size:
+            raise ValueError("Phemex quantity quantization mismatch")
+
+    return prices, sizes
 
 
 def _place_limit_child(
@@ -2212,7 +2438,10 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message=f"order_count exceeds safety cap ({LADDER_ABSOLUTE_MAX_ORDERS}).",
         )
-    if total <= 0 or start <= 0 or end <= 0:
+    if not all(
+        value.is_finite() and value > 0
+        for value in (total, start, end)
+    ):
         return make_failure(
             operation="ladder",
             exchange=name,
@@ -2236,22 +2465,28 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message="For a SELL ladder, end_price must be higher than start_price.",
         )
-    if distribution not in {"uniform", "half_gaussian"}:
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
         return make_failure(
             operation="ladder",
             exchange=name,
             account=credentials["account"],
             code="INVALID_REQUEST",
-            message="distribution must be uniform or half_gaussian.",
+            message="distribution must be uniform, half_gaussian or gaussian.",
         )
 
     try:
         native, meta = _resolve_native_symbol(credentials, requested_symbol)
-        tick = meta["tick_size"]
-        step = meta["qty_step"]
-        min_size = meta["min_qty"] if meta["min_qty"] > 0 else step
-        prices = _ladder_prices(start, end, count, tick)
-        sizes = _ladder_sizes(total, count, step, distribution, min_size)
+
+        prices, sizes = _build_phemex_ladder_plan(
+            start=start,
+            end=end,
+            count=count,
+            total=total,
+            side=side_in,
+            distribution=distribution,
+            meta=meta,
+        )
+
 
         submitted_children: List[Dict[str, Any]] = []
         batches: List[Dict[str, Any]] = []
