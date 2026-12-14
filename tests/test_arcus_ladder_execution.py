@@ -132,14 +132,14 @@ def test_complete_signed_ladder(distribution, side):
         orders = json.loads(kwargs["data"])["orders"]
         headers = kwargs["headers"]
 
-        assert len(orders) == 10
+        assert len(orders) == 100
         assert headers["X-Signature"] == (
             orders[0]["signature"]
         )
 
         batches.append((headers, orders))
 
-        offset = (len(batches) - 1) * 10
+        offset = (len(batches) - 1) * 100
 
         response = Mock()
         response.status_code = 200
@@ -182,7 +182,7 @@ def test_complete_signed_ladder(distribution, side):
     ):
         result = agent._execute_ladder(request)
 
-    assert len(batches) == 50
+    assert len(batches) == 5
     assert len(signed_messages) == 500
 
     timestamps = [
@@ -190,7 +190,7 @@ def test_complete_signed_ladder(distribution, side):
         for headers, _ in batches
     ]
 
-    assert len(set(timestamps)) == 50
+    assert len(set(timestamps)) == 5
 
     orders = [
         order
@@ -228,7 +228,7 @@ def test_complete_signed_ladder(distribution, side):
         assert typed["r"] == 0
 
         assert typed["ct"] == int(
-            timestamps[i // 10]
+            timestamps[i // 100]
         )
 
         assert typed["ct"] == int(order["clientTime"])
@@ -248,7 +248,7 @@ def test_complete_signed_ladder(distribution, side):
 
     print(
         f"{distribution} {side}: "
-        "500 children, 50 batches, "
+        "500 children, 5 batches, "
         "500 verified signatures"
     )
 
@@ -269,7 +269,7 @@ def test_complete_signed_ladder(distribution, side):
     assert ladder.accepted_child_count == 500
     assert ladder.omitted_order_count == 0
     assert ladder.omitted_below_minimum == 0
-    assert ladder.batch_count == 50
+    assert ladder.batch_count == 5
     assert ladder.verified is True
     assert ladder.partial is False
     assert ladder.status == "success"
@@ -280,12 +280,12 @@ def test_complete_signed_ladder(distribution, side):
     assert len(ladder.child_order_ids) == 500
     assert len(set(ladder.child_order_ids)) == 500
 
-    assert len(ladder.batches) == 50
+    assert len(ladder.batches) == 5
 
     for batch in ladder.batches:
-        assert batch["submitted"] == 10
-        assert batch["accepted"] == 10
-        assert batch["response_count"] == 10
+        assert batch["submitted"] == 100
+        assert batch["accepted"] == 100
+        assert batch["response_count"] == 100
         assert batch["ok"] is True
 
     serialized = result.to_dict()
@@ -399,6 +399,9 @@ def test_partial_ladder_accounting(
         return {"responses": rows}
 
     with (
+        patch.object(
+            agent, "_ARCUS_BATCH_SIZE", 10
+        ),
         patch.object(
             agent, "_lookup_credentials",
             return_value=CREDENTIALS

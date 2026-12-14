@@ -1418,7 +1418,7 @@ def _fetch_open_orders_for_account(credentials: Dict[str, Any]) -> List[Dict[str
 # Reduce-only ladders are not supported by this path.
 
 
-_ARCUS_BATCH_SIZE = 10  # preserved Classic placement batch contract
+_ARCUS_BATCH_SIZE = 100  # placement batch size
 _ARCUS_MIN_NOTIONAL_USD = Decimal("5")  # documented fallback
 
 
