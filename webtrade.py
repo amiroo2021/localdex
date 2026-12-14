@@ -3388,6 +3388,2532 @@ def ladder_entry_form(session, desk, selection, info):
     )
 
 
+
+SPOT_READ_OPERATIONS = {
+    "Balance": "balance",
+    "Holdings & Open Orders": "holdings_orders",
+}
+
+
+
+def spot_read_response(
+    desk, exchange, account, chain, operation
+):
+    if operation not in {"balance", "orders", "open_orders"}:
+        raise ValueError("Unsupported spot read operation")
+
+    request = {
+        "operation": operation,
+        "exchange": exchange,
+        "account": account,
+    }
+
+    if chain:
+        request["chain"] = chain
+
+    response = desk.execute(request)
+
+    if (
+        getattr(response, "success", False) is not True
+        or getattr(response, "operation", None) != operation
+        or getattr(response, "exchange", None) != exchange
+        or getattr(response, "account", None) != account
+    ):
+        raise ValueError("Invalid spot response")
+
+    return response
+
+
+def spot_quantity(value):
+    from decimal import Decimal
+
+    if value is None or isinstance(value, bool):
+        raise ValueError("Missing spot quantity")
+
+    number = Decimal(str(value))
+
+    if not number.is_finite() or number < 0:
+        raise ValueError("Invalid spot quantity")
+
+    if abs(number.adjusted()) > 100:
+        raise ValueError("Spot quantity outside display bounds")
+
+    return format(number, ",f")
+
+
+def spot_table(headers, rows):
+    return (
+        '<div style="overflow-x:auto">'
+        '<table><thead><tr>'
+        + "".join(
+            "<th>" + esc(str(value)) + "</th>"
+            for value in headers
+        )
+        + '</tr></thead><tbody>'
+        + "".join(
+            "<tr>"
+            + "".join(
+                "<td>" + esc(str(value)) + "</td>"
+                for value in row
+            )
+            + "</tr>"
+            for row in rows
+        )
+        + "</tbody></table></div>"
+    )
+
+
+def spot_holdings_table(response):
+    data = getattr(response, "data", None)
+
+    if not isinstance(data, dict):
+        raise ValueError("Missing spot holdings")
+
+    assets = data.get("assets")
+
+    if not isinstance(assets, list):
+        raise ValueError("Missing spot assets")
+
+    rows = []
+    seen = set()
+
+    for item in assets:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid spot asset")
+
+        asset = str(item.get("asset") or "").strip()
+
+        if not asset or asset in seen:
+            raise ValueError("Invalid spot asset identity")
+
+        seen.add(asset)
+
+        display = str(
+            item.get("display_asset") or asset
+        ).strip()
+
+        label = (
+            display + " (" + asset + ")"
+            if display != asset
+            else asset
+        )
+
+        rows.append((
+            label,
+            spot_quantity(item.get("free")),
+            spot_quantity(item.get("locked")),
+            spot_quantity(item.get("total")),
+        ))
+
+    count = data.get("nonzero_asset_count")
+
+    if count is not None:
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < len(rows)
+        ):
+            raise ValueError("Invalid spot asset count")
+
+    content = '<h3>Asset Holdings</h3>'
+
+    if not rows:
+        content += '<p>No nonzero assets reported.</p>'
+    else:
+        content += spot_table(
+            ("Asset", "Available", "Locked", "Total"),
+            rows,
+        )
+
+    if count is not None and count > len(rows):
+        content += (
+            '<p class="notice">Showing '
+            + str(len(rows))
+            + " of "
+            + str(count)
+            + " reported assets.</p>"
+        )
+
+    return content
+
+
+def spot_open_orders_table(response):
+    groups = getattr(response, "order_groups", None)
+    count = getattr(response, "open_order_count", None)
+    data = getattr(response, "data", None)
+
+    raw = (
+        data.get("orders")
+        if isinstance(data, dict)
+        else None
+    )
+
+    if count is not None and (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or count < 0
+    ):
+        raise ValueError("Invalid open-order count")
+
+    if groups is not None and not isinstance(groups, list):
+        raise ValueError("Invalid spot order groups")
+
+    if groups is None and not isinstance(raw, list):
+        raise ValueError("Missing spot open orders")
+
+    units = {}
+
+    for item in raw or []:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid spot order")
+
+        symbol = str(
+            item.get("display_symbol")
+            or item.get("symbol")
+            or item.get("pair")
+            or ""
+        ).upper().replace("/", "")
+
+        if symbol:
+            pair = (
+                str(
+                    item.get("base_asset")
+                    or item.get("quantity_unit")
+                    or ""
+                ),
+                str(
+                    item.get("quote_asset")
+                    or item.get("price_unit")
+                    or ""
+                ),
+            )
+
+            if symbol in units and units[symbol] != pair:
+                raise ValueError("Inconsistent spot order units")
+
+            units[symbol] = pair
+
+    rows = []
+    grouped_count = 0
+
+    for group in groups or []:
+        symbol = str(
+            getattr(group, "symbol", "") or ""
+        ).strip()
+
+        side = str(
+            getattr(group, "side", "") or ""
+        ).upper()
+
+        n = getattr(group, "order_count", None)
+
+        if (
+            not symbol
+            or side not in {"BUY", "SELL"}
+            or isinstance(n, bool)
+            or not isinstance(n, int)
+            or n <= 0
+        ):
+            raise ValueError("Invalid spot order group")
+
+        grouped_count += n
+
+        base, quote = units.get(
+            symbol.upper().replace("/", ""),
+            ("", ""),
+        )
+
+        volume = spot_quantity(group.total_size)
+        vwap = spot_quantity(group.vwap)
+        low = spot_quantity(group.min_price)
+        high = spot_quantity(group.max_price)
+
+        direction = (
+            "🔵 BUY" if side == "BUY" else "🔴 SELL"
+        )
+
+        rows.append((
+            symbol,
+            direction,
+            str(getattr(group, "display_type", "") or "—"),
+            str(n),
+            (volume + " " + base).strip(),
+            (vwap + " " + quote).strip(),
+            (low + " – " + high + " " + quote).strip(),
+        ))
+
+    if count is None and groups is not None:
+        count = grouped_count
+
+    if count is not None and grouped_count > count:
+        raise ValueError("Inconsistent spot order count")
+
+    content = '<h3>Open Orders</h3>'
+
+    content += (
+        '<p>Open orders: '
+        + (str(count) if count is not None else "Unknown")
+        + '</p>'
+    )
+
+    if rows:
+        content += spot_table(
+            (
+                "Instrument", "Side", "Type", "Orders",
+                "Total quantity", "VWAP", "Price range",
+            ),
+            rows,
+        )
+
+        if count is not None and grouped_count < count:
+            content += (
+                '<p class="notice">'
+                'Some reported orders are not included in groups.'
+                '</p>'
+            )
+
+    elif raw:
+        raw_rows = []
+
+        for item in raw:
+            symbol = (
+                item.get("display_symbol")
+                or item.get("symbol")
+                or item.get("pair")
+                or "—"
+            )
+
+            side = str(item.get("side") or "").upper()
+
+            direction = {
+                "BUY": "🔵 BUY",
+                "SELL": "🔴 SELL",
+            }.get(side, "Unknown")
+
+            quantity = item.get("origQty")
+
+            if quantity is None:
+                quantity = item.get("quantity")
+
+            price = item.get("price")
+
+            raw_rows.append((
+                symbol,
+                direction,
+                spot_quantity(quantity)
+                if quantity is not None else "—",
+                spot_quantity(price)
+                if price is not None else "—",
+                item.get("status") or "—",
+            ))
+
+        content += spot_table(
+            (
+                "Instrument", "Side",
+                "Reported quantity", "Price", "Status",
+            ),
+            raw_rows,
+        )
+
+    elif count == 0:
+        content += '<p>No open orders reported.</p>'
+
+    else:
+        content += (
+            '<p class="notice">'
+            'Individual open-order details unavailable.'
+            '</p>'
+        )
+
+    return content
+
+
+def spot_holdings_orders_page(
+    desk, exchange, account, chain
+):
+    try:
+        if exchange not in desk.list_exchanges():
+            return 404, '<p>Exchange unavailable.</p>'
+
+        if (account, chain) not in account_options(
+            desk.list_accounts(exchange)
+        ):
+            return 404, '<p>Account unavailable.</p>'
+
+        caps = set(desk.capabilities(exchange))
+
+    except Exception:
+        return 502, '<p>Spot account unavailable.</p>'
+
+    content = ""
+    successful = 0
+    failed = 0
+
+    if "balance" in caps:
+        try:
+            response = spot_read_response(
+                desk, exchange, account, chain, "balance"
+            )
+
+            content += spot_holdings_table(response)
+            successful += 1
+
+        except Exception:
+            content += (
+                '<h3>Asset Holdings</h3>'
+                '<p class="error">Holdings unavailable.</p>'
+            )
+            failed += 1
+
+    else:
+        content += '<p>Holdings not supported.</p>'
+
+    order_operation = next(
+        (
+            operation
+            for operation in ("orders", "open_orders")
+            if operation in caps
+        ),
+        None,
+    )
+
+    if order_operation:
+        try:
+            response = spot_read_response(
+                desk, exchange, account, chain,
+                order_operation,
+            )
+
+            content += spot_open_orders_table(response)
+            successful += 1
+
+        except Exception:
+            content += (
+                '<h3>Open Orders</h3>'
+                '<p class="error">Open orders unavailable.</p>'
+            )
+            failed += 1
+
+    else:
+        content += (
+            '<h3>Open Orders</h3>'
+            '<p>Open-order retrieval is not supported '
+            'by this exchange agent.</p>'
+        )
+
+    if successful:
+        return 200, content
+
+    return (502 if failed else 404), content
+
+
+def spot_read_page(
+    desk, exchange, account, chain, operation
+):
+    if operation == "holdings_orders":
+        return spot_holdings_orders_page(
+            desk, exchange, account, chain
+        )
+
+    if operation != "balance":
+        return 404, '<p>Operation unavailable.</p>'
+
+    try:
+        if exchange not in desk.list_exchanges():
+            return 404, '<p>Exchange unavailable.</p>'
+
+        if (account, chain) not in account_options(
+            desk.list_accounts(exchange)
+        ):
+            return 404, '<p>Account unavailable.</p>'
+
+        if "balance" not in desk.capabilities(exchange):
+            return 404, '<p>Operation unavailable.</p>'
+
+        request = {
+            "operation": "balance",
+            "exchange": exchange,
+            "account": account,
+        }
+
+        if chain:
+            request["chain"] = chain
+
+        response = desk.execute(request)
+
+        if (
+            getattr(response, "success", False) is not True
+            or getattr(response, "operation", None) != operation
+            or getattr(response, "exchange", None) != exchange
+            or getattr(response, "account", None) != account
+        ):
+            return 502, '<p>Unable to retrieve spot balance.</p>'
+
+        balance = getattr(response, "balance", None)
+
+        if balance is None:
+            return 502, '<p>Spot balance is unavailable.</p>'
+
+        from decimal import Decimal
+
+        value = Decimal(str(balance.value))
+        unit = str(balance.unit).strip()
+
+        if not value.is_finite() or not unit:
+            return 502, '<p>Invalid spot balance response.</p>'
+
+        holdings = ""
+
+        data = getattr(response, "data", None)
+
+        if isinstance(data, dict) and "assets" in data:
+            try:
+                holdings = spot_holdings_table(response)
+            except Exception:
+                holdings = (
+                    '<p class="notice">'
+                    'Asset details unavailable.</p>'
+                )
+
+        return 200, (
+            '<h3>Spot Balance</h3>'
+            '<div class="tile">'
+            '<span class="muted">Reported balance</span>'
+            '<strong>'
+            + esc(format(value, ",f"))
+            + " "
+            + esc(unit)
+            + '</strong></div>'
+            '<p class="muted">'
+            'Agent-reported summary; not necessarily total portfolio value.'
+            '</p>'
+            + holdings
+        )
+
+    except Exception:
+        return 502, '<p>Unable to retrieve spot balance.</p>'
+
+
+
+def spot_order_supported(desk, exchange):
+    caps = set(desk.capabilities(exchange) or [])
+    return {
+        "new_order", "resolve_instrument", "balance"
+    }.issubset(caps)
+
+
+def spot_instrument_selection(session, selection):
+    return instrument_selection(
+        session, selection
+    ).replace(
+        'action="/futures/resolve"',
+        'action="/spot/resolve"'
+    ).replace(
+        'Select instrument',
+        'Select spot asset or trading pair'
+    ).replace(
+        'placeholder="e.g. ZEC"',
+        'placeholder="e.g. BTC/USDT"'
+    )
+
+
+def spot_checked_read(desk, request):
+    response = desk.execute(dict(request))
+
+    if (
+        getattr(response, "success", False) is not True
+        or getattr(response, "operation", None)
+            != request["operation"]
+        or getattr(response, "exchange", None)
+            != request["exchange"]
+        or getattr(response, "account", None)
+            != request["account"]
+    ):
+        raise ValueError("Spot operation unavailable")
+
+    return response
+
+
+def resolve_spot_instrument(desk, selection, symbol):
+    exchange = selection["exchange"]
+    account = selection["account"]
+    chain = selection.get("chain", "")
+
+    if exchange not in desk.list_exchanges():
+        raise ValueError("Exchange unavailable")
+
+    if (account, chain) not in account_options(
+        desk.list_accounts(exchange)
+    ):
+        raise ValueError("Account unavailable")
+
+    if not spot_order_supported(desk, exchange):
+        raise ValueError("Spot orders unavailable")
+
+    symbol = str(symbol).strip().upper()
+
+    if not symbol or len(symbol) > 80:
+        raise ValueError("Invalid instrument")
+
+    request = {
+        "operation": "resolve_instrument",
+        "exchange": exchange,
+        "account": account,
+        "symbol": symbol,
+    }
+
+    if chain:
+        request["chain"] = chain
+
+    response = spot_checked_read(desk, request)
+    info = instrument_info(response)
+    data = getattr(response, "data", None)
+
+    if isinstance(data, dict):
+        extra = data.get("instrument")
+        if isinstance(extra, dict):
+            info.update(extra)
+
+        if data.get("candidates"):
+            info["candidates"] = data["candidates"]
+
+    if info.get("candidates"):
+        return info
+
+    if not all(
+        info.get(key)
+        for key in ("symbol", "base", "quote")
+    ):
+        raise ValueError("Incomplete instrument identity")
+
+    if info.get("market_type") not in (None, "", "spot"):
+        raise ValueError("Not a spot instrument")
+
+    return info
+
+
+
+def spot_order_entry(session, selection, info):
+    return (
+        '<h3>Order details</h3>'
+        '<form method="post" action="/spot/order-preview">'
+        + order_hidden_fields({
+            **selection,
+            "csrf": session.csrf,
+            "symbol": str(info["symbol"]),
+        })
+        + '<label>Direction</label>'
+        '<div class="order-directions">'
+        '<label class="order-buy">'
+        '<input type="radio" name="side" '
+        'value="BUY" required> BUY</label>'
+        '<label class="order-sell">'
+        '<input type="radio" name="side" '
+        'value="SELL" required> SELL</label>'
+        '</div>'
+        '<label>Order type</label>'
+        '<p>LIMIT</p>'
+        '<label for="quantity">Quantity ('
+        + esc(str(info["base"]))
+        + ')</label>'
+        '<input id="quantity" name="quantity" '
+        'inputmode="decimal" maxlength="37" required>'
+        '<label for="price">Limit price ('
+        + esc(str(info["quote"]))
+        + ')</label>'
+        '<input id="price" name="price" '
+        'inputmode="decimal" maxlength="37" required>'
+        '<button type="submit">Review order</button>'
+        '</form>'
+    )
+
+
+def spot_order_decimal(value, allow_zero=False):
+    from decimal import Decimal
+
+    if value is None or isinstance(value, bool):
+        raise ValueError("Missing decimal")
+
+    number = Decimal(str(value))
+
+    if not number.is_finite() or number < 0:
+        raise ValueError("Invalid decimal")
+
+    if not allow_zero and number == 0:
+        raise ValueError("Positive decimal required")
+
+    if abs(number.adjusted()) > 100:
+        raise ValueError("Decimal outside bounds")
+
+    return number
+
+
+def spot_order_text(value):
+    return format(value.normalize(), "f")
+
+
+def spot_order_selection(form):
+    return {
+        key: str(form.get(key, ""))
+        for key in ("exchange", "account", "chain")
+    }
+
+
+def spot_order_metadata(info):
+    return {
+        key: str(info.get(key) or "")
+        for key in (
+            "symbol", "native_symbol", "base", "quote",
+            "size_increment", "price_increment",
+            "minimum_size", "minimum_notional",
+            "max_qty", "maximum_size",
+        )
+    }
+
+
+def prepare_spot_order(desk, form):
+    from decimal import Decimal, ROUND_DOWN
+
+    selection = spot_order_selection(form)
+
+    side = str(form.get("side") or "").upper()
+
+    if side not in {"BUY", "SELL"}:
+        raise ValueError("Invalid side")
+
+    quantity = Decimal(
+        positive_order_decimal(form.get("quantity", ""))
+    )
+    price = Decimal(
+        positive_order_decimal(form.get("price", ""))
+    )
+
+    symbol = str(form.get("symbol") or "").strip().upper()
+
+    info = resolve_spot_instrument(
+        desk, selection, symbol
+    )
+
+    if (
+        info.get("candidates")
+        or str(info["symbol"]).upper() != symbol
+    ):
+        raise ValueError("Exact spot pair required")
+
+    caps = set(desk.capabilities(selection["exchange"]))
+
+    request = {
+        "operation": "new_order",
+        "exchange": selection["exchange"],
+        "account": selection["account"],
+        "symbol": str(info["symbol"]),
+        "side": side,
+        "order_type": "LIMIT",
+    }
+
+    if selection["chain"]:
+        request["chain"] = selection["chain"]
+
+    if "preview_order" in caps:
+        preview_request = {
+            **request,
+            "operation": "preview_order",
+            "quantity": spot_order_text(quantity),
+            "price": spot_order_text(price),
+        }
+
+        response = spot_checked_read(
+            desk, preview_request
+        )
+
+        data = getattr(response, "data", None)
+
+        if not isinstance(data, dict):
+            raise ValueError("Missing native preview")
+
+        if str(
+            data.get("validation_status") or ""
+        ).lower() not in {"valid", "ok", "accepted"}:
+            raise ValueError("Native preview rejected")
+
+        preview_info = instrument_info(response)
+
+        if (
+            str(preview_info.get("symbol") or "").upper()
+            != symbol
+        ):
+            raise ValueError("Preview instrument changed")
+
+        normalized_qty = spot_order_decimal(
+            data.get("quantity")
+        )
+        normalized_price = spot_order_decimal(
+            data.get("limit_price")
+        )
+
+        available = spot_order_decimal(
+            data.get("available"), allow_zero=True
+        )
+        required = spot_order_decimal(
+            data.get("required")
+        )
+        notional = spot_order_decimal(
+            data.get("estimated_notional")
+        )
+        minimum = spot_order_decimal(
+            data.get("minimum_notional"),
+            allow_zero=True,
+        )
+
+        required_asset = str(
+            data.get("required_asset") or ""
+        )
+
+        if not required_asset:
+            raise ValueError("Missing required asset")
+
+        if normalized_qty > quantity:
+            raise ValueError("Unexpected quantity increase")
+
+        if (
+            side == "BUY"
+            and normalized_price > price
+        ):
+            raise ValueError("Unexpected buy price increase")
+
+        if (
+            side == "SELL"
+            and normalized_price > price
+        ):
+            raise ValueError("Unexpected price normalization")
+
+        if notional != normalized_qty * normalized_price:
+            raise ValueError("Inconsistent native notional")
+
+        expected = (
+            notional if side == "BUY"
+            else normalized_qty
+        )
+
+        if required != expected:
+            raise ValueError("Inconsistent native requirement")
+
+        quantity = normalized_qty
+        price = normalized_price
+
+    else:
+        if info.get("isSpotTradingAllowed") is False:
+            raise ValueError("Spot trading unavailable")
+
+        if info.get("api_eligible") is False:
+            raise ValueError("API trading unavailable")
+
+        types = info.get("orderTypes")
+
+        if types and "LIMIT" not in {
+            str(value).upper() for value in types
+        }:
+            raise ValueError("Limit orders unavailable")
+
+        size_step = spot_order_decimal(
+            info.get("size_increment")
+            or info.get("size_step")
+        )
+        price_step = spot_order_decimal(
+            info.get("price_increment")
+            or info.get("price_tick")
+        )
+
+        quantity = (
+            (quantity / size_step).to_integral_value(
+                rounding=ROUND_DOWN
+            ) * size_step
+        )
+        price = (
+            (price / price_step).to_integral_value(
+                rounding=ROUND_DOWN
+            ) * price_step
+        )
+
+        if quantity <= 0 or price <= 0:
+            raise ValueError("Order rounds to zero")
+
+        minimum_qty = spot_order_decimal(
+            info.get("minimum_size")
+            or info.get("min_qty")
+            or "0",
+            allow_zero=True,
+        )
+
+        maximum_qty = spot_order_decimal(
+            info.get("maximum_size")
+            or info.get("max_qty")
+            or "0",
+            allow_zero=True,
+        )
+
+        if quantity < minimum_qty:
+            raise ValueError("Below minimum quantity")
+
+        if maximum_qty and quantity > maximum_qty:
+            raise ValueError("Above maximum quantity")
+
+        minimum = spot_order_decimal(
+            info.get("minimum_notional")
+            or info.get("min_notional"),
+            allow_zero=True,
+        )
+
+        notional = quantity * price
+
+        required_asset = str(
+            info["quote"] if side == "BUY"
+            else info["base"]
+        ).upper()
+
+        required = (
+            notional if side == "BUY" else quantity
+        )
+
+        balance_request = {
+            "operation": "balance",
+            "exchange": selection["exchange"],
+            "account": selection["account"],
+        }
+
+        if selection["chain"]:
+            balance_request["chain"] = selection["chain"]
+
+        response = spot_checked_read(
+            desk, balance_request
+        )
+
+        data = getattr(response, "data", None)
+
+        if not isinstance(data, dict):
+            raise ValueError("Missing balance data")
+
+        assets = data.get("assets")
+
+        if not isinstance(assets, list):
+            raise ValueError("Missing available assets")
+
+        matches = [
+            item for item in assets
+            if isinstance(item, dict)
+            and str(item.get("asset") or "").upper()
+                == required_asset
+        ]
+
+        if len(matches) != 1:
+            raise ValueError("Required asset unavailable")
+
+        available = spot_order_decimal(
+            matches[0].get("free"), allow_zero=True
+        )
+
+    if notional < minimum:
+        raise ValueError("Below minimum notional")
+
+    if available < required:
+        raise ValueError("Insufficient available balance")
+
+    request.update({
+        "quantity": spot_order_text(quantity),
+        "price": spot_order_text(price),
+    })
+
+    preview = {
+        "base": str(info["base"]),
+        "quote": str(info["quote"]),
+        "required_asset": required_asset,
+        "required": spot_order_text(required),
+        "available": spot_order_text(available),
+        "estimated_notional": spot_order_text(notional),
+        "minimum_notional": spot_order_text(minimum),
+        "metadata": spot_order_metadata(info),
+    }
+
+    return request, preview
+
+
+def spot_order_review(
+    session, request, preview, confirmation
+):
+    fields = (
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"]),
+        ("Order type", "LIMIT"),
+        ("Quantity", request["quantity"] + " " + preview["base"]),
+        ("Limit price", request["price"] + " " + preview["quote"]),
+        (
+            "Estimated value",
+            preview["estimated_notional"] + " " + preview["quote"],
+        ),
+        (
+            "Required",
+            preview["required"] + " " + preview["required_asset"],
+        ),
+        (
+            "Available",
+            preview["available"] + " " + preview["required_asset"],
+        ),
+        (
+            "Minimum notional",
+            preview["minimum_notional"] + " " + preview["quote"],
+        ),
+    )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Review Spot Order</h2>'
+        + '<dl>'
+        + "".join(
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(str(value)) + '</dd>'
+            for label, value in fields
+        )
+        + '</dl>'
+        '<p class="notice">Confirmation places a real LIMIT order. '
+        'Fees are not included in the estimated value.</p>'
+        '<form method="post" action="/spot/order-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live Order</button>'
+        '</form>'
+        '<form method="post" action="/spot/order-edit">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Edit order</button>'
+        '</form></section>'
+    )
+
+
+def execute_confirmed_spot_order(desk, stored):
+    import uuid
+
+    if stored.get("operation") != "spot_new_order":
+        return "wrong_type", None
+
+    original = stored.get("_web_spot_request")
+    preview = stored.get("_web_spot_preview")
+
+    if not isinstance(original, dict) or not isinstance(preview, dict):
+        return "unavailable", None
+
+    try:
+        current, fresh = prepare_spot_order(
+            desk, original
+        )
+
+        if current != original:
+            return "changed", None
+
+        # Available balance may change, provided it is still sufficient.
+        for key in (
+            "metadata", "base", "quote", "required_asset",
+            "required", "estimated_notional", "minimum_notional",
+        ):
+            if fresh[key] != preview[key]:
+                return "changed", None
+
+    except Exception:
+        return "unavailable", None
+
+    live = {
+        **current,
+        "dry_run": False,
+        "client_order_id": uuid.uuid4().hex,
+    }
+
+    try:
+        response = desk.execute(live)
+    except Exception:
+        return "uncertain", None
+
+    if (
+        getattr(response, "operation", None) != "new_order"
+        or getattr(response, "exchange", None) != live["exchange"]
+        or getattr(response, "account", None) != live["account"]
+    ):
+        return "uncertain", None
+
+    order = getattr(response, "order", None)
+
+    if (
+        getattr(response, "success", False) is not True
+        or order is None
+    ):
+        return "uncertain", order
+
+    try:
+        result_status = str(order.status).lower()
+
+        def normalized_pair(value):
+            return str(value or "").upper().replace("/", "")
+
+        allowed_symbols = {
+            normalized_pair(current["symbol"]),
+            normalized_pair(
+                preview["metadata"].get("native_symbol")
+            ),
+        } - {""}
+
+        if (
+            normalized_pair(order.symbol) not in allowed_symbols
+            or str(order.side).upper() != live["side"]
+            or str(order.order_type).upper() != "LIMIT"
+            or spot_order_decimal(order.submitted_volume)
+                != spot_order_decimal(live["quantity"])
+            or spot_order_decimal(order.submitted_price)
+                != spot_order_decimal(live["price"])
+        ):
+            return "uncertain", order
+
+        if (
+            order.verified is True
+            and order.exchange_order_id is not None
+            and result_status in {
+                "resting", "filled", "new",
+                "partially_filled", "success",
+                "accepted", "open",
+            }
+        ):
+            return "verified", order
+
+    except Exception:
+        return "uncertain", order
+
+    return "unconfirmed", order
+
+
+def spot_order_result(session, stored, outcome, order):
+    request = stored["_web_spot_request"]
+
+    headings = {
+        "verified": "Spot order accepted",
+        "unconfirmed": "Spot order not fully confirmed",
+        "uncertain": "Spot order outcome uncertain",
+        "changed": "Order details changed — review again",
+        "unavailable": "Order validation unavailable — no submission",
+        "wrong_type": "Wrong confirmation type",
+    }
+
+    fields = [
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"]),
+        ("Requested quantity", request["quantity"]),
+        ("Requested price", request["price"]),
+    ]
+
+    if order is not None:
+        fields.extend([
+            ("Submitted quantity", getattr(order, "submitted_volume", None)),
+            ("Submitted price", getattr(order, "submitted_price", None)),
+            ("Order ID", getattr(order, "exchange_order_id", None)),
+            ("Backend status", getattr(order, "status", None)),
+        ])
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(headings[outcome]) + '</h2>'
+        + '<dl>'
+        + "".join(
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(str(value) if value is not None else "—")
+            + '</dd>'
+            for label, value in fields
+        )
+        + '</dl>'
+        '<p class="notice">Check holdings, open orders and fills '
+        'before placing another order. No automatic retry.</p>'
+        + discovery_link(
+            "/spot", "Holdings & Open Orders",
+            **spot_order_selection(request),
+            operation="holdings_orders",
+        )
+        + discovery_link(
+            "/spot", "Back to operations",
+            **spot_order_selection(request),
+        )
+        + '</section>'
+    )
+
+
+
+def spot_ladder_supported(desk, exchange):
+    caps = set(desk.capabilities(exchange) or [])
+    return (
+        spot_order_supported(desk, exchange)
+        and "ladder" in caps
+    )
+
+
+def spot_ladder_selection(session, selection):
+    return spot_instrument_selection(
+        session, selection
+    ).replace(
+        'action="/spot/resolve"',
+        'action="/spot/ladder-resolve"'
+    )
+
+
+def spot_ladder_entry(session, selection, info):
+    from plugins.trade.ladder_math import LADDER_DISTRIBUTIONS
+
+    return (
+        '<h3>Spot Ladder</h3>'
+        '<p>BUY budget is measured in '
+        + esc(str(info["quote"]))
+        + '. SELL quantity is measured in '
+        + esc(str(info["base"]))
+        + '.</p>'
+        '<form method="post" action="/spot/ladder-preview">'
+        + order_hidden_fields({
+            **selection,
+            "csrf": session.csrf,
+            "symbol": str(info["symbol"]),
+        })
+        + '<label>Direction</label>'
+        '<div class="order-directions">'
+        '<label class="order-buy">'
+        '<input type="radio" name="side" '
+        'value="BUY" required> BUY</label>'
+        '<label class="order-sell">'
+        '<input type="radio" name="side" '
+        'value="SELL" required> SELL</label>'
+        '</div>'
+        '<label>Distribution</label>'
+        '<select name="distribution" required>'
+        + "".join(
+            '<option value="' + esc(key) + '">'
+            + esc(label) + '</option>'
+            for key, label in LADDER_DISTRIBUTIONS
+        )
+        + '</select>'
+        '<label>Start price</label>'
+        '<input name="start_price" inputmode="decimal" required>'
+        '<label>End price</label>'
+        '<input name="end_price" inputmode="decimal" required>'
+        '<label>Total BUY budget / SELL quantity</label>'
+        '<input name="total_amount" inputmode="decimal" required>'
+        '<label>Number of orders</label>'
+        '<input name="order_count" inputmode="numeric" '
+        'maxlength="4" required>'
+        '<button type="submit">Review Ladder</button>'
+        '</form>'
+    )
+
+
+def prepare_spot_ladder(desk, form):
+    from decimal import Decimal
+    from plugins.trade.ladder_math import LADDER_DISTRIBUTION_IDS
+
+    selection = spot_order_selection(form)
+    exchange = selection["exchange"]
+
+    if not spot_ladder_supported(desk, exchange):
+        raise ValueError("Spot ladder unavailable")
+
+    side = str(form.get("side") or "").upper()
+
+    if side not in {"BUY", "SELL"}:
+        raise ValueError("Invalid side")
+
+    distribution = str(form.get("distribution") or "")
+
+    if distribution not in LADDER_DISTRIBUTION_IDS:
+        raise ValueError("Invalid distribution")
+
+    raw_count = str(form.get("order_count") or "")
+
+    if (
+        not raw_count.isascii()
+        or not raw_count.isdigit()
+        or len(raw_count) > 4
+    ):
+        raise ValueError("Invalid order count")
+
+    count = int(raw_count)
+
+    if not 1 <= count <= 1000:
+        raise ValueError("Invalid order count")
+
+    start = Decimal(
+        positive_order_decimal(form.get("start_price", ""))
+    )
+    end = Decimal(
+        positive_order_decimal(form.get("end_price", ""))
+    )
+    total = Decimal(
+        positive_order_decimal(form.get("total_amount", ""))
+    )
+
+    symbol = str(form.get("symbol") or "").strip().upper()
+
+    info = resolve_spot_instrument(
+        desk, selection, symbol
+    )
+
+    if (
+        info.get("candidates")
+        or str(info["symbol"]).upper() != symbol
+    ):
+        raise ValueError("Exact spot pair required")
+
+    if (
+        info.get("isSpotTradingAllowed") is False
+        or info.get("api_eligible") is False
+    ):
+        raise ValueError("Spot trading unavailable")
+
+    plan_request = {
+        "exchange": exchange,
+        "account": selection["account"],
+        "side": side,
+        "distribution": distribution,
+        "start_price": start,
+        "end_price": end,
+        "order_count": count,
+        "instrument": info,
+        "total_volume": total if side == "SELL" else None,
+        "total_quote_budget": total if side == "BUY" else None,
+    }
+
+    if selection["chain"]:
+        plan_request["chain"] = selection["chain"]
+
+    response = desk.plan_ladder(plan_request)
+
+    if (
+        getattr(response, "success", False) is not True
+        or getattr(response, "operation", None) != "plan_ladder"
+        or getattr(response, "exchange", None) != exchange
+        or getattr(response, "account", None)
+            != selection["account"]
+    ):
+        raise ValueError("Ladder planner unavailable")
+
+    data = getattr(response, "data", None)
+
+    if not isinstance(data, dict):
+        raise ValueError("Missing ladder plan")
+
+    plan = data.get("plan")
+
+    if not isinstance(plan, dict) or plan.get("_error"):
+        raise ValueError("Invalid ladder plan")
+
+    if plan.get("distribution") != distribution:
+        raise ValueError("Unexpected ladder distribution")
+
+    raw_children = plan.get("children")
+
+    if (
+        not isinstance(raw_children, list)
+        or len(raw_children) != count
+    ):
+        raise ValueError("Unexpected ladder child count")
+
+    children = []
+    total_size = Decimal("0")
+    total_notional = Decimal("0")
+
+    low, high = sorted((start, end))
+    previous = None
+
+    for child in raw_children:
+        if not isinstance(child, dict):
+            raise ValueError("Invalid ladder child")
+
+        quantity = spot_order_decimal(child.get("size"))
+        price = spot_order_decimal(child.get("price"))
+
+        if not low <= price <= high:
+            raise ValueError("Child outside price range")
+
+        if previous is not None:
+            if start <= end and price < previous:
+                raise ValueError("Unexpected price sequence")
+
+            if start > end and price > previous:
+                raise ValueError("Unexpected price sequence")
+
+        previous = price
+
+        children.append({
+            "size": spot_order_text(quantity),
+            "price": spot_order_text(price),
+        })
+
+        total_size += quantity
+        total_notional += quantity * price
+
+    if spot_order_decimal(plan.get("total_size")) != total_size:
+        raise ValueError("Inconsistent ladder quantity")
+
+    if spot_order_decimal(
+        plan.get("total_notional")
+    ) != total_notional:
+        raise ValueError("Inconsistent ladder notional")
+
+    required = (
+        total_notional if side == "BUY" else total_size
+    )
+
+    if required > total:
+        raise ValueError("Ladder exceeds requested amount")
+
+    asset = str(
+        info["quote"] if side == "BUY" else info["base"]
+    ).upper()
+
+    balance_request = {
+        "operation": "balance",
+        "exchange": exchange,
+        "account": selection["account"],
+    }
+
+    if selection["chain"]:
+        balance_request["chain"] = selection["chain"]
+
+    balance = spot_checked_read(desk, balance_request)
+
+    balance_data = getattr(balance, "data", None)
+
+    if not isinstance(balance_data, dict):
+        raise ValueError("Missing balance")
+
+    assets = balance_data.get("assets")
+
+    if not isinstance(assets, list):
+        raise ValueError("Missing assets")
+
+    matches = [
+        row for row in assets
+        if isinstance(row, dict)
+        and str(row.get("asset") or "").upper() == asset
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Required asset unavailable")
+
+    available = spot_order_decimal(
+        matches[0].get("free"), allow_zero=True
+    )
+
+    if available < required:
+        raise ValueError("Insufficient available balance")
+
+    request = {
+        **selection,
+        "operation": "spot_ladder",
+        "symbol": str(info["symbol"]),
+        "side": side,
+        "distribution": distribution,
+        "start_price": spot_order_text(start),
+        "end_price": spot_order_text(end),
+        "total_amount": spot_order_text(total),
+        "order_count": str(count),
+    }
+
+    preview = {
+        "instrument": info,
+        "children": children,
+        "base": str(info["base"]),
+        "quote": str(info["quote"]),
+        "required_asset": asset,
+        "required": spot_order_text(required),
+        "available": spot_order_text(available),
+        "unused_amount": spot_order_text(total - required),
+        "total_size": spot_order_text(total_size),
+        "total_notional": spot_order_text(total_notional),
+        "vwap": spot_order_text(total_notional / total_size),
+    }
+
+    return request, preview
+
+
+def spot_ladder_chart(request, preview):
+    from decimal import Decimal
+
+    children = preview["children"]
+    sizes = [Decimal(child["size"]) for child in children]
+    largest = max(sizes)
+
+    width = 560
+    step = width / len(children)
+
+    color = (
+        "#2563eb" if request["side"] == "BUY"
+        else "#dc2626"
+    )
+
+    bars = []
+
+    for index, size in enumerate(sizes):
+        height = float(size / largest) * 130
+
+        bars.append(
+            '<rect x="' + str(round(20 + index * step, 3))
+            + '" y="' + str(round(145 - height, 3))
+            + '" width="' + str(round(step * 0.82, 3))
+            + '" height="' + str(round(height, 3))
+            + '" fill="' + color + '"/>'
+        )
+
+    return (
+        '<svg viewBox="0 0 600 185" width="100%" '
+        'role="img" aria-label="Ladder quantity distribution">'
+        + "".join(bars)
+        + '<line x1="20" y1="145" x2="580" y2="145" '
+        'stroke="currentColor"/>'
+        '<text x="20" y="165" font-size="11" '
+        'fill="currentColor">'
+        + esc(children[0]["price"])
+        + '</text>'
+        '<text x="580" y="165" text-anchor="end" '
+        'font-size="11" fill="currentColor">'
+        + esc(children[-1]["price"])
+        + '</text></svg>'
+    )
+
+
+
+def spot_ladder_confirmation_form(session, confirmation):
+    if not confirmation:
+        return '<button disabled>Confirm Live Ladder</button>'
+
+    return (
+        '<form method="post" action="/spot/ladder-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live Ladder</button>'
+        '</form>'
+    )
+
+
+def execute_confirmed_spot_ladder(desk, stored):
+    import uuid
+
+    if stored.get("operation") != "spot_ladder":
+        return "wrong_type", None, None
+
+    original = stored.get("_web_spot_ladder_request")
+    preview = stored.get("_web_spot_ladder_preview")
+
+    if not isinstance(original, dict) or not isinstance(preview, dict):
+        return "unavailable", None, None
+
+    try:
+        current, fresh = prepare_spot_ladder(
+            desk, original
+        )
+
+        if current != original:
+            return "changed", None, None
+
+        old_plan = {
+            key: value
+            for key, value in preview.items()
+            if key != "available"
+        }
+
+        new_plan = {
+            key: value
+            for key, value in fresh.items()
+            if key != "available"
+        }
+
+        if old_plan != new_plan:
+            return "changed", None, None
+
+        execution_id = uuid.uuid4().hex[:24]
+
+        children = []
+
+        for index, child in enumerate(fresh["children"]):
+            children.append({
+                "instrument": fresh["instrument"],
+                "symbol": current["symbol"],
+                "side": current["side"],
+                "quantity": child["size"],
+                "price": child["price"],
+                "client_order_id": (
+                    f"ws_{execution_id}_{index:03d}"
+                ),
+            })
+
+        if len(children) != int(current["order_count"]):
+            return "changed", None, None
+
+        if len({
+            child["client_order_id"] for child in children
+        }) != len(children):
+            return "unavailable", None, None
+
+        live = {
+            "operation": "ladder",
+            "exchange": current["exchange"],
+            "account": current["account"],
+            "distribution": current["distribution"],
+            "children": children,
+            "execution_id": execution_id,
+            "dry_run": False,
+        }
+
+        if current.get("chain"):
+            live["chain"] = current["chain"]
+
+    except Exception:
+        return "unavailable", None, None
+
+    # Exactly one backend invocation.
+    # Never retry an uncertain submission.
+
+    try:
+        response = desk.execute(live)
+    except Exception:
+        return "uncertain", None, execution_id
+
+    if (
+        getattr(response, "operation", None) != "ladder"
+        or getattr(response, "exchange", None) != live["exchange"]
+        or getattr(response, "account", None) != live["account"]
+    ):
+        return "uncertain", None, execution_id
+
+    result = getattr(response, "ladder", None)
+
+    if result is None:
+        return "uncertain", None, execution_id
+
+    try:
+        expected = len(children)
+
+        requested = result.requested_order_count
+        submitted = result.submitted_order_count
+
+        if (
+            type(requested) is not int
+            or type(submitted) is not int
+            or requested != expected
+            or not 0 <= submitted <= expected
+        ):
+            return "uncertain", result, execution_id
+
+        def pair(value):
+            return str(value or "").upper().replace("/", "")
+
+        allowed_symbols = {
+            pair(current["symbol"]),
+            pair(fresh["instrument"].get("native_symbol")),
+            pair(fresh["instrument"].get("display_symbol")),
+        } - {""}
+
+        if (
+            pair(result.symbol) not in allowed_symbols
+            or str(result.side).upper() != current["side"]
+            or result.distribution != current["distribution"]
+        ):
+            return "uncertain", result, execution_id
+
+        counts = {}
+
+        for key in (
+            "accepted_child_count",
+            "rejected_child_count",
+            "uncertain_child_count",
+            "not_attempted_child_count",
+            "omitted_order_count",
+        ):
+            value = getattr(result, key, None)
+
+            if value is not None:
+                if (
+                    type(value) is not int
+                    or not 0 <= value <= expected
+                ):
+                    return "uncertain", result, execution_id
+
+            counts[key] = value
+
+        accepted = counts["accepted_child_count"]
+
+        if accepted is not None and accepted > submitted:
+            return "uncertain", result, execution_id
+
+        status = str(result.status).lower()
+
+        if status in {
+            "dry_run", "preview", "built", "simulated"
+        }:
+            return "uncertain", result, execution_id
+
+        if counts["uncertain_child_count"]:
+            return "uncertain", result, execution_id
+
+        if (
+            result.partial is True
+            or submitted < expected
+            or counts["rejected_child_count"]
+            or counts["not_attempted_child_count"]
+            or counts["omitted_order_count"]
+            or getattr(result, "rate_limited", False)
+            or (
+                accepted is not None
+                and accepted < expected
+            )
+        ):
+            return "partial", result, execution_id
+
+        if (
+            getattr(response, "success", False) is True
+            and result.verified is True
+            and submitted == expected
+            and accepted == expected
+            and status in {
+                "success", "submitted", "verified",
+                "complete", "completed", "accepted",
+            }
+        ):
+            return "verified", result, execution_id
+
+    except Exception:
+        return "uncertain", result, execution_id
+
+    return "unconfirmed", result, execution_id
+
+
+def spot_ladder_result(
+    session, stored, outcome, result, execution_id
+):
+    request = stored["_web_spot_ladder_request"]
+    preview = stored["_web_spot_ladder_preview"]
+
+    headings = {
+        "verified": "Spot ladder accepted",
+        "partial": "Spot ladder incomplete",
+        "unconfirmed": "Spot ladder not fully confirmed",
+        "uncertain": "Spot ladder outcome uncertain",
+        "changed": "Ladder changed — review again",
+        "unavailable": "Ladder validation unavailable — no submission",
+        "wrong_type": "Wrong confirmation type",
+    }
+
+    fields = [
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"]),
+        ("Distribution", request["distribution"]),
+        ("Requested orders", request["order_count"]),
+        (
+            "Planned quantity",
+            preview["total_size"] + " " + preview["base"],
+        ),
+        (
+            "Planned notional",
+            preview["total_notional"] + " " + preview["quote"],
+        ),
+        ("Execution ID", execution_id),
+    ]
+
+    if result is not None:
+        for label, key in (
+            ("Submitted orders", "submitted_order_count"),
+            ("Accepted orders", "accepted_child_count"),
+            ("Rejected orders", "rejected_child_count"),
+            ("Uncertain orders", "uncertain_child_count"),
+            ("Not attempted", "not_attempted_child_count"),
+            ("Omitted orders", "omitted_order_count"),
+            ("Submitted quantity", "submitted_volume"),
+            ("Backend status", "status"),
+            ("Rate limited", "rate_limited"),
+        ):
+            fields.append((
+                label, getattr(result, key, None)
+            ))
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(headings[outcome]) + '</h2>'
+        + '<dl>'
+        + "".join(
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(
+                str(value) if value is not None else "—"
+            ) + '</dd>'
+            for label, value in fields
+        )
+        + '</dl>'
+        '<p class="notice">Check exchange orders and fills '
+        'before submitting another ladder. '
+        'No automatic retry or replacement orders.</p>'
+        + discovery_link(
+            "/spot", "Holdings & Open Orders",
+            **spot_order_selection(request),
+            operation="holdings_orders",
+        )
+        + discovery_link(
+            "/spot", "Back to operations",
+            **spot_order_selection(request),
+        )
+        + '</section>'
+    )
+
+
+def spot_ladder_review(session, request, preview, confirmation=None):
+    from plugins.trade.ladder_math import ladder_distribution_label
+
+    asset = preview["required_asset"]
+
+    fields = (
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"]),
+        ("Distribution", ladder_distribution_label(
+            request["distribution"]
+        )),
+        ("Orders", request["order_count"]),
+        ("Requested amount", request["total_amount"] + " " + asset),
+        ("Required amount", preview["required"] + " " + asset),
+        ("Available amount", preview["available"] + " " + asset),
+        ("Unused amount", preview["unused_amount"] + " " + asset),
+        ("Total quantity", preview["total_size"] + " " + preview["base"]),
+        ("Total notional", preview["total_notional"] + " " + preview["quote"]),
+        ("VWAP", preview["vwap"] + " " + preview["quote"]),
+    )
+
+    rows = [
+        (index, child["price"], child["size"])
+        for index, child in enumerate(
+            preview["children"], start=1
+        )
+    ]
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Review Spot Ladder</h2><dl>'
+        + "".join(
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(str(value)) + '</dd>'
+            for label, value in fields
+        )
+        + '</dl>'
+        + spot_ladder_chart(request, preview)
+        + '<details><summary>View individual orders</summary>'
+        + spot_table(
+            ("Order", "Limit price", "Quantity"), rows
+        )
+        + '</details>'
+        '<p class="notice">Estimated plan. Fees excluded. '
+        'Confirmation submits real LIMIT orders.</p>'
+        + spot_ladder_confirmation_form(session, confirmation)
+        + discovery_link(
+            "/spot", "Edit ladder",
+            **spot_order_selection(request),
+            operation="ladder",
+        )
+        + '</section>'
+    )
+
+
+def spot_instrument_page(session, desk, selection, symbol, flow="new_order"):
+    info = resolve_spot_instrument(
+        desk, selection, symbol
+    )
+
+    content = (
+        '<section class="panel">'
+        + header(session)
+        + ('<h2>Trade Spot — Ladder</h2>' if flow == "ladder" else '<h2>Trade Spot — New Order</h2>')
+        + '<p>Exchange: '
+        + esc(selection["exchange"])
+        + ' / '
+        + esc(selection["account"])
+        + '</p>'
+        + discovery_link(
+            "/spot", "Back to operations", **selection
+        )
+    )
+
+    candidates = info.get("candidates")
+
+    if candidates:
+        content += '<h3>Select exact trading pair</h3>'
+
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                pair = str(
+                    candidate.get("symbol")
+                    or candidate.get("display_symbol")
+                    or ""
+                )
+            elif isinstance(candidate, str):
+                pair = candidate
+            else:
+                continue
+
+            if not pair or len(pair) > 80:
+                continue
+
+            content += (
+                (
+                    '<form method="post" action="/spot/ladder-resolve">'
+                    if flow == "ladder"
+                    else '<form method="post" action="/spot/resolve">'
+                )
+                + order_hidden_fields({
+                    **selection,
+                    "csrf": session.csrf,
+                    "symbol": pair,
+                })
+                + '<button type="submit">'
+                + esc(pair)
+                + '</button></form>'
+            )
+
+        return page(content + '</section>')
+
+    price = None
+
+    if "market_price" in desk.capabilities(
+        selection["exchange"]
+    ):
+        try:
+            request = {
+                "operation": "market_price",
+                "exchange": selection["exchange"],
+                "account": selection["account"],
+                "symbol": info["symbol"],
+            }
+
+            if selection.get("chain"):
+                request["chain"] = selection["chain"]
+
+            response = spot_checked_read(desk, request)
+            market = getattr(response, "market_price", None)
+
+            if market is not None:
+                price = (
+                    getattr(market, "price", None)
+                    or getattr(market, "mark_price", None)
+                )
+
+            if not price and isinstance(
+                getattr(response, "data", None), dict
+            ):
+                price = response.data.get("price")
+
+        except Exception:
+            price = None
+
+    content += '<h3>' + esc(info["symbol"]) + '</h3>'
+
+    fields = [
+        ("Base asset", info["base"]),
+        ("Quote currency", info["quote"]),
+        ("Market price", price),
+        ("Quantity increment", info.get("size_increment")),
+        ("Price increment", info.get("price_increment")),
+        ("Minimum quantity", info.get("minimum_size")),
+        ("Minimum notional", info.get("minimum_notional")),
+    ]
+
+    content += '<dl>'
+
+    for label, value in fields:
+        content += (
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(
+                str(value) if value is not None else "Unavailable"
+            ) + '</dd>'
+        )
+
+    content += (
+        '</dl>'
+        + (
+            spot_ladder_entry(session, selection, info)
+            if flow == "ladder"
+            else spot_order_entry(session, selection, info)
+        )
+        + (
+            spot_ladder_selection(session, selection)
+            if flow == "ladder"
+            else spot_instrument_selection(session, selection)
+        )
+        + '</section>'
+    )
+
+    return page(content)
+
+
+
+def spot_cancel_supported(desk, exchange):
+    caps = set(desk.capabilities(exchange) or [])
+
+    return (
+        "cancel_orders" in caps
+        and bool({"orders", "open_orders"} & caps)
+    )
+
+
+def spot_cancel_snapshot(desk, selection):
+    exchange = selection["exchange"]
+    account = selection["account"]
+    chain = selection.get("chain", "")
+
+    if exchange not in desk.list_exchanges():
+        raise ValueError("Unknown exchange")
+
+    if (account, chain) not in {
+        (entry[0], entry[1])
+        for entry in account_options(
+            desk.list_accounts(exchange)
+        )
+    }:
+        raise ValueError("Unknown account")
+
+    if not spot_cancel_supported(desk, exchange):
+        raise ValueError("Cancellation unavailable")
+
+    caps = set(desk.capabilities(exchange) or [])
+
+    operation = (
+        "orders" if "orders" in caps
+        else "open_orders"
+    )
+
+    request = {
+        "operation": operation,
+        "exchange": exchange,
+        "account": account,
+    }
+
+    if chain:
+        request["chain"] = chain
+
+    response = spot_checked_read(desk, request)
+
+    groups = getattr(response, "order_groups", None)
+    count = getattr(response, "open_order_count", None)
+
+    if not isinstance(groups, (list, tuple)):
+        raise ValueError("Order groups unavailable")
+
+    snapshot = {}
+
+    for group in groups:
+        symbol = str(
+            getattr(group, "symbol", "") or ""
+        ).strip().upper()
+
+        side = str(
+            getattr(group, "side", "") or ""
+        ).strip().upper()
+
+        if side not in {"BUY", "SELL"} or not symbol:
+            raise ValueError("Invalid order group")
+
+        size = getattr(group, "count", None)
+
+        if type(size) is not int or size <= 0:
+            raise ValueError("Invalid order count")
+
+        key = (symbol, side)
+
+        if key in snapshot:
+            raise ValueError("Ambiguous order group")
+
+        raw_ids = getattr(group, "order_ids", None)
+
+        ids = ()
+
+        if raw_ids:
+            if not isinstance(raw_ids, (list, tuple)):
+                raise ValueError("Invalid order IDs")
+
+            ids = tuple(
+                sorted(str(value) for value in raw_ids)
+            )
+
+            if (
+                len(ids) != size
+                or len(set(ids)) != size
+                or any(not value for value in ids)
+            ):
+                raise ValueError("Incomplete order IDs")
+
+        snapshot[key] = {
+            "symbol": symbol,
+            "side": side,
+            "count": size,
+            "order_ids": ids,
+            "total_size": spot_quantity(
+                getattr(group, "total_size", None)
+            ),
+            "vwap": spot_quantity(
+                getattr(group, "vwap", None)
+            ),
+            "min_price": spot_quantity(
+                getattr(group, "min_price", None)
+            ),
+            "max_price": spot_quantity(
+                getattr(group, "max_price", None)
+            ),
+        }
+
+    grouped_count = sum(
+        item["count"] for item in snapshot.values()
+    )
+
+    if count is not None:
+        if type(count) is not int or count != grouped_count:
+            raise ValueError("Incomplete cancellation snapshot")
+
+    return snapshot
+
+
+def prepare_spot_cancellation(desk, form):
+    selection = spot_order_selection(form)
+
+    symbol = str(
+        form.get("symbol") or ""
+    ).strip().upper()
+
+    side = str(
+        form.get("side") or ""
+    ).strip().upper()
+
+    if (
+        not symbol
+        or len(symbol) > 80
+        or side not in {"BUY", "SELL"}
+    ):
+        raise ValueError("Invalid cancellation scope")
+
+    snapshot = spot_cancel_snapshot(desk, selection)
+
+    group = snapshot.get((symbol, side))
+
+    if group is None:
+        raise ValueError("No matching open orders")
+
+    return {
+        **selection,
+        "operation": "spot_cancel_orders",
+        "symbol": symbol,
+        "side": side,
+        "_web_spot_cancel_snapshot": group,
+    }
+
+
+def spot_cancellation_scope_unchanged(desk, stored):
+    if stored.get("operation") != "spot_cancel_orders":
+        return False
+
+    try:
+        fresh = prepare_spot_cancellation(desk, stored)
+    except Exception:
+        return False
+
+    return fresh == stored
+
+
+
+def spot_cancel_exact_ids(group):
+    ids = group.get("order_ids")
+
+    if not isinstance(ids, (tuple, list)):
+        raise ValueError("Exact order IDs unavailable")
+
+    if (
+        not ids
+        or len(ids) != group["count"]
+        or len(set(ids)) != len(ids)
+        or any(
+            not isinstance(value, str)
+            or not value.strip()
+            or value.strip() != value
+            or value.lower() in {"none", "null"}
+            for value in ids
+        )
+    ):
+        raise ValueError("Invalid exact order IDs")
+
+    return tuple(ids)
+
+
+def spot_cancel_selection_page(session, desk, selection):
+    snapshot = spot_cancel_snapshot(desk, selection)
+
+    content = (
+        '<h2>Cancel Spot Orders</h2>'
+        '<p>Select an instrument and side.</p>'
+    )
+
+    if not snapshot:
+        return content + '<p>No open orders.</p>'
+
+    for key in sorted(snapshot):
+        group = snapshot[key]
+
+        symbol = group["symbol"]
+        side = group["side"]
+
+        marker = "🔵" if side == "BUY" else "🔴"
+
+        content += (
+            '<section class="panel">'
+            '<h3>' + marker + ' '
+            + esc(symbol) + ' ' + esc(side)
+            + '</h3>'
+            '<p>' + str(group["count"])
+            + ' orders · quantity '
+            + esc(group["total_size"])
+            + '</p>'
+            '<p>VWAP ' + esc(group["vwap"])
+            + ' · range '
+            + esc(group["min_price"])
+            + '–' + esc(group["max_price"])
+            + '</p>'
+        )
+
+        try:
+            spot_cancel_exact_ids(group)
+        except ValueError:
+            content += (
+                '<p class="notice">Exact order IDs unavailable. '
+                'Cancellation disabled.</p>'
+                '</section>'
+            )
+            continue
+
+        content += (
+            '<form method="post" action="/spot/cancel-preview">'
+            + order_hidden_fields({
+                **selection,
+                "csrf": session.csrf,
+                "symbol": symbol,
+                "side": side,
+            })
+            + '<button type="submit">Review cancellation</button>'
+            '</form></section>'
+        )
+
+    return content
+
+
+def spot_cancel_review(session, stored, confirmation):
+    group = stored["_web_spot_cancel_snapshot"]
+
+    ids = spot_cancel_exact_ids(group)
+
+    fields = (
+        ("Exchange", stored["exchange"]),
+        ("Account", stored["account"]),
+        ("Instrument", stored["symbol"]),
+        ("Side", stored["side"]),
+        ("Targeted orders", str(group["count"])),
+        ("Total quantity", group["total_size"]),
+        ("VWAP", group["vwap"]),
+        ("Minimum price", group["min_price"]),
+        ("Maximum price", group["max_price"]),
+    )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Review Spot Cancellation</h2><dl>'
+        + "".join(
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(str(value)) + '</dd>'
+            for label, value in fields
+        )
+        + '</dl>'
+        '<details><summary>Targeted order IDs</summary>'
+        + spot_table(
+            ("Order ID",),
+            [(value,) for value in ids],
+        )
+        + '</details>'
+        '<p class="notice">Only the reviewed order IDs '
+        'will be submitted for cancellation. '
+        'Opposite-side orders and other instruments '
+        'are not targeted.</p>'
+        '<form method="post" action="/spot/cancel-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live Cancellation</button>'
+        '</form>'
+        + discovery_link(
+            "/spot", "Back to cancellation",
+            **spot_order_selection(stored),
+            operation="cancel_orders",
+        )
+        + '</section>'
+    )
+
+
+def execute_confirmed_spot_cancellation(desk, stored):
+    if stored.get("operation") != "spot_cancel_orders":
+        return "wrong_type", None, None
+
+    try:
+        target = stored["_web_spot_cancel_snapshot"]
+        ids = spot_cancel_exact_ids(target)
+
+        selection = spot_order_selection(stored)
+
+        before = spot_cancel_snapshot(desk, selection)
+
+        key = (stored["symbol"], stored["side"])
+
+        if before.get(key) != target:
+            return "changed", None, None
+
+        # Require exact IDs for every group so the
+        # post-cancellation check can detect collateral changes.
+        for group in before.values():
+            spot_cancel_exact_ids(group)
+
+        # An ID must not appear in both sides of the
+        # same instrument.
+        for other_key, group in before.items():
+            if (
+                other_key != key
+                and other_key[0] == key[0]
+                and set(ids).intersection(group["order_ids"])
+            ):
+                return "unavailable", None, None
+
+        live = {
+            "operation": "cancel_orders",
+            "exchange": stored["exchange"],
+            "account": stored["account"],
+            "symbol": stored["symbol"],
+            "side": stored["side"],
+            "order_ids": list(ids),
+            "dry_run": False,
+        }
+
+        if stored.get("chain"):
+            live["chain"] = stored["chain"]
+
+    except Exception:
+        return "unavailable", None, None
+
+    response = None
+    result = None
+
+    try:
+        response = desk.execute(live)
+    except Exception:
+        pass
+
+    identity_valid = (
+        response is not None
+        and getattr(response, "operation", None)
+            == "cancel_orders"
+        and getattr(response, "exchange", None)
+            == live["exchange"]
+        and getattr(response, "account", None)
+            == live["account"]
+    )
+
+    if identity_valid:
+        result = getattr(response, "cancel_group", None)
+
+    # Always attempt a fresh read, including after
+    # submission errors. Never retry the write.
+    try:
+        after = spot_cancel_snapshot(desk, selection)
+
+        for group in after.values():
+            spot_cancel_exact_ids(group)
+
+        remaining = set()
+
+        for other_key, group in after.items():
+            if other_key[0] == key[0]:
+                remaining.update(
+                    set(ids).intersection(group["order_ids"])
+                )
+
+        protected_before = {
+            (other_key, oid)
+            for other_key, group in before.items()
+            if other_key != key
+            for oid in group["order_ids"]
+        }
+
+        protected_after = {
+            (other_key, oid)
+            for other_key, group in after.items()
+            if other_key != key
+            for oid in group["order_ids"]
+        }
+
+        missing_protected = (
+            protected_before - protected_after
+        )
+
+        verification = {
+            "targeted": len(ids),
+            "remaining": len(remaining),
+            "absent": len(ids) - len(remaining),
+            "other_orders_missing": len(missing_protected),
+        }
+
+    except Exception:
+        return "uncertain", result, None
+
+    if missing_protected:
+        return "scope_warning", result, verification
+
+    if remaining:
+        return "incomplete", result, verification
+
+    # Absence is not proof of cancellation: an order
+    # may have filled independently.
+    if not identity_valid or result is None:
+        return "absent_unconfirmed", result, verification
+
+    try:
+        result_symbol = str(
+            result.symbol or ""
+        ).upper().replace("/", "")
+
+        requested_symbol = str(
+            live["symbol"]
+        ).upper().replace("/", "")
+
+        if (
+            result_symbol != requested_symbol
+            or str(result.side).upper() != live["side"]
+        ):
+            return "absent_unconfirmed", result, verification
+
+        if (
+            getattr(response, "success", False) is True
+            and result.verified is True
+            and result.partial is False
+            and result.targeted_order_count == len(ids)
+            and result.cancelled_order_count == len(ids)
+            and result.confirmed_absent_count == len(ids)
+            and result.remaining_target_count == 0
+            and str(result.status).lower() in {
+                "success", "verified", "complete", "completed"
+            }
+        ):
+            return "verified", result, verification
+
+    except Exception:
+        pass
+
+    return "absent_unconfirmed", result, verification
+
+
+def spot_cancel_result(
+    session, stored, outcome, result, verification
+):
+    group = stored["_web_spot_cancel_snapshot"]
+
+    headings = {
+        "verified": "Spot cancellation verified",
+        "changed": "Cancellation scope changed — review again",
+        "unavailable": "Cancellation unavailable — no submission",
+        "wrong_type": "Wrong confirmation type",
+        "uncertain": "Spot cancellation outcome uncertain",
+        "incomplete": "Some targeted orders remain open",
+        "absent_unconfirmed": "Targeted orders absent — cancellation unconfirmed",
+        "scope_warning": "Other orders changed — check exchange state",
+    }
+
+    fields = [
+        ("Exchange", stored["exchange"]),
+        ("Account", stored["account"]),
+        ("Instrument", stored["symbol"]),
+        ("Side", stored["side"]),
+        ("Targeted orders", group["count"]),
+    ]
+
+    if result is not None:
+        fields.extend([
+            (
+                "Backend cancelled count",
+                getattr(result, "cancelled_order_count", None),
+            ),
+            (
+                "Backend status",
+                getattr(result, "status", None),
+            ),
+        ])
+
+    if verification is not None:
+        fields.extend([
+            (
+                "Targeted orders absent",
+                verification["absent"],
+            ),
+            (
+                "Targeted orders still open",
+                verification["remaining"],
+            ),
+            (
+                "Other previously open orders now absent",
+                verification["other_orders_missing"],
+            ),
+        ])
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(headings[outcome]) + '</h2>'
+        + '<dl>'
+        + "".join(
+            '<dt>' + esc(label) + '</dt>'
+            '<dd>' + esc(
+                str(value) if value is not None else "—"
+            ) + '</dd>'
+            for label, value in fields
+        )
+        + '</dl>'
+        '<p class="notice">Orders may also disappear '
+        'because of fills or independent exchange activity. '
+        'Check order history before repeating cancellation. '
+        'No automatic retry.</p>'
+        + discovery_link(
+            "/spot", "Holdings & Open Orders",
+            **spot_order_selection(stored),
+            operation="holdings_orders",
+        )
+        + discovery_link(
+            "/spot", "Back to operations",
+            **spot_order_selection(stored),
+        )
+        + '</section>'
+    )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -3424,9 +5950,13 @@ def discovery_page(session, path, desk, query):
 
         if (
             (operation and not account)
-            or (operation and path != "/futures")
-            or (operation and operation not in
-                {*(tuple(FUTURES_READ_OPERATIONS.values()) + tuple(FUTURES_MANAGEMENT_OPERATIONS.values()) + ('new_order',)), "new_order", "ladder"})
+            or (
+                operation
+                and path == "/spot"
+                and operation not in {*SPOT_READ_OPERATIONS.values(), "new_order", "ladder", "cancel_orders"}
+            )
+            or (operation and (path == "/futures" and (operation not in
+                {*(tuple(FUTURES_READ_OPERATIONS.values()) + tuple(FUTURES_MANAGEMENT_OPERATIONS.values()) + ('new_order',)), "new_order", "ladder"})))
             or (account and not exchange)
             or (chain and not account)
             or any(not v[0] for v in params.values()
@@ -3521,6 +6051,114 @@ def discovery_page(session, path, desk, query):
             for label, action in FUTURES_MANAGEMENT_OPERATIONS.items()
             if label in operations
         })
+
+
+    if path == "/spot":
+        if (
+            "Cancel Orders" in operations
+            and spot_cancel_supported(desk, exchange)
+        ):
+            enabled_reads["Cancel Orders"] = "cancel_orders"
+
+        if operation == "cancel_orders":
+            if "Cancel Orders" not in enabled_reads:
+                return render(
+                    '<p class="error">Operation unavailable.</p>',
+                    404,
+                )
+
+            try:
+                content = spot_cancel_selection_page(
+                    session, desk, selection
+                )
+            except Exception:
+                return render(
+                    "<h2>Cancellation scope unavailable</h2>",
+                    502,
+                )
+
+            return render(
+                navigation
+                + discovery_link(
+                    path, "Back to operations", **selection
+                )
+                + content
+            )
+
+        if (
+            "Ladder" in operations
+            and spot_ladder_supported(desk, exchange)
+        ):
+            enabled_reads["Ladder"] = "ladder"
+
+        if operation == "ladder":
+            if "Ladder" not in enabled_reads:
+                return render(
+                    '<p class="error">Operation unavailable.</p>',
+                    404,
+                )
+
+            return render(
+                navigation
+                + discovery_link(
+                    path, "Back to operations", **selection
+                )
+                + spot_ladder_selection(session, selection)
+            )
+
+        if (
+            "New Order" in operations
+            and spot_order_supported(desk, exchange)
+        ):
+            enabled_reads["New Order"] = "new_order"
+
+        if operation == "new_order":
+            if "New Order" not in enabled_reads:
+                return render(
+                    '<p class="error">Operation unavailable.</p>',
+                    404,
+                )
+
+            return render(
+                navigation
+                + '<p>Account: ' + esc(account) + '</p>'
+                + discovery_link(
+                    path, "Back to operations", **selection
+                )
+                + spot_instrument_selection(session, selection)
+            )
+
+        enabled_reads.update({
+            label: action
+            for label, action in SPOT_READ_OPERATIONS.items()
+            if label in operations
+        })
+
+        if operation:
+            if operation not in enabled_reads.values():
+                return render(
+                    '<p class="error">Operation unavailable.</p>',
+                    404,
+                )
+
+            status, content = spot_read_page(
+                desk, exchange, account, chain, operation
+            )
+
+            return render(
+                navigation
+                + '<p>Account: '
+                + esc(accounts[(account, chain)]) + '</p>'
+                + discovery_link(
+                    path, "Back to operations", **selection
+                )
+                + content
+                + discovery_link(
+                    path, "Refresh",
+                    **selection, operation=operation
+                ),
+                status,
+            )
 
     if operation in {"new_order", "ladder"}:
         label = "Ladder" if operation == "ladder" else "New Order"
@@ -3644,8 +6282,8 @@ def discovery_page(session, path, desk, query):
             '<p class="notice">Balance and positions are read-only. '
             'Trading actions require explicit confirmation.</p>'
             if path == "/futures" else
-            '<p class="notice">Discovery is available. '
-            'Trading operations are not yet available.</p>'
+            '<p class="notice">Spot balance, holdings and open orders are read-only. '
+            'Trading actions require explicit confirmation.</p>'
         )
     )
 
@@ -3864,6 +6502,15 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         if path not in {
             "/login", "/logout", "/futures/resolve",
+            "/spot/resolve",
+            "/spot/ladder-resolve",
+            "/spot/ladder-preview",
+            "/spot/ladder-confirm",
+            "/spot/cancel-preview",
+            "/spot/cancel-confirm",
+            "/spot/order-preview",
+            "/spot/order-confirm",
+            "/spot/order-edit",
             "/futures/ladder-resolve",
             "/futures/ladder-preview",
             "/futures/ladder-confirm",
@@ -3882,6 +6529,497 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         token = self._token()
         csrf = form.get("csrf", "")
+
+        if path in {
+            "/spot/order-preview",
+            "/spot/order-confirm",
+            "/spot/order-edit",
+        }:
+            auth = self.server.auth
+
+            if path in {
+                "/spot/order-confirm", "/spot/order-edit"
+            }:
+                if set(form) != {"csrf", "confirmation"}:
+                    self._respond(
+                        400, page("<h2>Invalid confirmation</h2>")
+                    )
+                    return
+
+                status, session, stored = consume_order_preview(
+                    auth, token, csrf, form["confirmation"]
+                )
+
+                if status != 200:
+                    self._respond(
+                        status,
+                        page("<h2>Confirmation unavailable</h2>")
+                    )
+                    return
+
+                if stored.get("operation") != "spot_new_order":
+                    self._respond(
+                        409, page("<h2>Wrong confirmation type</h2>")
+                    )
+                    return
+
+                try:
+                    desk = self.server.desk("/spot")
+
+                    if path == "/spot/order-edit":
+                        request = stored["_web_spot_request"]
+
+                        body = spot_instrument_page(
+                            session, desk,
+                            spot_order_selection(request),
+                            request["symbol"],
+                        )
+
+                        self._respond(200, body)
+                        return
+
+                    outcome, order = execute_confirmed_spot_order(
+                        desk, stored
+                    )
+
+                    body = spot_order_result(
+                        session, stored, outcome, order
+                    )
+
+                except Exception:
+                    self._respond(
+                        502,
+                        page(
+                            "<h2>Spot operation unavailable</h2>"
+                            "<p>Check exchange state before retrying.</p>"
+                        )
+                    )
+                    return
+
+                status = (
+                    409 if outcome == "changed"
+                    else 422 if outcome == "unavailable"
+                    else 502 if outcome == "uncertain"
+                    else 200
+                )
+
+                self._respond(status, body)
+                return
+
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain",
+                "symbol", "side", "quantity", "price",
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            try:
+                request, preview = prepare_spot_order(
+                    self.server.desk("/spot"), form
+                )
+
+                confirmation = secrets.token_urlsafe(32)
+
+                body = spot_order_review(
+                    session, request, preview, confirmation
+                )
+
+            except (ValueError, ArithmeticError):
+                self._respond(
+                    422,
+                    page(
+                        "<h2>Invalid spot order</h2>"
+                        "<p>Check quantity, price, instrument "
+                        "constraints and available balance.</p>"
+                        '<a href="/spot">Trade Spot</a>'
+                    )
+                )
+                return
+
+            except Exception:
+                self._respond(
+                    502, page("<h2>Spot preview unavailable</h2>")
+                )
+                return
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(
+                        403, page("<h2>Session expired</h2>")
+                    )
+                    return
+
+                auth.order_previews[token] = (
+                    confirmation,
+                    auth.clock() + ORDER_PREVIEW_TTL,
+                    {
+                        "operation": "spot_new_order",
+                        "_web_spot_request": request,
+                        "_web_spot_preview": preview,
+                    },
+                )
+
+            self._respond(200, body)
+            return
+
+        if path == "/spot/cancel-preview":
+            auth = self.server.auth
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if set(form) != {
+                "csrf", "exchange", "account",
+                "chain", "symbol", "side",
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            try:
+                stored = prepare_spot_cancellation(
+                    self.server.desk("/spot"), form
+                )
+
+                spot_cancel_exact_ids(
+                    stored["_web_spot_cancel_snapshot"]
+                )
+
+                confirmation = secrets.token_urlsafe(32)
+
+                body = spot_cancel_review(
+                    session, stored, confirmation
+                )
+
+            except (ValueError, ArithmeticError):
+                self._respond(
+                    422,
+                    page(
+                        "<h2>Cancellation scope unavailable</h2>"
+                        "<p>Exact matching order IDs are required.</p>"
+                        '<a href="/spot">Trade Spot</a>'
+                    )
+                )
+                return
+
+            except Exception:
+                self._respond(
+                    502,
+                    page("<h2>Cancellation preview unavailable</h2>")
+                )
+                return
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(
+                        403, page("<h2>Session expired</h2>")
+                    )
+                    return
+
+                auth.order_previews[token] = (
+                    confirmation,
+                    auth.clock() + ORDER_PREVIEW_TTL,
+                    stored,
+                )
+
+            self._respond(200, body)
+            return
+
+        if path == "/spot/cancel-confirm":
+            if set(form) != {"csrf", "confirmation"}:
+                self._respond(
+                    400, page("<h2>Invalid confirmation</h2>")
+                )
+                return
+
+            status, session, stored = consume_order_preview(
+                self.server.auth,
+                token,
+                csrf,
+                form["confirmation"],
+            )
+
+            if status != 200:
+                self._respond(
+                    status,
+                    page("<h2>Confirmation unavailable</h2>")
+                )
+                return
+
+            if stored.get("operation") != "spot_cancel_orders":
+                self._respond(
+                    409, page("<h2>Wrong confirmation type</h2>")
+                )
+                return
+
+            try:
+                outcome, result, verification = (
+                    execute_confirmed_spot_cancellation(
+                        self.server.desk("/spot"), stored
+                    )
+                )
+
+                body = spot_cancel_result(
+                    session, stored, outcome,
+                    result, verification,
+                )
+
+            except Exception:
+                self._respond(
+                    502,
+                    page(
+                        "<h2>Cancellation outcome unavailable</h2>"
+                        "<p>Check exchange state before retrying.</p>"
+                    )
+                )
+                return
+
+            status = (
+                409 if outcome == "changed"
+                else 422 if outcome == "unavailable"
+                else 502 if outcome == "uncertain"
+                else 200
+            )
+
+            self._respond(status, body)
+            return
+
+        if path == "/spot/ladder-confirm":
+            if set(form) != {"csrf", "confirmation"}:
+                self._respond(
+                    400, page("<h2>Invalid confirmation</h2>")
+                )
+                return
+
+            status, session, stored = consume_order_preview(
+                self.server.auth,
+                token,
+                csrf,
+                form["confirmation"],
+            )
+
+            if status != 200:
+                self._respond(
+                    status,
+                    page("<h2>Confirmation unavailable</h2>")
+                )
+                return
+
+            if stored.get("operation") != "spot_ladder":
+                self._respond(
+                    409, page("<h2>Wrong confirmation type</h2>")
+                )
+                return
+
+            try:
+                outcome, result, execution_id = (
+                    execute_confirmed_spot_ladder(
+                        self.server.desk("/spot"), stored
+                    )
+                )
+
+                body = spot_ladder_result(
+                    session, stored, outcome,
+                    result, execution_id,
+                )
+
+            except Exception:
+                self._respond(
+                    502,
+                    page(
+                        "<h2>Spot ladder outcome unavailable</h2>"
+                        "<p>Check exchange state before retrying.</p>"
+                    ),
+                )
+                return
+
+            status = (
+                409 if outcome == "changed"
+                else 422 if outcome == "unavailable"
+                else 502 if outcome == "uncertain"
+                else 200
+            )
+
+            self._respond(status, body)
+            return
+
+        if path == "/spot/ladder-preview":
+            auth = self.server.auth
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain",
+                "symbol", "side", "distribution",
+                "start_price", "end_price",
+                "total_amount", "order_count",
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            try:
+                request, preview = prepare_spot_ladder(
+                    self.server.desk("/spot"), form
+                )
+
+                confirmation = secrets.token_urlsafe(32)
+
+                body = spot_ladder_review(
+                    session, request, preview, confirmation
+                )
+
+            except (ValueError, ArithmeticError):
+                self._respond(
+                    422,
+                    page(
+                        "<h2>Invalid spot ladder</h2>"
+                        "<p>Check instrument, order count, "
+                        "price range and available balance.</p>"
+                        '<a href="/spot">Trade Spot</a>'
+                    )
+                )
+                return
+
+            except Exception:
+                self._respond(
+                    502, page("<h2>Spot planner unavailable</h2>")
+                )
+                return
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(
+                        403, page("<h2>Session expired</h2>")
+                    )
+                    return
+
+                auth.order_previews[token] = (
+                    confirmation,
+                    auth.clock() + ORDER_PREVIEW_TTL,
+                    {
+                        "operation": "spot_ladder",
+                        "_web_spot_ladder_request": request,
+                        "_web_spot_ladder_preview": preview,
+                    },
+                )
+
+            self._respond(200, body)
+            return
+
+        if path in {"/spot/resolve", "/spot/ladder-resolve"}:
+            auth = self.server.auth
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain", "symbol"
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            selection = {
+                key: form[key]
+                for key in ("exchange", "account", "chain")
+            }
+
+            try:
+                body = spot_instrument_page(
+                    session,
+                    self.server.desk("/spot"),
+                    selection,
+                    form["symbol"],
+                    flow=(
+                        "ladder" if path == "/spot/ladder-resolve"
+                        else "new_order"
+                    ),
+                )
+            except ValueError:
+                self._respond(
+                    422,
+                    page(
+                        "<h2>Spot instrument unavailable</h2>"
+                        '<a href="/spot">Select another pair</a>'
+                    ),
+                )
+                return
+            except Exception:
+                self._respond(
+                    502, page("<h2>Spot resolution unavailable</h2>")
+                )
+                return
+
+            self._respond(200, body)
+            return
+
 
 
 

@@ -350,20 +350,20 @@ def test_unknown_account(discovery_desk, session):
     discovery_desk.execute.assert_not_called()
 
 
-def test_spot_unchanged(discovery_desk, session):
+def test_spot_balance_enabled(discovery_desk, session):
     status, body = W.discovery_page(
         session, "/spot", discovery_desk,
         "exchange=example&account=account1",
     )
     assert status == 200
-    assert "operation=balance" not in body
+    assert "operation=balance" in body
     discovery_desk.execute.assert_not_called()
 
 
-def test_spot_operation_rejected(discovery_desk, session):
+def test_spot_unsupported_operation_rejected(discovery_desk, session):
     status, body = W.discovery_page(
         session, "/spot", discovery_desk,
-        "exchange=example&account=account1&operation=balance",
+        "exchange=example&account=account1&operation=unsupported_operation",
     )
     assert status == 400
     discovery_desk.execute.assert_not_called()
