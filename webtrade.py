@@ -827,7 +827,178 @@ def prepare_futures_order(desk, form):
     return request
 
 
-def order_preview_page(session, request):
+
+def consume_order_preview(auth, token, csrf, confirmation):
+    with auth.lock:
+        session = auth.get(token)
+
+        if session is None or not session.authenticated:
+            return 403, None, None
+
+        if not hmac.compare_digest(
+            csrf.encode("utf-8"),
+            session.csrf.encode("utf-8"),
+        ):
+            return 403, session, None
+
+        preview = auth.order_previews.get(token)
+
+        if preview is None:
+            return 409, session, None
+
+        expected, expires, request = preview
+
+        if expires <= auth.clock():
+            auth.order_previews.pop(token, None)
+            return 409, session, None
+
+        if not hmac.compare_digest(
+            confirmation.encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            return 409, session, None
+
+        # Consume before any exchange execution.
+        auth.order_previews.pop(token, None)
+
+        return 200, session, dict(request)
+
+
+def execute_confirmed_futures_order(desk, request):
+    live_request = dict(request)
+    live_request["dry_run"] = False
+
+    try:
+        response = desk.execute(live_request)
+    except Exception:
+        return "uncertain", None
+
+    if (
+        getattr(response, "operation", None) != "new_order"
+        or getattr(response, "exchange", None)
+        != request["exchange"]
+        or getattr(response, "account", None)
+        != request["account"]
+    ):
+        return "uncertain", None
+
+    if not getattr(response, "success", False):
+        # An error can occur after exchange acceptance.
+        # Never automatically retry.
+        return "uncertain", None
+
+    order = getattr(response, "order", None)
+
+    if order is None:
+        return "uncertain", None
+
+    status = str(
+        getattr(order, "status", "") or ""
+    ).strip().lower()
+
+    if status in {
+        "dry_run", "preview", "built", "simulated",
+        "failed", "error", "rejected",
+    }:
+        return "uncertain", None
+
+    if getattr(order, "verified", None) is True:
+        return "verified", order
+
+    return "unverified", order
+
+
+def futures_order_result_page(session, request, outcome, order):
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    if outcome == "verified":
+        heading = "Order submitted and verified"
+        notice = (
+            "The trading backend reports that the order "
+            "was submitted and verified."
+        )
+    elif outcome == "unverified":
+        heading = "Submission reported - verification pending"
+        notice = (
+            "The backend reported submission, but "
+            "exchange verification is not confirmed. "
+            "Check positions and orders before placing another order."
+        )
+    else:
+        heading = "Order outcome uncertain"
+        notice = (
+            "The order may have reached the exchange. "
+            "Do not submit it again until you have checked "
+            "positions, open orders and exchange history."
+        )
+
+    fields = [
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Direction", request["side"].upper()),
+        ("Order type", request["order_type"].upper()),
+        ("Requested volume", request["volume"]),
+        ("Requested price", request.get("price", "Market")),
+    ]
+
+    if order is not None:
+        fields.extend([
+            ("Submitted volume",
+                getattr(order, "submitted_volume", None)),
+            ("Submitted price",
+                getattr(order, "submitted_price", None)),
+            ("Exchange order ID",
+                getattr(order, "exchange_order_id", None)),
+            ("Client order ID",
+                getattr(order, "client_order_id", None)),
+            ("Backend status",
+                getattr(order, "status", None)),
+        ])
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(heading) + '</h2>'
+        + '<div class="tile">'
+        + read_fields(fields)
+        + '</div>'
+        + '<p class="notice">' + esc(notice) + '</p>'
+        + discovery_link(
+            "/futures",
+            "Check positions and orders",
+            **selection,
+            operation="positions_orders"
+        )
+        + discovery_link(
+            "/futures",
+            "Back to operations",
+            **selection
+        )
+        + '</section>'
+    )
+
+
+def live_confirmation_form(session, confirmation):
+    return (
+        '<form method="post" action="/futures/order-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<p class="notice">'
+        'Confirmation submits a real order to the exchange.'
+        '</p>'
+        '<button type="submit">Confirm Live Order</button>'
+        '</form>'
+    )
+
+
+def order_preview_page(session, request, confirmation=None):
     selection = {
         "exchange": request["exchange"],
         "account": request["account"],
@@ -854,10 +1025,12 @@ def order_preview_page(session, request):
             ("Price", request.get("price", "Market")),
         ])
         + '</div>'
-        '<p class="notice">Live submission '
-        'will require explicit confirmation.</p>'
-        '<button type="button" disabled>'
-        'Confirm Order - not yet enabled</button>'
+        + (
+            live_confirmation_form(session, confirmation)
+            if confirmation
+            else '<button type="button" disabled>'
+                 'Confirm Order - not yet enabled</button>'
+        )
         + discovery_link(
             "/futures", "Edit order",
             **selection, operation="new_order"
@@ -1488,6 +1661,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         if path not in {
             "/login", "/logout", "/futures/resolve",
             "/futures/order-preview",
+            "/futures/order-confirm",
         }:
             self._respond(404, page("<h2>Not found</h2>"))
             return
@@ -1500,6 +1674,48 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         token = self._token()
         csrf = form.get("csrf", "")
+
+        if path == "/futures/order-confirm":
+            if set(form) != {"csrf", "confirmation"}:
+                self._respond(
+                    400, page("<h2>Invalid confirmation</h2>")
+                )
+                return
+
+            status, session, request = consume_order_preview(
+                self.server.auth,
+                token,
+                csrf,
+                form["confirmation"],
+            )
+
+            if status != 200:
+                self._respond(
+                    status,
+                    page(
+                        '<h2>Confirmation unavailable</h2>'
+                        '<p>The confirmation is invalid, expired '
+                        'or already used.</p>'
+                        '<a href="/futures">Trade Futures</a>'
+                    ),
+                )
+                return
+
+            try:
+                desk = self.server.desk("/futures")
+                outcome, order = execute_confirmed_futures_order(
+                    desk, request
+                )
+            except Exception:
+                outcome, order = "uncertain", None
+
+            self._respond(
+                200 if outcome != "uncertain" else 502,
+                futures_order_result_page(
+                    session, request, outcome, order
+                ),
+            )
+            return
 
         if path == "/futures/order-preview":
             session = self.server.auth.get(token)
@@ -1558,14 +1774,18 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+                confirmation = secrets.token_urlsafe(32)
+
                 self.server.auth.order_previews[token] = (
-                    secrets.token_urlsafe(32),
+                    confirmation,
                     self.server.auth.clock() + ORDER_PREVIEW_TTL,
                     dict(request),
                 )
 
             self._respond(
-                200, order_preview_page(session, request)
+                200, order_preview_page(
+                    session, request, confirmation
+                )
             )
             return
 

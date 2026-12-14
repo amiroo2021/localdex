@@ -263,7 +263,7 @@ def test_no_direct_exchange_execution_dependencies():
 
     for forbidden in (
         "x_lighter_agent",
-        "dry_run",
+
         "subprocess",
     ):
         assert forbidden not in source
