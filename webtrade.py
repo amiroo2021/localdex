@@ -1031,9 +1031,18 @@ def order_preview_page(session, request, confirmation=None):
             else '<button type="button" disabled>'
                  'Confirm Order - not yet enabled</button>'
         )
-        + discovery_link(
-            "/futures", "Edit order",
-            **selection, operation="new_order"
+        + (
+            '<form method="post" action="/futures/order-edit">'
+            + order_hidden_fields({
+                "csrf": session.csrf,
+                "confirmation": confirmation,
+            })
+            + '<button type="submit">Edit order</button></form>'
+            if confirmation
+            else discovery_link(
+                "/futures", "Edit order",
+                **selection, operation="new_order"
+            )
         )
         + discovery_link(
             "/futures", "Back to operations",
@@ -1662,6 +1671,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             "/login", "/logout", "/futures/resolve",
             "/futures/order-preview",
             "/futures/order-confirm",
+            "/futures/order-edit",
         }:
             self._respond(404, page("<h2>Not found</h2>"))
             return
@@ -1674,6 +1684,47 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         token = self._token()
         csrf = form.get("csrf", "")
+
+        if path == "/futures/order-edit":
+            if set(form) != {"csrf", "confirmation"}:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            status, session, request = consume_order_preview(
+                self.server.auth,
+                token,
+                csrf,
+                form["confirmation"],
+            )
+
+            if status != 200:
+                self._respond(
+                    status,
+                    page("<h2>Order preview unavailable</h2>"),
+                )
+                return
+
+            selection = {
+                "exchange": request["exchange"],
+                "account": request["account"],
+                "chain": request.get("chain", ""),
+            }
+
+            try:
+                status, body = instrument_resolution_page(
+                    session,
+                    self.server.desk("/futures"),
+                    selection,
+                    request["symbol"],
+                )
+            except Exception:
+                status = 502
+                body = page("<h2>Instrument unavailable</h2>")
+
+            self._respond(status, body)
+            return
 
         if path == "/futures/order-confirm":
             if set(form) != {"csrf", "confirmation"}:
@@ -1742,6 +1793,9 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                     400, page("<h2>Invalid request</h2>")
                 )
                 return
+
+            with self.server.auth.lock:
+                self.server.auth.order_previews.pop(token, None)
 
             try:
                 request = prepare_futures_order(
@@ -1818,6 +1872,9 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 key: form[key]
                 for key in ("exchange", "account", "chain")
             }
+
+            with self.server.auth.lock:
+                self.server.auth.order_previews.pop(token, None)
 
             status, content = instrument_resolution_page(
                 session,
