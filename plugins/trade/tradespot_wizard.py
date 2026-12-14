@@ -24,6 +24,17 @@ from .canonical import CanonicalResponse
 from .spotdesk import SpotDesk, get_spotdesk
 from .wizard import _account_option_parts, _button_row, _render_error_lines
 
+from plugins.trade.ladder_math import (
+    ladder_distribution_label,
+    ladder_distribution_description,
+)
+
+from plugins.trade.wizard import (
+    LADDER_DISTRIBUTION_BUTTONS,
+    parse_distribution_callback,
+)
+
+
 logger = logging.getLogger(__name__)
 
 BUTTON_CLOSE = ("❌ Close", "close")
@@ -421,8 +432,10 @@ class TradeSpotWizard:
         if state.state == "ladder_distribution":
             if suffix == "back":
                 return self._render_ladder_order_count(chat_key)
-            if suffix in {"distribution:uniform", "distribution:half_gaussian"}:
-                state.ladder_distribution = suffix[len("distribution:") :].strip()
+            distribution = parse_distribution_callback(suffix)
+
+            if distribution is not None:
+                state.ladder_distribution = distribution
                 return self._render_ladder_preview(chat_key)
             return self._render_ladder_distribution(chat_key)
         if state.state == "ladder_preview":
@@ -722,8 +735,10 @@ class TradeSpotWizard:
         state.state = "ladder_distribution"
         pair = self._selected_pair_name(state)
         rows = [
-            [_button_row("Uniform", "distribution:uniform")],
-            [_button_row("Half-Gaussian", "distribution:half_gaussian")],
+            *[
+                [_button_row(*button)]
+                for button in LADDER_DISTRIBUTION_BUTTONS
+            ],
             [_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)],
         ]
         return Screen(f"🟦 {pair} — Ladder\n\nSelect distribution:", rows, "ladder_distribution")
@@ -805,6 +820,21 @@ class TradeSpotWizard:
             return "Planner did not return a ladder plan."
         if plan.get("_error"):
             return str(plan.get("_error"))
+
+        selected_distribution = (
+            state.ladder_distribution or "uniform"
+        )
+
+        planned_distribution = plan.get("distribution")
+
+        if planned_distribution != selected_distribution:
+            return (
+                "Planner distribution mismatch: "
+                f"requested {selected_distribution}, "
+                f"received {planned_distribution!r}. "
+                "Regenerate the ladder before submitting."
+            )
+
         children = plan.get("children") or []
         if not children:
             return "Planner returned no children."
@@ -828,7 +858,7 @@ class TradeSpotWizard:
         pair = self._selected_pair_name(state)
         body = (
             f"🟦 {pair} — LIMIT Ladder Preview\n\n"
-            f"Distribution: {('Half-Gaussian' if (state.ladder_distribution or '') == 'half_gaussian' else 'Uniform')}\n\n"
+            f"Distribution: {ladder_distribution_label(state.ladder_distribution)}\n\n"
             f"Unable to build ladder.\n\n{message}\n\n"
             "No orders were submitted. Adjust total amount, order count, or price range and try again."
         )
@@ -871,8 +901,8 @@ class TradeSpotWizard:
             or "QUOTE"
         ).upper()
         side = (state.ladder_side or "").upper()
-        distribution_label = (
-            "Half-Gaussian" if plan.get("distribution") == "half_gaussian" else "Uniform"
+        distribution_label = ladder_distribution_label(
+            plan.get("distribution")
         )
         if side == "BUY":
             required_asset = quote
@@ -1239,8 +1269,8 @@ class TradeSpotWizard:
         quote = str(item.get("quote") or item.get("quoteAsset") or "QUOTE").upper()
         pair = self._selected_pair_name(state) or (f"{base}/{quote}" if base and quote else "")
         side_disp = (state.ladder_side or "").upper()
-        distribution_disp = (
-            "Half-Gaussian" if (state.ladder_distribution or "") == "half_gaussian" else "Uniform"
+        distribution_disp = ladder_distribution_label(
+            state.ladder_distribution
         )
         amount_label = (
             f"Budget: {state.ladder_total_qty or '—'} {quote}"

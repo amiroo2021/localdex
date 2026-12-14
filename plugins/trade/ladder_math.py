@@ -1397,3 +1397,52 @@ def price_tick_for_value(price, tiers, default_tick):
             return tick
 
     return Decimal(str(default_tick))
+
+# Shared distribution metadata for all LocalDex frontends.
+
+LADDER_DISTRIBUTION_IDS = frozenset(_VALID_DISTRIBUTIONS)
+
+LADDER_DISTRIBUTION_LABELS = {
+    "uniform": "Uniform",
+    "half_gaussian": "Half Gaussian",
+    "gaussian": "Full Gaussian",
+}
+
+if set(LADDER_DISTRIBUTION_LABELS) != LADDER_DISTRIBUTION_IDS:
+    raise RuntimeError("Ladder distribution registry mismatch")
+
+LADDER_DISTRIBUTIONS = tuple(
+    LADDER_DISTRIBUTION_LABELS.items()
+)
+
+
+def ladder_distribution_label(distribution):
+    """Display a canonical label without silently relabeling unknowns."""
+    identifier = str(distribution or "").strip().lower()
+
+    return LADDER_DISTRIBUTION_LABELS.get(
+        identifier,
+        identifier or "Not selected",
+    )
+
+def ladder_distribution_description(distribution):
+    """Describe the target allocation, before venue constraints."""
+    identifier = str(distribution or "").strip().lower()
+
+    descriptions = {
+        "uniform": (
+            "Equal target size across all orders",
+        ),
+        "half_gaussian": (
+            "Smallest size near Start",
+            "Largest size near End",
+            "Fixed sigma = 1",
+        ),
+        "gaussian": (
+            "Smallest sizes near Start and End",
+            "Largest sizes near the middle",
+            "Fixed sigma = 1",
+        ),
+    }
+
+    return descriptions.get(identifier, ())

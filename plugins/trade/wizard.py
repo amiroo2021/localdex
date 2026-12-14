@@ -59,6 +59,37 @@ from . import summative_protection_ui as summative_protection_ui
 from . import summative_report_ui
 from .tradedesk import TradeDesk, get_tradedesk
 
+from plugins.trade.ladder_math import (
+    LADDER_DISTRIBUTIONS,
+    LADDER_DISTRIBUTION_IDS,
+    ladder_distribution_label,
+    ladder_distribution_description,
+)
+
+LADDER_DISTRIBUTION_BUTTONS = tuple(
+    (label, f"distribution:{identifier}")
+    for identifier, label in LADDER_DISTRIBUTIONS
+)
+
+def parse_distribution_callback(suffix):
+    """Accept only canonical distribution callbacks."""
+    if not isinstance(suffix, str):
+        return None
+
+    prefix = "distribution:"
+
+    if not suffix.startswith(prefix):
+        return None
+
+    identifier = suffix[len(prefix):]
+
+    if identifier not in LADDER_DISTRIBUTION_IDS:
+        return None
+
+    return identifier
+
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -92,6 +123,7 @@ BUTTON_ORDER_MARKET = ("Market", "otype:market")
 BUTTON_CONFIRM_ORDER = ("✅ Confirm Order", "confirm")
 BUTTON_LADDER_HALF_GAUSSIAN = ("Half Gaussian", "distribution:half_gaussian")
 BUTTON_LADDER_UNIFORM = ("Uniform", "distribution:uniform")
+BUTTON_LADDER_GAUSSIAN = ("Full Gaussian", "distribution:gaussian")
 BUTTON_LADDER_BUY = ("Buy", "side:buy")
 BUTTON_LADDER_SELL = ("Sell", "side:sell")
 BUTTON_LADDER_CONFIRM = ("✅ Confirm", "confirm")
@@ -2571,8 +2603,10 @@ class TradeWizard:
                 "Select Distribution:"
             ),
             buttons=[
-                [_button_row(*BUTTON_LADDER_HALF_GAUSSIAN)],
-                [_button_row(*BUTTON_LADDER_UNIFORM)],
+                *[
+                    [_button_row(*button)]
+                    for button in LADDER_DISTRIBUTION_BUTTONS
+                ],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="ladder",
@@ -2606,11 +2640,10 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix == "distribution:half_gaussian":
-            state.ladder["distribution"] = "half_gaussian"
-            return self._render_ladder_symbol(chat_key)
-        if suffix == "distribution:uniform":
-            state.ladder["distribution"] = "uniform"
+        distribution = parse_distribution_callback(suffix)
+
+        if distribution is not None:
+            state.ladder["distribution"] = distribution
             return self._render_ladder_symbol(chat_key)
         return self._render_ladder(chat_key)
 
@@ -2766,7 +2799,7 @@ class TradeWizard:
                 f"Symbol: {symbol}",
                 f"Side: {side_label}",
                 "Type: LIMIT",
-                f"Distribution: {'Half Gaussian' if distribution == 'half_gaussian' else 'Uniform' if distribution == 'uniform' else distribution}",
+                f"Distribution: {ladder_distribution_label(distribution)}",
                 f"Orders: {requested_count}",
             ]
             token = self._mt5_token_code(state)
@@ -2790,8 +2823,7 @@ class TradeWizard:
                     f"End Price: {_comma_format(end_price)}",
                     f"Price range: {_comma_format(start_price)} – {_comma_format(end_price)}",
                     "",
-                    "Smallest size near Start",
-                    "Largest size near End",
+                    *ladder_distribution_description(distribution),
                 ]
             )
         else:
@@ -2802,7 +2834,7 @@ class TradeWizard:
                 f"Account: {state.account}",
                 f"Symbol: {symbol}",
                 f"Side: {side_label}",
-                f"Distribution: {'Half Gaussian' if distribution == 'half_gaussian' else 'Uniform' if distribution == 'uniform' else distribution}",
+                f"Distribution: {ladder_distribution_label(distribution)}",
                 f"Orders: {requested_count}",
             ]
             lines.append(f"Total Volume: {_comma_format(total_volume)}")
@@ -2811,8 +2843,7 @@ class TradeWizard:
                     f"Start Price: {_comma_format(start_price)}",
                     f"End Price: {_comma_format(end_price)}",
                     "",
-                    "Smallest size near Start",
-                    "Largest size near End",
+                    *ladder_distribution_description(distribution),
                 ]
             )
         state.state = "ladder_confirm"
