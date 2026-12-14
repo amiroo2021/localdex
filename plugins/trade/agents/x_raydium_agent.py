@@ -405,6 +405,16 @@ def _resolve_symbol_metadata(symbol: Any) -> Dict[str, Any]:
         "display_symbol": _symbol_from_orderly(data.get("symbol") or orderly_symbol),
         "price_precision": _tick_decimals(data.get("quote_tick")),
         "size_precision": _tick_decimals(data.get("base_tick")),
+        "_ladder_raw_constraints": {
+            "quote_tick": data.get("quote_tick"),
+            "base_tick": data.get("base_tick"),
+            "min_quantity": (
+                data.get("base_min")
+                if data.get("base_min") is not None
+                else data.get("min_quantity")
+            ),
+            "min_notional": data.get("min_notional"),
+        },
         "quote_tick": _decimal_or_zero(data.get("quote_tick")),
         "base_tick": _decimal_or_zero(data.get("base_tick")),
         "min_quantity": _decimal_or_zero(data.get("base_min") if data.get("base_min") is not None else data.get("min_quantity")),
@@ -897,84 +907,430 @@ def _submit_order(credentials: Dict[str, str], metadata: Dict[str, Any], *, side
     }
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
+def _ladder_distribution_weights(
+    order_count: int,
+    distribution: str,
+) -> List[Decimal]:
+    """Delegate weights to shared fixed-sigma mathematics."""
+    from ..ladder_math import ladder_distribution_weights
+
     if order_count <= 0:
         return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
+
+    return ladder_distribution_weights(
+        order_count,
+        str(distribution or "").strip().lower(),
+    )
+
+
+def _build_ladder_prices(
+    start_price: Decimal,
+    end_price: Decimal,
+    order_count: int,
+    price_decimals: int,
+    *,
+    price_increment: Optional[Decimal] = None,
+) -> List[Decimal]:
+    """Build in-range prices using the actual exchange increment."""
+    from ..ladder_math import build_ladder_prices
+
+    if order_count <= 0:
+        return []
+
+    if (
+        not isinstance(price_decimals, int)
+        or isinstance(price_decimals, bool)
+        or price_decimals < 0
+    ):
+        raise ValueError("INVALID_PRICE_PRECISION")
+
+    tick = (
+        Decimal("1").scaleb(-price_decimals)
+        if price_increment is None
+        else price_increment
+    )
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    return build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=tick,
+        rounding="down",
+        single_order="midpoint",
+        allow_duplicate_prices=True,
+    )
+
+
+def _allocate_ladder_sizes(
+    total_volume: Decimal,
+    order_count: int,
+    size_decimals: int,
+    distribution: str,
+    *,
+    size_increment: Optional[Decimal] = None,
+) -> tuple[List[Decimal], Decimal]:
+    """Compatibility wrapper for shared volume allocation."""
+    from ..ladder_math import allocate_ladder_sizes
+
+    if (
+        not isinstance(size_decimals, int)
+        or isinstance(size_decimals, bool)
+        or size_decimals < 0
+    ):
+        raise ValueError("INVALID_SIZE_PRECISION")
+
+    increment = (
+        Decimal("1").scaleb(-size_decimals)
+        if size_increment is None
+        else size_increment
+    )
+
+    if not increment.is_finite() or increment <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    return allocate_ladder_sizes(
+        total_volume=total_volume,
+        order_count=order_count,
+        increment=increment,
+        distribution=distribution,
+    )
+
+
+def _build_raydium_ladder_children(
+    *,
+    distribution: str,
+    order_count: int,
+    total_volume: Decimal,
+    start_price: Decimal,
+    end_price: Decimal,
+    size_decimals: int,
+    price_decimals: int,
+    min_quantity: Optional[Decimal],
+    min_notional: Optional[Decimal],
+    price_increment: Optional[Decimal] = None,
+    size_increment: Optional[Decimal] = None,
+) -> tuple[List[Dict[str, Decimal]], Decimal, int]:
+    """Construct a complete constraint-aware ladder."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if order_count <= 0:
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    if distribution not in {
+        "uniform",
+        "half_gaussian",
+        "gaussian",
+    }:
         raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weights.append(Decimal(str(math.exp(-(float(z) ** 2) / 2.0))))
-    return weights
 
+    if not all(
+        isinstance(value, Decimal)
+        and value.is_finite()
+        and value > 0
+        for value in (
+            total_volume,
+            start_price,
+            end_price,
+        )
+    ):
+        raise ValueError("INVALID_LADDER_REQUEST")
 
-def _build_ladder_prices(start_price: Decimal, end_price: Decimal, order_count: int, price_decimals: int) -> List[Decimal]:
-    if order_count <= 0:
-        return []
-    if order_count == 1:
-        return [_quantize_down((start_price + end_price) / Decimal("2"), price_decimals)]
-    step = (end_price - start_price) / Decimal(order_count - 1)
-    prices = [_quantize_down(start_price + (step * Decimal(index)), price_decimals) for index in range(order_count)]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
+    for precision in (price_decimals, size_decimals):
+        if (
+            not isinstance(precision, int)
+            or isinstance(precision, bool)
+            or precision < 0
+        ):
+            raise ValueError("INVALID_MARKET_PRECISION")
 
+    price_quantum = Decimal("1").scaleb(-price_decimals)
+    size_quantum = Decimal("1").scaleb(-size_decimals)
 
-def _allocate_ladder_sizes(total_volume: Decimal, order_count: int, size_decimals: int, distribution: str) -> tuple[List[Decimal], Decimal]:
-    increment = Decimal("1").scaleb(-max(0, size_decimals))
-    total_units = int((total_volume / increment).to_integral_value(rounding=ROUND_HALF_UP))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(range(order_count), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * increment for units in allocation]
-    return sizes, Decimal(total_units) * increment
+    tick = (
+        price_quantum
+        if price_increment is None
+        else price_increment
+    )
 
+    step = (
+        size_quantum
+        if size_increment is None
+        else size_increment
+    )
 
-def _build_raydium_ladder_children(*, distribution: str, order_count: int, total_volume: Decimal, start_price: Decimal, end_price: Decimal, size_decimals: int, price_decimals: int, min_quantity: Optional[Decimal], min_notional: Optional[Decimal]) -> tuple[List[Dict[str, Decimal]], Decimal, int]:
-    prices = _build_ladder_prices(start_price, end_price, order_count, price_decimals)
-    sizes, _ = _allocate_ladder_sizes(total_volume, order_count, size_decimals, distribution)
+    if not all(
+        isinstance(value, Decimal)
+        and value.is_finite()
+        and value > 0
+        for value in (tick, step)
+    ):
+        raise ValueError("INVALID_MARKET_INCREMENT")
+
+    if tick % price_quantum != 0:
+        raise ValueError("PRICE_PRECISION_MISMATCH")
+
+    if step % size_quantum != 0:
+        raise ValueError("SIZE_PRECISION_MISMATCH")
+
+    minimum_qty = (
+        Decimal("0")
+        if min_quantity is None
+        else min_quantity
+    )
+
+    minimum_notional = (
+        Decimal("0")
+        if min_notional is None
+        else min_notional
+    )
+
+    if not all(
+        isinstance(value, Decimal)
+        and value.is_finite()
+        and value >= 0
+        for value in (
+            minimum_qty,
+            minimum_notional,
+        )
+    ):
+        raise ValueError("INVALID_MARKET_MINIMUM")
+
+    minimum_qty = max(step, minimum_qty)
+
+    prices = _build_ladder_prices(
+        start_price,
+        end_price,
+        order_count,
+        price_decimals,
+        price_increment=tick,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=step,
+        distribution=distribution,
+        min_qty=minimum_qty,
+        min_notional=minimum_notional,
+    )
+
+    if len(prices) != order_count:
+        raise ValueError("LADDER_PRICE_COUNT_MISMATCH")
+
+    if len(sizes) != order_count:
+        raise ValueError("LADDER_SIZE_COUNT_MISMATCH")
+
+    submitted_volume = sum(sizes, Decimal("0"))
+
+    if submitted_volume > total_volume:
+        raise ValueError("LADDER_VOLUME_BUDGET_EXCEEDED")
+
     children: List[Dict[str, Decimal]] = []
-    omitted_below_minimum = 0
+
     for price, size in zip(prices, sizes):
-        if size <= 0:
-            continue
-        if min_quantity is not None and min_quantity > 0 and size < min_quantity:
-            omitted_below_minimum += 1
-            continue
-        if min_notional is not None and min_notional > 0 and (price * size) < min_notional:
-            omitted_below_minimum += 1
-            continue
-        if children and children[-1]["price"] == price:
-            children[-1]["size"] = children[-1]["size"] + size
-            continue
-        children.append({"price": price, "size": size})
-    kept_volume = sum((child["size"] for child in children), Decimal("0"))
-    return children, kept_volume, omitted_below_minimum
+        if not min(start_price, end_price) <= price <= max(
+            start_price, end_price
+        ):
+            raise ValueError("LADDER_PRICE_OUTSIDE_RANGE")
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=minimum_qty,
+            min_notional=minimum_notional,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        # Ensure the unchanged submission path cannot
+        # alter a centrally planned price or quantity.
+
+        if _quantize_down(
+            price, price_decimals
+        ) != price:
+            raise ValueError("PRICE_QUANTIZATION_MISMATCH")
+
+        if _quantize_down(
+            size, size_decimals
+        ) != size:
+            raise ValueError("SIZE_QUANTIZATION_MISMATCH")
+
+        if Decimal(_format_decimal_places(
+            price, price_decimals
+        )) != price:
+            raise ValueError("PRICE_WIRE_PRECISION_MISMATCH")
+
+        if Decimal(_format_decimal_places(
+            size, size_decimals
+        )) != size:
+            raise ValueError("SIZE_WIRE_PRECISION_MISMATCH")
+
+        children.append({
+            "price": price,
+            "size": size,
+        })
+
+    return children, submitted_volume, 0
+
+
+def _raydium_ladder_constraints(metadata):
+    """Validate actual catalog constraints before any submission."""
+
+    def decimal_constraint(key, required=False):
+        raw = metadata.get(key)
+
+        if raw is None or raw == "":
+            if required:
+                raise ValueError("MISSING_" + key.upper())
+
+            return Decimal("0")
+
+        try:
+            value = Decimal(str(raw))
+        except (ArithmeticError, ValueError, TypeError) as exc:
+            raise ValueError(
+                "INVALID_" + key.upper()
+            ) from exc
+
+        if not value.is_finite() or value < 0:
+            raise ValueError("INVALID_" + key.upper())
+
+        if required and value <= 0:
+            raise ValueError("INVALID_" + key.upper())
+
+        return value
+
+    def precision(key):
+        raw = metadata.get(key)
+
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("MISSING_" + key.upper())
+
+        value = Decimal(str(raw))
+
+        if (
+            not value.is_finite()
+            or value < 0
+            or value != value.to_integral_value()
+        ):
+            raise ValueError("INVALID_" + key.upper())
+
+        return int(value)
+
+    # Raw constraints are retained by the metadata resolver
+    # so malformed optional minimums cannot become zero.
+
+    raw = metadata.get("_ladder_raw_constraints")
+
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError("INVALID_RAW_MARKET_CONSTRAINTS")
+
+        for key in (
+            "quote_tick",
+            "base_tick",
+            "min_quantity",
+            "min_notional",
+        ):
+            value = raw.get(key)
+
+            if value is None or value == "":
+                continue
+
+            parsed = Decimal(str(value))
+
+            if not parsed.is_finite() or parsed < 0:
+                raise ValueError("INVALID_RAW_" + key.upper())
+
+            if parsed != decimal_constraint(key):
+                raise ValueError("MARKET_CONSTRAINT_MISMATCH")
+
+    return {
+        "price_increment": decimal_constraint(
+            "quote_tick", required=True
+        ),
+        "size_increment": decimal_constraint(
+            "base_tick", required=True
+        ),
+        "price_decimals": precision("price_precision"),
+        "size_decimals": precision("size_precision"),
+        "min_quantity": decimal_constraint("min_quantity"),
+        "min_notional": decimal_constraint("min_notional"),
+    }
+
+
+def _verify_raydium_ladder_children(
+    orders,
+    *,
+    metadata,
+    side,
+    children,
+    submitted_ids,
+):
+    """Verify distinct submitted IDs without reusing an order."""
+    if len(submitted_ids) != len(children):
+        return False, []
+
+    if len(set(submitted_ids)) != len(children):
+        return False, []
+
+    # Verify against the exact exchange IDs returned by
+    # submission, not merely a matching price and quantity.
+
+    matched_ids = []
+
+    for child, expected_id in zip(children, submitted_ids):
+        matching_rows = []
+
+        for row in orders:
+            if not isinstance(row, dict):
+                continue
+
+            raw_id = row.get("order_id")
+
+            if raw_id is None:
+                raw_id = row.get("orderId")
+
+            try:
+                row_id = int(str(raw_id))
+            except (TypeError, ValueError):
+                continue
+
+            if row_id == expected_id:
+                matching_rows.append(row)
+
+        if len(matching_rows) != 1:
+            return False, matched_ids
+
+        ok, matched_id = _verify_order(
+            matching_rows,
+            symbol=metadata["symbol"],
+            side=side,
+            submitted_price=_format_decimal_places(
+                child["price"],
+                int(metadata["price_precision"]),
+            ),
+            submitted_volume=_format_decimal_places(
+                child["size"],
+                int(metadata["size_precision"]),
+            ),
+        )
+
+        if not ok or matched_id != expected_id:
+            return False, matched_ids
+
+        matched_ids.append(expected_id)
+
+    return True, matched_ids
 
 
 def _execute_new_order(request: Dict[str, Any]) -> CanonicalResponse:
@@ -1047,18 +1403,45 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_SIDE", message="Side must be buy or sell.")
         if order_count <= 0:
             return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_ORDER_COUNT", message="Order count must be positive.")
+        if distribution not in {
+            "uniform", "half_gaussian", "gaussian"
+        }:
+            raise ValueError("UNSUPPORTED_DISTRIBUTION")
+
+        if not all(
+            value.is_finite() and value > 0
+            for value in (total_volume, start_price, end_price)
+        ):
+            raise ValueError("INVALID_LADDER_REQUEST")
+
+        if order_count > 1:
+            if side == "buy" and end_price >= start_price:
+                raise ValueError("INVALID_LADDER_DIRECTION")
+
+            if side == "sell" and end_price <= start_price:
+                raise ValueError("INVALID_LADDER_DIRECTION")
+
         metadata = _resolve_symbol_metadata(symbol)
-        children, submitted_volume, omitted_below_minimum = _build_raydium_ladder_children(
-            distribution=distribution,
-            order_count=order_count,
-            total_volume=total_volume,
-            start_price=start_price,
-            end_price=end_price,
-            size_decimals=int(metadata.get("size_precision") or 0),
-            price_decimals=int(metadata.get("price_precision") or 0),
-            min_quantity=_decimal_or_zero(metadata.get("min_quantity")),
-            min_notional=_decimal_or_zero(metadata.get("min_notional")),
-        )
+
+        try:
+            constraints = _raydium_ladder_constraints(metadata)
+
+            children, submitted_volume, omitted_below_minimum = _build_raydium_ladder_children(
+                distribution=distribution,
+                order_count=order_count,
+                total_volume=total_volume,
+                start_price=start_price,
+                end_price=end_price,
+                **constraints,
+            )
+        except (ValueError, ArithmeticError, TypeError) as exc:
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=account,
+                code="LADDER_PREFLIGHT_FAILED",
+                message=sanitize_error_message(str(exc)),
+            )
         accepted = 0
         child_order_ids: List[int] = []
         batches: List[Dict[str, Any]] = []
@@ -1099,23 +1482,24 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             if submission.get("exchange_order_id") is not None:
                 child_order_ids.append(int(submission["exchange_order_id"]))
             batches.append({"submitted": 1, "accepted": 1, "ok": True})
-        orders = _fetch_open_orders(credentials)
-        verified_count = 0
-        matched_ids: List[int] = []
-        for child in children:
-            ok, matched_id = _verify_order(
+        try:
+            orders = _fetch_open_orders(credentials)
+
+            verified, matched_ids = _verify_raydium_ladder_children(
                 orders,
-                symbol=metadata["symbol"],
+                metadata=metadata,
                 side=side,
-                submitted_price=_format_decimal_places(child["price"], int(metadata.get("price_precision") or 0)),
-                submitted_volume=_format_decimal_places(child["size"], int(metadata.get("size_precision") or 0)),
+                children=children,
+                submitted_ids=child_order_ids,
             )
-            if not ok:
-                break
-            verified_count += 1
-            if matched_id is not None:
-                matched_ids.append(matched_id)
-        verified = verified_count == len(children)
+        except Exception as exc:
+            logger.warning(
+                "Raydium ladder verification unavailable: %s",
+                sanitize_error_message(str(exc)),
+            )
+            verified, matched_ids = False, []
+
+        verified_count = len(matched_ids)
         ladder_result = CanonicalLadderResult(
             symbol=str(metadata.get("display_symbol") or symbol),
             side=side,
@@ -1124,14 +1508,14 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             submitted_order_count=len(children),
             requested_volume=_decimal_text(total_volume),
             submitted_volume=_decimal_text(submitted_volume),
-            batch_count=1,
+            batch_count=len(batches),
             verified=verified,
             partial=not verified,
             status="success" if verified else "partial",
-            accepted_child_count=(len(children) if verified else verified_count),
+            accepted_child_count=accepted,
             omitted_order_count=max(0, order_count - len(children)),
             omitted_below_minimum=omitted_below_minimum,
-            child_order_ids=(matched_ids or child_order_ids) or None,
+            child_order_ids=child_order_ids or None,
             batches=batches or None,
         )
         if verified:
