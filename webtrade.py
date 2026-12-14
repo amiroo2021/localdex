@@ -1497,7 +1497,7 @@ def cancellation_controls(session, desk, selection):
     )
 
 
-def prepare_group_cancellation(desk, form):
+def _original_prepare_group_cancellation(desk, form):
     selection = {
         key: form[key]
         for key in ("exchange", "account", "chain")
@@ -1576,7 +1576,7 @@ def cancellation_review(session, request, count, confirmation):
     )
 
 
-def execute_group_cancellation(desk, request):
+def _original_execute_group_cancellation(desk, request):
     if request.get("operation") != "cancel_order_group":
         raise ValueError("Invalid cancellation operation")
 
@@ -2323,11 +2323,17 @@ def execute_non_mt5_position_action(desk, request):
         and action is not None
         and getattr(action, "operation", None) == operation
         and getattr(action, "symbol", None) == request["symbol"]
-        and cancel_side(getattr(action, "side", None))
-            == request["side"]
         and getattr(action, "verified", False) is True
         and str(getattr(action, "status", "")).lower() == "success"
     ):
+        # CanonicalPositionActionResult does not require a side.
+        # If a backend supplies one, reject contradictory identity.
+        reported_side = getattr(action, "side", None)
+
+        if reported_side not in (None, ""):
+            if cancel_side(reported_side) != request["side"]:
+                return "Position action not fully confirmed", response
+
         return "Backend reports verified success", response
 
     return "Position action not fully confirmed", response
@@ -2422,6 +2428,135 @@ def position_action_result_page(session, desk, request):
 
     return non_mt5_position_result_page(
         session, desk, request
+    )
+
+
+
+def non_mt5_cancellation_snapshot(desk, selection, symbol, side):
+    response = cancellation_state(desk, selection)
+
+    groups = getattr(response, "order_groups", None)
+
+    if groups is None:
+        raise ValueError("Order groups unavailable")
+
+    matching = [
+        row for row in groups
+        if str(row.symbol) == symbol
+        and cancel_side(row.side) == side
+    ]
+
+    # Existing agents may ignore order_type.
+    # Do not allow a narrower cancellation than their actual scope.
+    if len(matching) != 1:
+        raise ValueError("Missing or ambiguous cancellation scope")
+
+    row = matching[0]
+
+    order_type = str(
+        getattr(row, "display_type", "") or ""
+    ).upper()
+
+    classification = str(
+        getattr(row, "classification", "") or ""
+    ).lower()
+
+    if (
+        order_type != "LIMIT"
+        or classification not in ("", "entry_limit")
+        or getattr(row, "reduce_only", False)
+    ):
+        raise ValueError("Protective or unsupported order group")
+
+    count = int(row.order_count)
+
+    if count <= 0:
+        raise ValueError("Empty cancellation group")
+
+    order_ids = getattr(row, "order_ids", None)
+
+    if order_ids is not None:
+        order_ids = tuple(sorted(str(x) for x in order_ids))
+
+        if len(order_ids) != count or len(set(order_ids)) != count:
+            raise ValueError("Incomplete order identities")
+
+    return (
+        order_type,
+        count,
+        order_ids,
+        str(getattr(row, "total_size", None)),
+        str(getattr(row, "vwap", None)),
+        str(getattr(row, "min_price", None)),
+        str(getattr(row, "max_price", None)),
+    )
+
+
+def prepare_group_cancellation(desk, form):
+    request, count = _original_prepare_group_cancellation(
+        desk, form
+    )
+
+    if request["exchange"].lower() == "mt5":
+        return request, count
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    snapshot = non_mt5_cancellation_snapshot(
+        desk, selection, request["symbol"], request["side"]
+    )
+
+    if (
+        snapshot[0] != str(request.get("order_type", "")).upper()
+        or snapshot[1] != count
+    ):
+        raise ValueError("Cancellation scope changed")
+
+    request["_web_cancel_snapshot"] = snapshot
+
+    return request, count
+
+
+def execute_group_cancellation(desk, request):
+    if request.get("operation") != "cancel_order_group":
+        raise ValueError("Unsupported cancellation action")
+
+    if request["exchange"].lower() == "mt5":
+        return _original_execute_group_cancellation(
+            desk, request
+        )
+
+    expected = request.get("_web_cancel_snapshot")
+
+    if expected is None:
+        raise ValueError("Missing cancellation snapshot")
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    try:
+        current = non_mt5_cancellation_snapshot(
+            desk, selection,
+            request["symbol"], request["side"]
+        )
+    except ValueError:
+        return "Cancellation scope changed — review again", None
+
+    if current != expected:
+        return "Cancellation scope changed — review again", None
+
+    live = dict(request)
+    live.pop("_web_cancel_snapshot")
+
+    return _original_execute_group_cancellation(
+        desk, live
     )
 
 

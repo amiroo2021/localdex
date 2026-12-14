@@ -268,11 +268,13 @@ def test_non_mt5_order_type_preserved():
     form = cancellation_form("example")
     form["order_type"] = "LIMIT"
 
-    request, count = W.prepare_group_cancellation(d, form)
+    with pytest.raises(ValueError):
+        W.prepare_group_cancellation(d, form)
 
-    assert count == 10
-    assert request["order_type"] == "LIMIT"
-    assert "tickets" not in request
+    assert all(
+        call.args[0]["operation"] == "positions_orders"
+        for call in d.execute.call_args_list
+    )
 
 
 def test_group_cancel_requires_capability():
@@ -914,5 +916,289 @@ def test_non_mt5_wrong_operation_rejected():
                 "exchange": "example",
             }
         )
+
+    d.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("action,price", [
+    ("close_position", ""),
+    ("set_tp", "65000"),
+    ("set_sl", "45000"),
+])
+def test_non_mt5_canonical_result_without_side(action, price):
+    d = non_mt5_management_desk()
+
+    request = W.prepare_position_action(
+        d, non_mt5_management_form(action, price)
+    )
+
+    state = d.execute.return_value
+
+    result = SimpleNamespace(
+        success=True,
+        operation=action,
+        exchange="example",
+        account="account1",
+        position_action=SimpleNamespace(
+            operation=action,
+            symbol="BTCUSD",
+            verified=True,
+            status="success",
+        ),
+    )
+
+    d.reset_mock()
+    d.execute.side_effect = [state, result]
+
+    heading, response = W.execute_non_mt5_position_action(
+        d, request
+    )
+
+    assert heading == "Backend reports verified success"
+    assert response is result
+    assert d.execute.call_count == 2
+
+
+def test_non_mt5_contradictory_result_side():
+    d = non_mt5_management_desk()
+
+    request = W.prepare_position_action(
+        d, non_mt5_management_form()
+    )
+
+    state = d.execute.return_value
+
+    result = SimpleNamespace(
+        success=True,
+        operation="close_position",
+        exchange="example",
+        account="account1",
+        position_action=SimpleNamespace(
+            operation="close_position",
+            symbol="BTCUSD",
+            side="short",
+            verified=True,
+            status="success",
+        ),
+    )
+
+    d.reset_mock()
+    d.execute.side_effect = [state, result]
+
+    heading, response = W.execute_non_mt5_position_action(
+        d, request
+    )
+
+    assert heading == "Position action not fully confirmed"
+    assert response is result
+    assert d.execute.call_count == 2
+
+
+def non_mt5_cancel_desk():
+    d = cancellation_desk("example")
+
+    d.execute.return_value.order_groups = [
+        SimpleNamespace(
+            symbol="BTCUSD",
+            side="buy",
+            display_type="LIMIT",
+            classification="entry_limit",
+            reduce_only=False,
+            order_count=2,
+            order_ids=["a", "b"],
+            total_size="0.2",
+            vwap="50000",
+            min_price="49000",
+            max_price="51000",
+        ),
+    ]
+
+    return d
+
+
+def non_mt5_cancel_form():
+    form = cancellation_form("example")
+    form["order_type"] = "LIMIT"
+    return form
+
+
+def test_non_mt5_single_cancel_scope():
+    d = non_mt5_cancel_desk()
+
+    request, count = W.prepare_group_cancellation(
+        d, non_mt5_cancel_form()
+    )
+
+    assert count == 2
+    assert request["order_type"] == "LIMIT"
+    assert "_web_cancel_snapshot" in request
+    assert "tickets" not in request
+
+    assert all(
+        call.args[0]["operation"] == "positions_orders"
+        for call in d.execute.call_args_list
+    )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("reduce_only", True),
+    ("classification", "take_profit"),
+    ("classification", "stop_loss"),
+    ("order_ids", ["a"]),
+    ("order_ids", ["a", "a"]),
+])
+def test_non_mt5_unsafe_cancel_scope(field, value):
+    d = non_mt5_cancel_desk()
+
+    setattr(
+        d.execute.return_value.order_groups[0],
+        field, value
+    )
+
+    with pytest.raises(ValueError):
+        W.prepare_group_cancellation(
+            d, non_mt5_cancel_form()
+        )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("order_count", 3),
+    ("order_ids", ["a", "c"]),
+    ("total_size", "0.3"),
+    ("vwap", "52000"),
+])
+def test_non_mt5_cancel_scope_changed(field, value):
+    d = non_mt5_cancel_desk()
+
+    request, _ = W.prepare_group_cancellation(
+        d, non_mt5_cancel_form()
+    )
+
+    setattr(
+        d.execute.return_value.order_groups[0],
+        field, value
+    )
+
+    d.reset_mock()
+
+    heading, result = W.execute_group_cancellation(
+        d, request
+    )
+
+    assert "changed" in heading
+    assert result is None
+
+    assert all(
+        call.args[0]["operation"] == "positions_orders"
+        for call in d.execute.call_args_list
+    )
+
+
+def test_non_mt5_new_protective_group_blocks_cancel():
+    d = non_mt5_cancel_desk()
+
+    request, _ = W.prepare_group_cancellation(
+        d, non_mt5_cancel_form()
+    )
+
+    d.execute.return_value.order_groups.append(
+        SimpleNamespace(
+            symbol="BTCUSD",
+            side="buy",
+            display_type="STOP",
+            order_count=1,
+            reduce_only=True,
+        )
+    )
+
+    d.reset_mock()
+
+    heading, result = W.execute_group_cancellation(
+        d, request
+    )
+
+    assert "changed" in heading
+    assert result is None
+    assert d.execute.call_count == 1
+
+
+def test_non_mt5_cancel_preserves_other_scopes():
+    d = non_mt5_cancel_desk()
+
+    d.execute.return_value.order_groups.extend([
+        SimpleNamespace(
+            symbol="BTCUSD",
+            side="sell",
+            display_type="STOP",
+            order_count=1,
+        ),
+        SimpleNamespace(
+            symbol="ETHUSD",
+            side="buy",
+            display_type="LIMIT",
+            order_count=3,
+        ),
+    ])
+
+    request, count = W.prepare_group_cancellation(
+        d, non_mt5_cancel_form()
+    )
+
+    assert count == 2
+    assert request["symbol"] == "BTCUSD"
+    assert request["side"] == "buy"
+
+
+def test_non_mt5_cancel_exact_live_request():
+    d = non_mt5_cancel_desk()
+
+    request, _ = W.prepare_group_cancellation(
+        d, non_mt5_cancel_form()
+    )
+
+    state = d.execute.return_value
+
+    result = SimpleNamespace(
+        verified=True,
+        targeted_order_count=2,
+        cancelled_order_count=2,
+        remaining_target_count=0,
+        status="success",
+    )
+
+    response = SimpleNamespace(
+        operation="cancel_order_group",
+        exchange="example",
+        account="account1",
+        success=True,
+        cancel_group=result,
+    )
+
+    d.reset_mock()
+    d.execute.side_effect = [state, response]
+
+    heading, returned = W.execute_group_cancellation(
+        d, request
+    )
+
+    assert heading == "Cancellation verified"
+    assert returned is result
+
+    expected = dict(request)
+    expected.pop("_web_cancel_snapshot")
+    expected["dry_run"] = False
+
+    assert d.execute.call_count == 2
+    assert d.execute.call_args.args[0] == expected
+
+
+def test_non_mt5_cancel_missing_snapshot():
+    d = non_mt5_cancel_desk()
+
+    with pytest.raises(ValueError):
+        W.execute_group_cancellation(d, {
+            "operation": "cancel_order_group",
+            "exchange": "example",
+        })
 
     d.execute.assert_not_called()
