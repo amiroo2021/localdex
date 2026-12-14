@@ -1675,6 +1675,351 @@ def cancellation_result_page(session, desk, request):
     )
 
 
+
+POSITION_ACTIONS = {
+    "close_position": "Close Positions",
+    "set_tp": "Set TP",
+    "set_sl": "Set SL",
+}
+
+
+def mt5_position_state(desk, selection):
+    exchange = selection["exchange"]
+    account = selection["account"]
+
+    if exchange.lower() != "mt5":
+        raise ValueError("Unsupported position contract")
+
+    if exchange not in desk.list_exchanges():
+        raise ValueError("Exchange unavailable")
+
+    if (account, selection.get("chain", "")) not in account_options(
+        desk.list_accounts(exchange)
+    ):
+        raise ValueError("Account unavailable")
+
+    request = {
+        "operation": "positions_orders",
+        "exchange": exchange,
+        "account": account,
+    }
+
+    if selection.get("chain"):
+        request["chain"] = selection["chain"]
+
+    response = desk.execute(request)
+
+    if (
+        not response.success
+        or response.operation != "positions_orders"
+        or response.exchange != exchange
+        or response.account != account
+        or response.positions is None
+    ):
+        raise RuntimeError("Position state unavailable")
+
+    return response
+
+
+def mt5_position_groups(response):
+    groups = {}
+    seen = set()
+
+    for row in response.positions:
+        symbol = str(row.symbol or "").strip()
+        side = cancel_side(row.side)
+        tickets = getattr(row, "tickets", None)
+        count = getattr(row, "count", None)
+
+        if not symbol or side not in {"buy", "sell"}:
+            raise ValueError("Invalid position group")
+
+        if not isinstance(tickets, (list, tuple)) or not tickets:
+            raise ValueError("Missing position tickets")
+
+        if count is None or int(count) != len(tickets):
+            raise ValueError("Incomplete position group")
+
+        key = (symbol, side)
+        group = groups.setdefault(key, [])
+
+        for ticket in tickets:
+            raw = str(ticket).strip()
+
+            if not raw.isascii() or not raw.isdigit():
+                raise ValueError("Invalid position ticket")
+
+            value = int(raw)
+
+            if value <= 0 or value in seen:
+                raise ValueError("Invalid or duplicate ticket")
+
+            seen.add(value)
+            group.append(value)
+
+    return groups
+
+
+def mt5_position_controls(session, desk, selection):
+    response = mt5_position_state(desk, selection)
+    groups = mt5_position_groups(response)
+    caps = set(desk.capabilities(selection["exchange"]))
+
+    content = (
+        '<h2>Manage Positions</h2>'
+        + futures_positions(response.positions)
+    )
+
+    for (symbol, side), tickets in groups.items():
+        content += (
+            '<div class="tile"><strong>'
+            + read_direction(side)
+            + ' ' + esc(symbol)
+            + ' — ' + str(len(tickets)) + ' positions'
+            + '</strong>'
+        )
+
+        for operation, label in POSITION_ACTIONS.items():
+            if operation not in caps:
+                continue
+
+            values = {
+                **selection,
+                "csrf": session.csrf,
+                "symbol": symbol,
+                "side": side,
+                "action": operation,
+            }
+
+            content += (
+                '<form method="post" '
+                'action="/futures/position-preview">'
+                + order_hidden_fields(values)
+            )
+
+            if operation == "close_position":
+                content += order_hidden_fields({"price": ""})
+            else:
+                content += (
+                    '<label>' + esc(label) + ' price'
+                    '<input name="price" inputmode="decimal" '
+                    'maxlength="37" required></label>'
+                )
+
+            content += (
+                '<button type="submit">'
+                + esc(label)
+                + '</button></form>'
+            )
+
+        content += '</div>'
+
+    return content
+
+
+def prepare_mt5_position_action(desk, form):
+    operation = form["action"]
+
+    if operation not in POSITION_ACTIONS:
+        raise ValueError("Unsupported action")
+
+    selection = {
+        key: form[key]
+        for key in ("exchange", "account", "chain")
+    }
+
+    if selection["exchange"].lower() != "mt5":
+        raise ValueError("Unsupported position contract")
+
+    if operation not in desk.capabilities(selection["exchange"]):
+        raise ValueError("Action unavailable")
+
+    response = mt5_position_state(desk, selection)
+    groups = mt5_position_groups(response)
+
+    key = (form["symbol"], form["side"])
+    tickets = groups.get(key)
+
+    if not tickets:
+        raise ValueError("Position group unavailable")
+
+    request = {
+        "operation": operation,
+        "exchange": selection["exchange"],
+        "account": selection["account"],
+        "symbol": key[0],
+        "side": key[1],
+        "tickets": sorted(tickets),
+    }
+
+    if selection["chain"]:
+        request["chain"] = selection["chain"]
+
+    if operation == "close_position":
+        if form["price"]:
+            raise ValueError("Unexpected price")
+    else:
+        request["price"] = positive_order_decimal(form["price"])
+
+    return request
+
+
+def mt5_position_review(session, request, confirmation):
+    label = POSITION_ACTIONS[request["operation"]]
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Confirm ' + esc(label) + '</h2>'
+        + read_fields([
+            ("Exchange", request["exchange"]),
+            ("Account", request["account"]),
+            ("Instrument", request["symbol"]),
+            ("Side", request["side"].upper()),
+            ("Positions", len(request["tickets"])),
+            ("Price", request.get("price")),
+        ])
+        + '<p class="notice">'
+          'This action applies to every position in the selected '
+          'instrument and side group. The opposite side and other '
+          'instruments are not targeted.'
+          '</p>'
+        + '<form method="post" action="/futures/position-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live '
+        + esc(label)
+        + '</button></form>'
+        + discovery_link(
+            "/futures", "Back to positions",
+            exchange=request["exchange"],
+            account=request["account"],
+            chain=request.get("chain", ""),
+            operation="manage_positions",
+        )
+        + '</section>'
+    )
+
+
+def execute_mt5_position_action(desk, request):
+    operation = request.get("operation")
+
+    if (
+        operation not in POSITION_ACTIONS
+        or request.get("exchange", "").lower() != "mt5"
+    ):
+        raise ValueError("Unsupported position action")
+
+    if operation not in desk.capabilities(request["exchange"]):
+        raise ValueError("Action unavailable")
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    # Re-read the complete group before any write.
+    response = mt5_position_state(desk, selection)
+    groups = mt5_position_groups(response)
+
+    current = groups.get(
+        (request["symbol"], request["side"]), []
+    )
+
+    if not current or sorted(current) != request["tickets"]:
+        return "Position group changed — review again", None
+
+    live = dict(request)
+    live["dry_run"] = False
+
+    response = desk.execute(live)
+
+    if (
+        response.operation != operation
+        or response.exchange != request["exchange"]
+        or response.account != request["account"]
+    ):
+        raise RuntimeError("Unexpected position response")
+
+    action = getattr(response, "position_action", None)
+
+    if (
+        response.success
+        and action is not None
+        and action.operation == operation
+        and action.symbol == request["symbol"]
+        and action.verified is True
+        and str(action.status).lower() == "success"
+    ):
+        return "Backend reports verified success", response
+
+    return "Position action not fully confirmed", response
+
+
+def mt5_position_result_page(session, desk, request):
+    try:
+        heading, response = execute_mt5_position_action(
+            desk, request
+        )
+    except Exception:
+        heading = "Position action outcome uncertain"
+        response = None
+
+    content = read_fields([
+        ("Action", POSITION_ACTIONS[request["operation"]]),
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"].upper()),
+        ("Requested positions", len(request["tickets"])),
+        ("Requested price", request.get("price")),
+    ])
+
+    if response is not None:
+        data = getattr(response, "data", None) or {}
+
+        if isinstance(data, dict):
+            failed = data.get("failed")
+
+            content += read_fields([
+                ("Targeted", data.get("targeted")),
+                ("Succeeded", data.get("succeeded")),
+                ("Failed", len(failed) if isinstance(failed, list)
+                 else None),
+            ])
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    try:
+        fresh = mt5_position_state(desk, selection)
+        refreshed = futures_positions(fresh.positions)
+    except Exception:
+        refreshed = (
+            '<p>Unable to refresh positions. '
+            'Check account state before another action.</p>'
+        )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(heading) + '</h2>'
+        + content
+        + refreshed
+        + discovery_link(
+            "/futures", "Return to Manage Positions",
+            **selection, operation="manage_positions"
+        )
+        + '</section>'
+    )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -1837,6 +2182,21 @@ def discovery_page(session, path, desk, query):
         status, content = (futures_management_page if operation in FUTURES_MANAGEMENT_OPERATIONS.values() else futures_read_page)(
             desk, exchange, account, chain, operation
         )
+
+        if (
+            operation == "manage_positions"
+            and exchange.lower() == "mt5"
+            and status == 200
+        ):
+            try:
+                content = mt5_position_controls(
+                    session, desk, selection
+                )
+            except Exception:
+                status = 502
+                content = (
+                    '<p>Unable to load complete position groups.</p>'
+                )
 
         if (
             operation == "cancel_orders"
@@ -2118,7 +2478,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             "/login", "/logout", "/futures/resolve",
             "/futures/order-preview",
             "/futures/order-confirm",
-            "/futures/order-edit", "/futures/cancel-preview", "/futures/cancel-confirm",
+            "/futures/order-edit", "/futures/cancel-preview", "/futures/cancel-confirm", "/futures/position-preview", "/futures/position-confirm",
         }:
             self._respond(404, page("<h2>Not found</h2>"))
             return
@@ -2132,6 +2492,121 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         token = self._token()
         csrf = form.get("csrf", "")
 
+
+
+        if path in {
+            "/futures/position-preview",
+            "/futures/position-confirm",
+        }:
+            auth = self.server.auth
+
+            if path == "/futures/position-confirm":
+                if set(form) != {"csrf", "confirmation"}:
+                    self._respond(
+                        400, page("<h2>Invalid request</h2>")
+                    )
+                    return
+
+                status, session, request = consume_order_preview(
+                    auth, token, csrf, form["confirmation"]
+                )
+
+                if status != 200:
+                    self._respond(
+                        status,
+                        page("<h2>Confirmation unavailable</h2>")
+                    )
+                    return
+
+                if (
+                    request.get("operation") not in POSITION_ACTIONS
+                    or request.get("exchange", "").lower() != "mt5"
+                ):
+                    self._respond(
+                        409, page("<h2>Wrong confirmation type</h2>")
+                    )
+                    return
+
+                try:
+                    body = mt5_position_result_page(
+                        session,
+                        self.server.desk("/futures"),
+                        request,
+                    )
+                except Exception:
+                    self._respond(
+                        502,
+                        page("<h2>Position outcome uncertain</h2>")
+                    )
+                    return
+
+                self._respond(200, body)
+                return
+
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    session.csrf.encode("utf-8"),
+                    csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            if set(form) != {
+                "csrf", "exchange", "account", "chain",
+                "symbol", "side", "action", "price",
+            }:
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            try:
+                request = prepare_mt5_position_action(
+                    self.server.desk("/futures"), form
+                )
+            except ValueError:
+                self._respond(
+                    422, page("<h2>Invalid position action</h2>")
+                )
+                return
+            except Exception:
+                self._respond(
+                    502, page("<h2>Unable to review positions</h2>")
+                )
+                return
+
+            confirmation = secrets.token_urlsafe(32)
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(
+                        403, page("<h2>Access denied</h2>")
+                    )
+                    return
+
+                auth.order_previews[token] = (
+                    confirmation,
+                    auth.clock() + ORDER_PREVIEW_TTL,
+                    dict(request),
+                )
+
+            self._respond(
+                200,
+                mt5_position_review(
+                    session, request, confirmation
+                ),
+            )
+            return
 
         if path in {
             "/futures/cancel-preview",

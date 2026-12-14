@@ -357,3 +357,255 @@ def test_new_order_cannot_execute_as_cancellation():
         )
 
     d.execute.assert_not_called()
+
+
+def mt5_management_desk():
+    d = Mock()
+    d.list_exchanges.return_value = ["mt5"]
+    d.list_accounts.return_value = ["account1"]
+    d.capabilities.return_value = [
+        "positions_orders",
+        "close_position",
+        "set_tp",
+        "set_sl",
+    ]
+
+    def position(symbol, side, tickets):
+        return SimpleNamespace(
+            symbol=symbol,
+            side=side,
+            tickets=tickets,
+            count=len(tickets),
+            size="0.2",
+            entry_price="50000",
+            pnl="10",
+            tp=None,
+            sl=None,
+        )
+
+    d.execute.return_value = SimpleNamespace(
+        success=True,
+        operation="positions_orders",
+        exchange="mt5",
+        account="account1",
+        positions=[
+            position("BTCUSD", "long", [101, 102]),
+            position("BTCUSD", "short", [103]),
+            position("ETHUSD", "long", [104]),
+            position("BTCUSD", "long", [105]),
+        ],
+    )
+
+    return d
+
+
+def mt5_management_form(action="close_position", price=""):
+    return {
+        "exchange": "mt5",
+        "account": "account1",
+        "chain": "",
+        "symbol": "BTCUSD",
+        "side": "buy",
+        "action": action,
+        "price": price,
+    }
+
+
+@pytest.mark.parametrize("action,price", [
+    ("close_position", ""),
+    ("set_tp", "65000"),
+    ("set_sl", "45000"),
+])
+def test_mt5_position_action_complete_group(action, price):
+    d = mt5_management_desk()
+
+    request = W.prepare_mt5_position_action(
+        d, mt5_management_form(action, price)
+    )
+
+    assert request["operation"] == action
+    assert request["symbol"] == "BTCUSD"
+    assert request["side"] == "buy"
+    assert request["tickets"] == [101, 102, 105]
+
+    assert "ticket" not in request
+    assert "magic" not in request
+    assert "volume" not in request
+
+    if price:
+        assert request["price"] == price
+    else:
+        assert "price" not in request
+
+    assert d.execute.call_count == 1
+    assert d.execute.call_args.args[0]["operation"] == (
+        "positions_orders"
+    )
+
+
+@pytest.mark.parametrize("side,tickets", [
+    ("buy", [101, 102, 105]),
+    ("sell", [103]),
+])
+def test_mt5_position_side_isolation(side, tickets):
+    d = mt5_management_desk()
+    form = mt5_management_form()
+    form["side"] = side
+
+    request = W.prepare_mt5_position_action(d, form)
+    assert request["tickets"] == tickets
+
+
+def test_mt5_position_instrument_isolation():
+    d = mt5_management_desk()
+    form = mt5_management_form()
+    form["symbol"] = "ETHUSD"
+
+    request = W.prepare_mt5_position_action(d, form)
+    assert request["tickets"] == [104]
+
+
+@pytest.mark.parametrize("price", [
+    "", "0", "-1", "NaN", "Infinity", "abc",
+])
+def test_mt5_invalid_protection_price(price):
+    d = mt5_management_desk()
+
+    with pytest.raises(ValueError):
+        W.prepare_mt5_position_action(
+            d, mt5_management_form("set_tp", price)
+        )
+
+
+def test_mt5_incomplete_position_group():
+    d = mt5_management_desk()
+    d.execute.return_value.positions[0].count = 3
+
+    with pytest.raises(ValueError):
+        W.prepare_mt5_position_action(
+            d, mt5_management_form()
+        )
+
+
+def test_mt5_duplicate_position_ticket():
+    d = mt5_management_desk()
+    d.execute.return_value.positions[1].tickets = [101]
+
+    with pytest.raises(ValueError):
+        W.prepare_mt5_position_action(
+            d, mt5_management_form()
+        )
+
+
+def test_mt5_unsupported_position_action():
+    d = mt5_management_desk()
+    d.capabilities.return_value = ["positions_orders"]
+
+    with pytest.raises(ValueError):
+        W.prepare_mt5_position_action(
+            d, mt5_management_form()
+        )
+
+    d.execute.assert_not_called()
+
+
+def test_mt5_changed_position_group_no_write():
+    d = mt5_management_desk()
+
+    request = W.prepare_mt5_position_action(
+        d, mt5_management_form()
+    )
+
+    row = d.execute.return_value.positions[0]
+    row.tickets.append(106)
+    row.count += 1
+
+    d.reset_mock()
+
+    heading, response = W.execute_mt5_position_action(
+        d, request
+    )
+
+    assert "changed" in heading
+    assert response is None
+    assert d.execute.call_count == 1
+    assert d.execute.call_args.args[0]["operation"] == (
+        "positions_orders"
+    )
+
+
+@pytest.mark.parametrize("action,price", [
+    ("close_position", ""),
+    ("set_tp", "65000"),
+    ("set_sl", "45000"),
+])
+def test_mt5_position_live_request(action, price):
+    d = mt5_management_desk()
+
+    request = W.prepare_mt5_position_action(
+        d, mt5_management_form(action, price)
+    )
+
+    state = d.execute.return_value
+
+    result = SimpleNamespace(
+        success=True,
+        operation=action,
+        exchange="mt5",
+        account="account1",
+        position_action=SimpleNamespace(
+            operation=action,
+            symbol="BTCUSD",
+            verified=True,
+            status="success",
+        ),
+    )
+
+    d.reset_mock()
+    d.execute.side_effect = [state, result]
+
+    heading, response = W.execute_mt5_position_action(
+        d, request
+    )
+
+    assert heading == "Backend reports verified success"
+    assert response is result
+    assert d.execute.call_count == 2
+    assert d.execute.call_args.args[0] == {
+        **request,
+        "dry_run": False,
+    }
+
+    live = d.execute.call_args.args[0]
+
+    assert "tp" not in live
+    assert "sl" not in live
+    assert "ticket" not in live
+
+
+def test_mt5_position_timeout_no_retry():
+    d = mt5_management_desk()
+
+    request = W.prepare_mt5_position_action(
+        d, mt5_management_form()
+    )
+
+    state = d.execute.return_value
+    d.reset_mock()
+    d.execute.side_effect = [state, TimeoutError()]
+
+    with pytest.raises(TimeoutError):
+        W.execute_mt5_position_action(d, request)
+
+    assert d.execute.call_count == 2
+
+
+def test_mt5_position_wrong_confirmation_type():
+    d = Mock()
+
+    with pytest.raises(ValueError):
+        W.execute_mt5_position_action(
+            d, {"operation": "new_order", "exchange": "mt5"}
+        )
+
+    d.execute.assert_not_called()
