@@ -1559,7 +1559,7 @@ def _submit_arcus_ladder_batch(
     timestamp_ns: Optional[int] = None,
     good_til_time_us: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """POST /v1/batchPlaceOrders for one chunk of children (≤10).
+    """POST /v1/batchPlaceOrders for one chunk of children.
 
     Each child is signed with its own typed payload; the `X-Signature` header
     is set to the first child's signature (Arcus verifies per-element). The

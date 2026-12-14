@@ -3399,6 +3399,7 @@ def futures_ladder_result_page(session, request, outcome, response):
                 "submitted_volume",
             ),
             ("Backend verified", "verified"),
+            ("Backend batch count", "batch_count"),
             ("Exchange rejection reason", "exchange_reason"),
             ("Rate limited", "rate_limited"),
         ):
@@ -3406,6 +3407,41 @@ def futures_ladder_result_page(session, request, outcome, response):
                 label,
                 getattr(result, attribute, None),
             ))
+
+    batch_details = ""
+    batches = getattr(result, "batches", None)
+
+    if isinstance(batches, (list, tuple)):
+        for index, batch in enumerate(batches, 1):
+            if not isinstance(batch, dict):
+                continue
+
+            batch_fields = []
+
+            for label, key in (
+                ("Submitted", "submitted"),
+                ("Acknowledged", "accepted"),
+                ("Rejected", "rejected"),
+                ("Uncertain", "uncertain"),
+                ("Exchange response count", "response_count"),
+                ("Acknowledged volume", "accepted_volume"),
+                ("Complete acknowledgement", "ok"),
+            ):
+                value = batch.get(key)
+                if isinstance(value, (str, int, float, bool)):
+                    batch_fields.append((label, value))
+
+            if batch_fields:
+                batch_details += (
+                    "<h3>Batch " + str(index) + "</h3>"
+                    + read_fields(batch_fields)
+                )
+
+    if batch_details:
+        batch_details = (
+            "<h2>Backend batch details</h2>"
+            + batch_details
+        )
 
     if outcome in {"changed", "unavailable", "wrong_type"}:
         notice = "No ladder was submitted by this confirmation."
@@ -3436,6 +3472,7 @@ def futures_ladder_result_page(session, request, outcome, response):
         + '<h2>' + esc(headings.get(outcome, "Outcome uncertain"))
         + '</h2>'
         + read_fields(fields)
+        + batch_details
         + '<p class="notice">' + esc(notice) + '</p>'
         + discovery_link(
             "/futures", "Open Positions & Orders",
