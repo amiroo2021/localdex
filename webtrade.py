@@ -1250,6 +1250,116 @@ def instrument_resolution_page(
         )
 
 
+
+FUTURES_MANAGEMENT_OPERATIONS = {
+    "Cancel Orders": "cancel_orders",
+    "Manage Positions": "manage_positions",
+}
+
+
+def futures_management_actions(capabilities, operation):
+    caps = set(capabilities)
+
+    if operation == "cancel_orders":
+        definitions = (
+            ("cancel_order", "Cancel Individual Order"),
+            ("cancel_order_group", "Cancel Order Group"),
+            ("cancel_orders", "Cancel Orders"),
+            ("cancel_all_orders", "Cancel All Orders"),
+        )
+    elif operation == "manage_positions":
+        definitions = (
+            ("close_position", "Close Position"),
+            ("set_tp", "Set Take Profit"),
+            ("set_sl", "Set Stop Loss"),
+        )
+    else:
+        return []
+
+    return [
+        (action, label)
+        for action, label in definitions
+        if action in caps
+    ]
+
+
+def futures_management_page(
+    desk, exchange, account, chain, operation
+):
+    if operation not in FUTURES_MANAGEMENT_OPERATIONS.values():
+        return 404, '<p class="notice">Unknown operation.</p>'
+
+    try:
+        caps = desk.capabilities(exchange)
+
+        actions = futures_management_actions(caps, operation)
+
+        if not actions:
+            return 422, (
+                '<p class="notice">'
+                'No supported management actions were advertised.'
+                '</p>'
+            )
+
+        request = {
+            "operation": "positions_orders",
+            "exchange": exchange,
+            "account": account,
+        }
+
+        if chain:
+            request["chain"] = chain
+
+        response = desk.execute(request)
+
+        if (
+            not getattr(response, "success", False)
+            or response.operation != "positions_orders"
+            or response.exchange != exchange
+            or response.account != account
+        ):
+            return 502, (
+                '<p class="notice">'
+                'Unable to retrieve current account state.'
+                '</p>'
+            )
+
+        if operation == "cancel_orders":
+            heading = "Cancel Orders"
+            content = futures_order_groups(response)
+        else:
+            heading = "Manage Positions"
+            content = futures_positions(
+                getattr(response, "positions", None)
+            )
+
+        controls = "".join(
+            '<button type="button" disabled>'
+            + esc(label)
+            + '</button>'
+            for _, label in actions
+        )
+
+        return 200, (
+            '<h2>' + esc(heading) + '</h2>'
+            + content
+            + '<h3>Supported actions</h3>'
+            + '<div class="tiles">'
+            + controls
+            + '</div>'
+            + '<p class="notice">'
+            'Management execution is not yet enabled.'
+            '</p>'
+        )
+
+    except Exception:
+        return 502, (
+            '<p class="notice">'
+            'Unable to retrieve current account state.'
+            '</p>'
+        )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -1288,7 +1398,7 @@ def discovery_page(session, path, desk, query):
             (operation and not account)
             or (operation and path != "/futures")
             or (operation and operation not in
-                {*FUTURES_READ_OPERATIONS.values(), "new_order"})
+                {*(tuple(FUTURES_READ_OPERATIONS.values()) + tuple(FUTURES_MANAGEMENT_OPERATIONS.values()) + ('new_order',)), "new_order"})
             or (account and not exchange)
             or (chain and not account)
             or any(not v[0] for v in params.values()
@@ -1377,6 +1487,13 @@ def discovery_page(session, path, desk, query):
         if path == "/futures" and label in operations
     }
 
+    if path == "/futures":
+        enabled_reads.update({
+            label: action
+            for label, action in FUTURES_MANAGEMENT_OPERATIONS.items()
+            if label in operations
+        })
+
     if operation == "new_order":
         if "New Order" not in operations:
             return render(
@@ -1402,7 +1519,7 @@ def discovery_page(session, path, desk, query):
                 404,
             )
 
-        status, content = futures_read_page(
+        status, content = (futures_management_page if operation in FUTURES_MANAGEMENT_OPERATIONS.values() else futures_read_page)(
             desk, exchange, account, chain, operation
         )
 
