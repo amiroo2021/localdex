@@ -1630,67 +1630,66 @@ def _extract_response_order_id(payload: Any) -> Optional[str]:
     return None
 
 
-def _ladder_distribution_weights(order_count: int, distribution: str) -> List[Decimal]:
+def _ladder_distribution_weights(
+    order_count: int,
+    distribution: str,
+) -> List[Decimal]:
+    """Delegate distribution weights to shared fixed-sigma math."""
+    from ..ladder_math import ladder_distribution_weights
+
     if order_count <= 0:
         return []
-    distribution_key = str(distribution or "").strip().lower()
-    if distribution_key == "uniform":
-        return [Decimal("1")] * order_count
-    if distribution_key != "half_gaussian":
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-    if order_count == 1:
-        return [Decimal("1")]
-    import math
 
-    weights: List[Decimal] = []
-    span = Decimal(order_count - 1)
-    for index in range(order_count):
-        z = Decimal("3") * (span - Decimal(index)) / span
-        weights.append(Decimal(str(math.exp(-(float(z) ** 2) / 2.0))))
-    return weights
+    return ladder_distribution_weights(
+        order_count,
+        str(distribution or "").strip().lower(),
+    )
 
 
-def _build_ladder_prices(start_price: Decimal, end_price: Decimal, order_count: int, step_price: Decimal) -> List[Decimal]:
+def _build_ladder_prices(
+    start_price: Decimal,
+    end_price: Decimal,
+    order_count: int,
+    step_price: Decimal,
+) -> List[Decimal]:
+    """Preserve downward rounding preference and midpoint semantics."""
+    from ..ladder_math import build_ladder_prices
+
     if order_count <= 0:
         return []
-    if order_count == 1:
-        return [_rise_quantize_to_step((start_price + end_price) / Decimal("2"), step_price)]
-    step = (end_price - start_price) / Decimal(order_count - 1)
-    prices = [_rise_quantize_to_step(start_price + (step * Decimal(index)), step_price) for index in range(order_count)]
-    if start_price <= end_price:
-        for index in range(1, len(prices)):
-            if prices[index] < prices[index - 1]:
-                prices[index] = prices[index - 1]
-    else:
-        for index in range(1, len(prices)):
-            if prices[index] > prices[index - 1]:
-                prices[index] = prices[index - 1]
-    return prices
+
+    if not step_price.is_finite() or step_price <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    return build_ladder_prices(
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        price_increment=step_price,
+        rounding="down",
+        single_order="midpoint",
+        allow_duplicate_prices=True,
+    )
 
 
-def _allocate_ladder_sizes(total_volume: Decimal, order_count: int, step_size: Decimal, distribution: str) -> Tuple[List[Decimal], Decimal]:
-    if step_size <= 0:
+def _allocate_ladder_sizes(
+    total_volume: Decimal,
+    order_count: int,
+    step_size: Decimal,
+    distribution: str,
+) -> Tuple[List[Decimal], Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from ..ladder_math import allocate_ladder_sizes
+
+    if not step_size.is_finite() or step_size <= 0:
         raise ValueError("INVALID_INCREMENT")
-    total_units = int((total_volume / step_size).to_integral_value(rounding=ROUND_DOWN))
-    if total_units < order_count:
-        raise ValueError("INSUFFICIENT_VOLUME_FOR_ORDER_COUNT")
-    weights = _ladder_distribution_weights(order_count, distribution)
-    if not weights:
-        raise ValueError("INVALID_ORDER_COUNT")
-    total_weight = sum(weights, Decimal("0"))
-    if total_weight <= 0:
-        raise ValueError("INVALID_DISTRIBUTION")
-    raw_units = [Decimal(total_units) * weight / total_weight for weight in weights]
-    base_units = [int(unit.to_integral_value(rounding=ROUND_DOWN)) for unit in raw_units]
-    residual = total_units - sum(base_units)
-    remainders = [raw_units[index] - Decimal(base_units[index]) for index in range(order_count)]
-    allocation = list(base_units)
-    if residual > 0:
-        order_indices = sorted(range(order_count), key=lambda index: (remainders[index], -index), reverse=True)
-        for index in order_indices[:residual]:
-            allocation[index] += 1
-    sizes = [Decimal(units) * step_size for units in allocation]
-    return sizes, Decimal(total_units) * step_size
+
+    return allocate_ladder_sizes(
+        total_volume=total_volume,
+        order_count=order_count,
+        increment=step_size,
+        distribution=distribution,
+    )
 
 
 def _build_rise_ladder_children(
@@ -1705,23 +1704,139 @@ def _build_rise_ladder_children(
     step_price: Decimal,
     min_order_size: Decimal,
 ) -> Tuple[List[Dict[str, Any]], Decimal, int]:
-    prices = _build_ladder_prices(start_price, end_price, order_count, step_price)
-    sizes, submitted_volume = _allocate_ladder_sizes(total_volume, order_count, step_size, distribution)
+    """Build and validate the entire ladder before submission."""
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if order_count <= 0:
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if distribution not in {
+        "uniform",
+        "half_gaussian",
+        "gaussian",
+    }:
+        raise ValueError("INVALID_DISTRIBUTION")
+
+    if not all(
+        isinstance(value, Decimal)
+        and value.is_finite()
+        and value > 0
+        for value in (
+            total_volume,
+            start_price,
+            end_price,
+            step_size,
+            step_price,
+        )
+    ):
+        raise ValueError("INVALID_LADDER_CONSTRAINT")
+
+    if (
+        not isinstance(min_order_size, Decimal)
+        or not min_order_size.is_finite()
+        or min_order_size < 0
+    ):
+        raise ValueError("INVALID_MINIMUM_ORDER_SIZE")
+
+    if side == "buy" and end_price >= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    if side == "sell" and end_price <= start_price:
+        raise ValueError("INVALID_LADDER_DIRECTION")
+
+    min_qty = max(step_size, min_order_size)
+
+    prices = _build_ladder_prices(
+        start_price,
+        end_price,
+        order_count,
+        step_price,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total_volume,
+        size_increment=step_size,
+        distribution=distribution,
+        min_qty=min_qty,
+    )
+
+    if len(prices) != order_count:
+        raise ValueError("LADDER_PRICE_COUNT_MISMATCH")
+
+    if len(sizes) != order_count:
+        raise ValueError("LADDER_SIZE_COUNT_MISMATCH")
+
+    submitted_volume = sum(sizes, Decimal("0"))
+
+    if submitted_volume > total_volume:
+        raise ValueError("LADDER_VOLUME_BUDGET_EXCEEDED")
+
     rows: List[Dict[str, Any]] = []
-    omitted_below_minimum = 0
+
     for price, size in zip(prices, sizes):
-        if size <= 0:
-            continue
-        if size < min_order_size:
-            omitted_below_minimum += 1
-            continue
-        if rows and rows[-1]["price"] == price:
-            rows[-1]["size"] += size
-            continue
-        rows.append({"side": side, "price": price, "size": size})
-    rows = [row for row in rows if row["size"] > 0]
-    rows.sort(key=lambda row: row["price"], reverse=(side == "buy"))
-    return rows, submitted_volume, omitted_below_minimum
+        if not min(start_price, end_price) <= price <= max(
+            start_price, end_price
+        ):
+            raise ValueError("LADDER_PRICE_OUTSIDE_RANGE")
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=step_price,
+            size_increment=step_size,
+            min_qty=min_qty,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        # Confirm that the existing submission quantizer
+        # will not alter the centrally planned children.
+
+        if _rise_quantize_to_step(
+            price, step_price
+        ) != price:
+            raise ValueError("RISE_PRICE_QUANTIZATION_MISMATCH")
+
+        if _rise_quantize_to_step(
+            size, step_size
+        ) != size:
+            raise ValueError("RISE_SIZE_QUANTIZATION_MISMATCH")
+
+        # Rise submits integer price ticks and size steps.
+
+        price_ticks = _rise_steps(price, step_price)
+        size_steps = _rise_steps(size, step_size)
+
+        if (
+            price_ticks <= 0
+            or Decimal(price_ticks) * step_price != price
+        ):
+            raise ValueError("RISE_PRICE_TICKS_MISMATCH")
+
+        if (
+            size_steps <= 0
+            or Decimal(size_steps) * step_size != size
+        ):
+            raise ValueError("RISE_SIZE_STEPS_MISMATCH")
+
+        rows.append({
+            "side": side,
+            "price": price,
+            "size": size,
+        })
+
+    # Never merge duplicate prices or omit children.
+    # An impossible complete ladder must fail preflight.
+
+    return rows, submitted_volume, 0
 
 
 def _submit_rise_limit_order(
@@ -3936,15 +4051,26 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation="ladder", exchange=name, account=account, code="MISSING_SYMBOL", message="Symbol is required.")
     if requested_side not in RISE_SIDE_TO_INT:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_SIDE", message="Side must be buy or sell.")
-    if distribution not in {"uniform", "half_gaussian"}:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_DISTRIBUTION", message="Distribution must be uniform or half_gaussian.")
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
+        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_DISTRIBUTION", message="Distribution must be uniform, half_gaussian or gaussian.")
     if requested_tif not in RISE_TIF_TO_INT:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_TIME_IN_FORCE", message="Time in force must be one of GTC, GTT, FOK, or IOC.")
     if order_count <= 0:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_ORDER_COUNT", message="Order count must be positive.")
-    if total_volume is None or total_volume <= 0:
+    if (
+        total_volume is None
+        or not total_volume.is_finite()
+        or total_volume <= 0
+    ):
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_VOLUME", message="Total volume must be positive.")
-    if start_price is None or start_price <= 0 or end_price is None or end_price <= 0:
+    if (
+        start_price is None
+        or end_price is None
+        or not start_price.is_finite()
+        or not end_price.is_finite()
+        or start_price <= 0
+        or end_price <= 0
+    ):
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_PRICE", message="Start and end price must be positive.")
     if requested_side == "buy" and end_price >= start_price:
         return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_LADDER_DIRECTION", message="BUY ladders require end price below start price.")
@@ -3957,23 +4083,59 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         market = _resolve_market_by_symbol(requested_symbol, cache)
         if market is None:
             return make_failure(operation="ladder", exchange=name, account=account, code="INSTRUMENT_NOT_FOUND", message="Instrument not found.")
-        step_price = _decimal_or_none(market.get("step_price"))
-        step_size = _decimal_or_none(market.get("step_size"))
-        min_order_size = _decimal_or_none(market.get("min_order_size")) or Decimal("0")
-        if step_price is None or step_price <= 0 or step_size is None or step_size <= 0:
-            raise RuntimeError("Rise market metadata missing step sizes")
+        try:
+            step_price = Decimal(str(market.get("step_price")))
+            step_size = Decimal(str(market.get("step_size")))
 
-        children, planned_submitted_volume, omitted_below_minimum = _build_rise_ladder_children(
-            side=requested_side,
-            distribution=distribution,
-            order_count=order_count,
-            total_volume=total_volume,
-            start_price=start_price,
-            end_price=end_price,
-            step_size=step_size,
-            step_price=step_price,
-            min_order_size=min_order_size,
-        )
+            raw_minimum = market.get("min_order_size")
+
+            min_order_size = (
+                Decimal("0")
+                if raw_minimum is None or raw_minimum == ""
+                else Decimal(str(raw_minimum))
+            )
+
+            if not all(
+                value.is_finite() and value > 0
+                for value in (step_price, step_size)
+            ):
+                raise ValueError("Invalid Rise market increments")
+
+            if (
+                not min_order_size.is_finite()
+                or min_order_size < 0
+            ):
+                raise ValueError("Invalid Rise minimum order size")
+
+        except (ValueError, ArithmeticError, TypeError) as exc:
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=account,
+                code="INVALID_MARKET_METADATA",
+                message=sanitize_error_message(str(exc)),
+            )
+
+        try:
+            children, planned_submitted_volume, omitted_below_minimum = _build_rise_ladder_children(
+                side=requested_side,
+                distribution=distribution,
+                order_count=order_count,
+                total_volume=total_volume,
+                start_price=start_price,
+                end_price=end_price,
+                step_size=step_size,
+                step_price=step_price,
+                min_order_size=min_order_size,
+            )
+        except (ValueError, ArithmeticError, TypeError) as exc:
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=account,
+                code="LADDER_PREFLIGHT_FAILED",
+                message=sanitize_error_message(str(exc)),
+            )
         if not children:
             return make_failure(operation="ladder", exchange=name, account=account, code="NO_VALID_CHILDREN", message="No valid ladder children remained after quantization.")
 
