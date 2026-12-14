@@ -2020,6 +2020,411 @@ def mt5_position_result_page(session, desk, request):
     )
 
 
+
+def non_mt5_position_state(desk, selection):
+    exchange = selection["exchange"]
+    account = selection["account"]
+
+    if exchange.lower() == "mt5":
+        raise ValueError("MT5 requires its group contract")
+
+    if exchange not in desk.list_exchanges():
+        raise ValueError("Exchange unavailable")
+
+    if (account, selection.get("chain", "")) not in account_options(
+        desk.list_accounts(exchange)
+    ):
+        raise ValueError("Account unavailable")
+
+    if "positions_orders" not in desk.capabilities(exchange):
+        raise ValueError("Position state unavailable")
+
+    request = {
+        "operation": "positions_orders",
+        "exchange": exchange,
+        "account": account,
+    }
+
+    if selection.get("chain"):
+        request["chain"] = selection["chain"]
+
+    response = desk.execute(request)
+
+    if (
+        response.success is not True
+        or response.operation != "positions_orders"
+        or response.exchange != exchange
+        or response.account != account
+        or response.positions is None
+    ):
+        raise RuntimeError("Position state unavailable")
+
+    return response
+
+
+def non_mt5_position_index(response):
+    from decimal import Decimal, InvalidOperation
+
+    positions = {}
+
+    for row in response.positions:
+        symbol = str(row.symbol or "").strip()
+        side = cancel_side(row.side)
+
+        if not symbol or side not in {"buy", "sell"}:
+            raise ValueError("Invalid position identity")
+
+        try:
+            size = abs(Decimal(str(row.size)))
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValueError("Invalid position size")
+
+        if not size.is_finite():
+            raise ValueError("Invalid position size")
+
+        if size == 0:
+            continue
+
+        key = (symbol, side)
+        positions.setdefault(key, []).append(row)
+
+    return positions
+
+
+def position_fingerprint(row):
+    from decimal import Decimal
+
+    return (
+        format(abs(Decimal(str(row.size))).normalize(), "f"),
+        str(getattr(row, "entry_price", None)),
+        str(getattr(row, "position_id", None)),
+        str(getattr(row, "ticket", None)),
+        str(getattr(row, "tp", None)),
+        str(getattr(row, "sl", None)),
+    )
+
+
+def non_mt5_position_controls(session, desk, selection):
+    response = non_mt5_position_state(desk, selection)
+    positions = non_mt5_position_index(response)
+    caps = set(desk.capabilities(selection["exchange"]))
+
+    content = (
+        '<h2>Manage Positions</h2>'
+        + futures_positions(response.positions)
+    )
+
+    for (symbol, side), rows in positions.items():
+        content += (
+            '<div class="tile"><strong>'
+            + read_direction(side)
+            + ' ' + esc(symbol)
+            + '</strong>'
+        )
+
+        if len(rows) != 1:
+            content += (
+                '<p>Ambiguous position identity. '
+                'Management is unavailable for this selection.</p>'
+                '</div>'
+            )
+            continue
+
+        for operation, label in POSITION_ACTIONS.items():
+            if operation not in caps:
+                continue
+
+            if operation == "close_position":
+                label = "Close Position"
+
+            values = {
+                **selection,
+                "csrf": session.csrf,
+                "symbol": symbol,
+                "side": side,
+                "action": operation,
+            }
+
+            content += (
+                '<form method="post" '
+                'action="/futures/position-preview">'
+                + order_hidden_fields(values)
+            )
+
+            if operation == "close_position":
+                content += order_hidden_fields({"price": ""})
+            else:
+                content += (
+                    '<label>' + esc(label) + ' price'
+                    '<input name="price" inputmode="decimal" '
+                    'maxlength="37" required></label>'
+                )
+
+            content += (
+                '<button type="submit">'
+                + esc(label)
+                + '</button></form>'
+            )
+
+        content += '</div>'
+
+    return content
+
+
+def prepare_non_mt5_position_action(desk, form):
+    operation = form["action"]
+
+    if operation not in POSITION_ACTIONS:
+        raise ValueError("Unsupported action")
+
+    selection = {
+        key: form[key]
+        for key in ("exchange", "account", "chain")
+    }
+
+    exchange = selection["exchange"]
+
+    if exchange.lower() == "mt5":
+        raise ValueError("MT5 requires its group contract")
+
+    if operation not in desk.capabilities(exchange):
+        raise ValueError("Action unavailable")
+
+    response = non_mt5_position_state(desk, selection)
+    positions = non_mt5_position_index(response)
+
+    key = (form["symbol"], form["side"])
+    rows = positions.get(key, [])
+
+    if len(rows) != 1:
+        raise ValueError("Position unavailable or ambiguous")
+
+    row = rows[0]
+
+    request = {
+        "operation": operation,
+        "exchange": exchange,
+        "account": selection["account"],
+        "symbol": key[0],
+        "side": key[1],
+        "_web_position_snapshot": position_fingerprint(row),
+    }
+
+    if selection["chain"]:
+        request["chain"] = selection["chain"]
+
+    ticket = getattr(row, "ticket", None)
+
+    if ticket not in (None, ""):
+        request["ticket"] = ticket
+
+    if operation == "close_position":
+        if form["price"]:
+            raise ValueError("Unexpected price")
+    else:
+        request["price"] = positive_order_decimal(form["price"])
+
+    return request
+
+
+def non_mt5_position_review(session, request, confirmation):
+    label = POSITION_ACTIONS[request["operation"]]
+
+    if request["operation"] == "close_position":
+        label = "Close Position"
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Confirm ' + esc(label) + '</h2>'
+        + read_fields([
+            ("Exchange", request["exchange"]),
+            ("Account", request["account"]),
+            ("Instrument", request["symbol"]),
+            ("Side", request["side"].upper()),
+            ("Position size", request["_web_position_snapshot"][0]),
+            ("Price", request.get("price")),
+        ])
+        + '<p class="notice">'
+          'This is a live position management action. '
+          'Closing a position requests a full close. '
+          'Exchange-specific protection and execution rules apply.'
+          '</p>'
+        + '<form method="post" action="/futures/position-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Live '
+        + esc(label)
+        + '</button></form>'
+        + discovery_link(
+            "/futures", "Back to positions",
+            exchange=request["exchange"],
+            account=request["account"],
+            chain=request.get("chain", ""),
+            operation="manage_positions",
+        )
+        + '</section>'
+    )
+
+
+def execute_non_mt5_position_action(desk, request):
+    operation = request.get("operation")
+
+    if (
+        operation not in POSITION_ACTIONS
+        or request.get("exchange", "").lower() == "mt5"
+        or "_web_position_snapshot" not in request
+    ):
+        raise ValueError("Unsupported position action")
+
+    if operation not in desk.capabilities(request["exchange"]):
+        raise ValueError("Action unavailable")
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    response = non_mt5_position_state(desk, selection)
+    positions = non_mt5_position_index(response)
+
+    rows = positions.get(
+        (request["symbol"], request["side"]), []
+    )
+
+    if (
+        len(rows) != 1
+        or position_fingerprint(rows[0])
+            != request["_web_position_snapshot"]
+    ):
+        return "Position changed — review again", None
+
+    live = dict(request)
+    live.pop("_web_position_snapshot")
+    live["dry_run"] = False
+
+    # Exactly one write request. Never automatically resubmit.
+    response = desk.execute(live)
+
+    if (
+        response.operation != operation
+        or response.exchange != request["exchange"]
+        or response.account != request["account"]
+    ):
+        raise RuntimeError("Unexpected position response")
+
+    action = getattr(response, "position_action", None)
+
+    if (
+        response.success is True
+        and action is not None
+        and getattr(action, "operation", None) == operation
+        and getattr(action, "symbol", None) == request["symbol"]
+        and cancel_side(getattr(action, "side", None))
+            == request["side"]
+        and getattr(action, "verified", False) is True
+        and str(getattr(action, "status", "")).lower() == "success"
+    ):
+        return "Backend reports verified success", response
+
+    return "Position action not fully confirmed", response
+
+
+def non_mt5_position_result_page(session, desk, request):
+    try:
+        heading, response = execute_non_mt5_position_action(
+            desk, request
+        )
+    except Exception:
+        heading = "Position action outcome uncertain"
+        response = None
+
+    label = POSITION_ACTIONS[request["operation"]]
+
+    if request["operation"] == "close_position":
+        label = "Close Position"
+
+    content = read_fields([
+        ("Action", label),
+        ("Exchange", request["exchange"]),
+        ("Account", request["account"]),
+        ("Instrument", request["symbol"]),
+        ("Side", request["side"].upper()),
+        ("Requested price", request.get("price")),
+    ])
+
+    if response is not None:
+        action = getattr(response, "position_action", None)
+
+        if action is not None:
+            content += read_fields([
+                ("Backend status", getattr(action, "status", None)),
+                ("Backend verified", getattr(action, "verified", None)),
+            ])
+
+    selection = {
+        "exchange": request["exchange"],
+        "account": request["account"],
+        "chain": request.get("chain", ""),
+    }
+
+    try:
+        fresh = non_mt5_position_state(desk, selection)
+        refreshed = futures_positions(fresh.positions)
+    except Exception:
+        refreshed = (
+            '<p>Unable to refresh positions. '
+            'Check account state before another action.</p>'
+        )
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>' + esc(heading) + '</h2>'
+        + content
+        + '<p>Check the current position state before '
+          'submitting another action.</p>'
+        + refreshed
+        + discovery_link(
+            "/futures", "Return to Manage Positions",
+            **selection, operation="manage_positions"
+        )
+        + '</section>'
+    )
+
+
+def prepare_position_action(desk, form):
+    if form["exchange"].lower() == "mt5":
+        return prepare_mt5_position_action(desk, form)
+
+    return prepare_non_mt5_position_action(desk, form)
+
+
+def position_action_review(session, request, confirmation):
+    if request["exchange"].lower() == "mt5":
+        return mt5_position_review(
+            session, request, confirmation
+        )
+
+    return non_mt5_position_review(
+        session, request, confirmation
+    )
+
+
+def position_action_result_page(session, desk, request):
+    if request["exchange"].lower() == "mt5":
+        return mt5_position_result_page(
+            session, desk, request
+        )
+
+    return non_mt5_position_result_page(
+        session, desk, request
+    )
+
+
 def discovery_page(session, path, desk, query):
     title = MODULES[path][0]
 
@@ -2196,6 +2601,21 @@ def discovery_page(session, path, desk, query):
                 status = 502
                 content = (
                     '<p>Unable to load complete position groups.</p>'
+                )
+
+        if (
+            operation == "manage_positions"
+            and exchange.lower() != "mt5"
+            and status == 200
+        ):
+            try:
+                content = non_mt5_position_controls(
+                    session, desk, selection
+                )
+            except Exception:
+                status = 502
+                content = (
+                    '<p>Unable to load manageable positions.</p>'
                 )
 
         if (
@@ -2520,7 +2940,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
                 if (
                     request.get("operation") not in POSITION_ACTIONS
-                    or request.get("exchange", "").lower() != "mt5"
+                    or not request.get("exchange")
                 ):
                     self._respond(
                         409, page("<h2>Wrong confirmation type</h2>")
@@ -2528,7 +2948,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                     return
 
                 try:
-                    body = mt5_position_result_page(
+                    body = position_action_result_page(
                         session,
                         self.server.desk("/futures"),
                         request,
@@ -2571,7 +2991,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                request = prepare_mt5_position_action(
+                request = prepare_position_action(
                     self.server.desk("/futures"), form
                 )
             except ValueError:
@@ -2602,7 +3022,7 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
             self._respond(
                 200,
-                mt5_position_review(
+                position_action_review(
                     session, request, confirmation
                 ),
             )
