@@ -9,6 +9,81 @@ echo "Installation directory: $ROOT"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
+SERVICE_NAME=""
+SERVICE_USER=""
+GENERATE_SERVICES=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --service-name)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ "$GENERATE_SERVICES" -eq 1 ]; then
+                echo "Invalid or repeated --service-name" >&2
+                exit 2
+            fi
+            SERVICE_NAME="$2"
+            GENERATE_SERVICES=1
+            shift 2
+            ;;
+        --service-user)
+            if [ "$#" -lt 2 ] || [ -z "$2" ] || [ -n "$SERVICE_USER" ]; then
+                echo "Invalid or repeated --service-user" >&2
+                exit 2
+            fi
+            SERVICE_USER="$2"
+            shift 2
+            ;;
+        --help|-h)
+            echo "Usage: bash install_dependencies.sh [--service-name NAME] [--service-user USER]"
+            echo "Without arguments, install dependencies only."
+            echo "With --service-name, also generate Telegram and WebTrade service files."
+            echo "No systemd service is automatically installed or started."
+            exit 0
+            ;;
+        *)
+            echo "Unknown installer argument" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -n "$SERVICE_USER" ] && [ "$GENERATE_SERVICES" -ne 1 ]; then
+    echo "--service-user requires --service-name" >&2
+    exit 2
+fi
+
+if [ "$GENERATE_SERVICES" -eq 1 ]; then
+    if [ -z "$SERVICE_USER" ]; then
+        SERVICE_USER="$(id -un)"
+    fi
+
+    "$PYTHON_BIN" - "$SERVICE_NAME" "$SERVICE_USER" <<'PY_SERVICE_VALIDATE'
+import sys
+from pathlib import Path
+from paths import checked_path
+
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+
+from generate_service import (
+    validate_service_name,
+    validate_user,
+)
+
+validate_service_name(sys.argv[1])
+validate_user(sys.argv[2])
+
+for filename in ("webtrade.py",):
+    if not checked_path(filename).is_file():
+        raise SystemExit(f"Required file missing: {filename}")
+
+output = checked_path("systemd")
+
+if output.exists() and not output.is_dir():
+    raise SystemExit("Invalid service output directory")
+
+print("Service generation arguments: OK")
+PY_SERVICE_VALIDATE
+fi
+
 "$PYTHON_BIN" - <<'PY'
 import sys
 
@@ -136,4 +211,67 @@ fi
 echo
 echo "Dependency installation finished."
 echo "Review .env before starting LocalDex."
+if [ "$GENERATE_SERVICES" -eq 1 ]; then
+    echo "=== Generate portable service definitions ==="
+
+    "$PYTHON_BIN" - "$SERVICE_NAME" "$SERVICE_USER" <<'PY_SERVICE_GENERATE'
+import sys
+from pathlib import Path
+
+from paths import (
+    installation_root,
+    checked_path,
+    private_directory,
+    atomic_write_text,
+)
+
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+
+from generate_service import (
+    service_unit_name,
+    render_service,
+    render_webtrade_service,
+)
+
+root = installation_root()
+name, user = sys.argv[1:3]
+
+units = {
+    service_unit_name(name): render_service(root, user),
+    service_unit_name(name, webtrade=True):
+        render_webtrade_service(root, user),
+}
+
+output = checked_path("systemd")
+
+# Validate both targets before writing either file.
+targets = {}
+
+for filename, content in units.items():
+    target = checked_path("systemd", filename)
+
+    if target.exists():
+        if not target.is_file():
+            raise SystemExit("Invalid existing service file")
+
+        if target.read_text(encoding="utf-8") != content:
+            raise SystemExit(
+                f"Existing service differs: {filename}; "
+                "review and remove it before regeneration"
+            )
+
+    targets[target] = content
+
+private_directory(output)
+
+for target, content in targets.items():
+    if not target.exists():
+        atomic_write_text(target, content)
+
+    print(f"Generated: {target}")
+
+print("Service definitions are ready for manual installation.")
+PY_SERVICE_GENERATE
+fi
+
 echo "No systemd service has been installed or started."

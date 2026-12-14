@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a standalone LocalDex systemd service."""
+"""Generate portable Telegram or WebTrade systemd services."""
 
 import argparse
 import os
@@ -102,9 +102,62 @@ WantedBy=multi-user.target
 """
 
 
+def service_unit_name(name: str, *, webtrade: bool = False) -> str:
+    """Derive a unit filename from the selected base service name."""
+    base = validate_service_name(name)
+    suffix = "-webtrade" if webtrade else ""
+    return f"{base}{suffix}.service"
+
+
+def render_webtrade_service(root: Path, user: str) -> str:
+    """Render an independent installation-local WebTrade service."""
+    root = root.resolve()
+    user = validate_user(user)
+
+    python = root / ".venv" / "bin" / "python"
+    entrypoint = root / "webtrade.py"
+
+    if not entrypoint.is_file():
+        raise ValueError("webtrade.py is missing")
+
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise ValueError(
+            "Local virtual environment is missing; "
+            "run install_dependencies.sh first"
+        )
+
+    executable = quote_systemd(str(python), executable=True)
+    script = quote_systemd(str(entrypoint))
+
+    return f"""[Unit]
+Description=WebTrade Standalone Trading Frontend
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User={user}
+WorkingDirectory={working_directory_value(str(root))}
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONNOUSERSITE=1
+ExecStartPre={executable} -u {script} --check-config
+ExecStart={executable} -u {script}
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=180
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate a LocalDex systemd service"
+        description="Generate a portable trading systemd service"
     )
 
     parser.add_argument(
@@ -119,11 +172,33 @@ def main():
         help="Existing Linux runtime user",
     )
 
+    parser.add_argument(
+        "--webtrade",
+        action="store_true",
+        help="Generate the independent WebTrade service",
+    )
+
+    parser.add_argument(
+        "--unit-name",
+        action="store_true",
+        help="Print only the derived systemd unit filename",
+    )
+
     args = parser.parse_args()
 
     try:
-        validate_service_name(args.name)
-        content = render_service(ROOT, args.user)
+        unit_name = service_unit_name(
+            args.name, webtrade=args.webtrade
+        )
+
+        if args.unit_name:
+            print(unit_name)
+            return
+
+        if args.webtrade:
+            content = render_webtrade_service(ROOT, args.user)
+        else:
+            content = render_service(ROOT, args.user)
     except ValueError as exc:
         parser.error(str(exc))
 

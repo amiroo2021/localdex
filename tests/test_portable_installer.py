@@ -307,3 +307,281 @@ def test_independent_installations(tmp_path):
     assert (second / ".env").read_text() == (
         "TEST_KEY=second\n"
     )
+
+
+# Optional service generation.
+
+
+def make_service_installation(tmp_path, name="portabledex"):
+    root, wrapper = make_installation(tmp_path, name)
+
+    scripts = root / "scripts"
+    scripts.mkdir()
+
+    shutil.copy2(
+        ROOT / "scripts/generate_service.py",
+        scripts / "generate_service.py",
+    )
+
+    shutil.copy2(
+        ROOT / "webtrade.py",
+        root / "webtrade.py",
+    )
+
+    return root, wrapper
+
+
+def run_service_installer(root, wrapper, *args):
+    return subprocess.run(
+        [
+            "bash",
+            str(root / "install_dependencies.sh"),
+            *args,
+        ],
+        cwd="/",
+        env={
+            **os.environ,
+            "PYTHON_BIN": str(wrapper),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize(
+    "directory,service",
+    [
+        ("localdex", "localdex"),
+        ("portabledex", "portabledex"),
+        ("mydex", "mydex"),
+        ("Trading Instance 01", "custom-dex"),
+        ("交易系统", "trading"),
+        ("dex%test", "dex-1"),
+        ("dex$test", "dex-2"),
+        ("other-directory", "mydex.service"),
+    ],
+)
+def test_optional_service_generation(
+    tmp_path, directory, service
+):
+    root, wrapper = make_service_installation(
+        tmp_path, directory
+    )
+
+    result = run_service_installer(
+        root, wrapper,
+        "--service-name", service,
+    )
+
+    assert_success(result)
+
+    base = service.removesuffix(".service")
+
+    output = root / "systemd"
+
+    assert mode(output) == 0o700
+
+    telegram = output / f"{base}.service"
+    webtrade = output / f"{base}-webtrade.service"
+
+    assert sorted(p.name for p in output.iterdir()) == sorted([
+        telegram.name,
+        webtrade.name,
+    ])
+
+    assert mode(telegram) == 0o600
+    assert mode(webtrade) == 0o600
+
+    assert "localdex_bot.py" in telegram.read_text()
+    assert "webtrade.py" in webtrade.read_text()
+    assert "--check-config" in webtrade.read_text()
+
+    assert "No systemd service has been installed or started." in result.stdout
+
+    verification = subprocess.run(
+        [
+            "systemd-analyze", "verify",
+            str(telegram), str(webtrade),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert verification.returncode == 0, (
+        verification.stdout + verification.stderr
+    )
+
+
+def test_default_installer_does_not_generate_units(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    assert_success(run_installer(root, wrapper))
+
+    assert not (root / "systemd").exists()
+
+
+def test_service_generation_preserves_credentials(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    original = (
+        "WEB_PASSWORD=synthetic-secret\n"
+        "WEB_PORT=9017\n"
+        "API_SECRET=synthetic-api-secret\n"
+    )
+
+    (root / ".env").write_text(original)
+
+    assert_success(run_service_installer(
+        root, wrapper, "--service-name", "mydex"
+    ))
+
+    assert (root / ".env").read_text() == original
+
+    for unit in (root / "systemd").iterdir():
+        content = unit.read_text()
+
+        assert "synthetic-secret" not in content
+        assert "synthetic-api-secret" not in content
+        assert "9017" not in content
+
+
+def test_service_generation_idempotent(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    args = ("--service-name", "mydex")
+
+    assert_success(run_service_installer(
+        root, wrapper, *args
+    ))
+
+    units = {
+        p.name: (p.read_bytes(), p.stat().st_ino)
+        for p in (root / "systemd").iterdir()
+    }
+
+    assert_success(run_service_installer(
+        root, wrapper, *args
+    ))
+
+    assert units == {
+        p.name: (p.read_bytes(), p.stat().st_ino)
+        for p in (root / "systemd").iterdir()
+    }
+
+
+def test_conflicting_unit_preserved(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    output = root / "systemd"
+    output.mkdir()
+
+    existing = output / "mydex-webtrade.service"
+    existing.write_text("preserve existing definition")
+
+    result = run_service_installer(
+        root, wrapper, "--service-name", "mydex"
+    )
+
+    assert result.returncode != 0
+    assert existing.read_text() == "preserve existing definition"
+    assert not (output / "mydex.service").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--unknown",),
+        ("--service-name",),
+        ("--service-name", ""),
+        ("--service-name", "../mydex"),
+        ("--service-name", "bad name"),
+        ("--service-name", "bad@name"),
+        ("--service-name", "a", "--service-name", "b"),
+        ("--service-user", "root"),
+        ("--service-name", "mydex", "--service-user"),
+        (
+            "--service-name", "mydex",
+            "--service-user", "dex_nonexistent_user_123456",
+        ),
+    ],
+)
+def test_invalid_service_arguments(tmp_path, args):
+    root, wrapper = make_service_installation(tmp_path)
+
+    result = run_service_installer(
+        root, wrapper, *args
+    )
+
+    assert result.returncode != 0
+    assert not (root / ".venv").exists()
+    assert not (root / "systemd").exists()
+
+
+def test_service_output_symlink_rejected(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+
+    (root / "systemd").symlink_to(foreign)
+
+    result = run_service_installer(
+        root, wrapper, "--service-name", "mydex"
+    )
+
+    assert result.returncode != 0
+    assert list(foreign.iterdir()) == []
+    assert not (root / ".venv").exists()
+
+
+def test_service_target_symlink_rejected(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    foreign = tmp_path / "foreign.service"
+    foreign.write_text("preserve")
+
+    output = root / "systemd"
+    output.mkdir()
+
+    (output / "mydex-webtrade.service").symlink_to(foreign)
+
+    result = run_service_installer(
+        root, wrapper, "--service-name", "mydex"
+    )
+
+    assert result.returncode != 0
+    assert foreign.read_text() == "preserve"
+    assert not (output / "mydex.service").exists()
+
+
+def test_service_generation_missing_webtrade(tmp_path):
+    root, wrapper = make_service_installation(tmp_path)
+
+    (root / "webtrade.py").unlink()
+
+    result = run_service_installer(
+        root, wrapper, "--service-name", "mydex"
+    )
+
+    assert result.returncode != 0
+    assert not (root / ".venv").exists()
+
+
+def test_explicit_service_user(tmp_path):
+    import pwd
+
+    root, wrapper = make_service_installation(tmp_path)
+
+    user = pwd.getpwuid(os.getuid()).pw_name
+
+    result = run_service_installer(
+        root, wrapper,
+        "--service-name", "mydex",
+        "--service-user", user,
+    )
+
+    assert_success(result)
+
+    for unit in (root / "systemd").iterdir():
+        assert f"User={user}\n" in unit.read_text()
