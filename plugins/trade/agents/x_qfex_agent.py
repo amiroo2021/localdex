@@ -926,48 +926,222 @@ def _set_protection(account: str, request: Mapping[str, Any], *, kind: str) -> C
         return make_failure(operation=operation, exchange=name, account=credentials["account"], code="QFEX_ERROR", message=_redact(exc, credentials))
 
 
-def _ladder_prices(start: Decimal, end: Decimal, count: int, tick: Decimal = Decimal("0")) -> list[Decimal]:
+def _ladder_prices(
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    tick: Decimal = Decimal("0"),
+) -> list[Decimal]:
+    """Build in-range prices using shared ladder mathematics."""
+    from ..ladder_math import build_ladder_prices
+
     if count <= 0:
         return []
-    if count == 1:
-        raw = [start]
-    else:
-        raw = [start + (end - start) * Decimal(i) / Decimal(count - 1) for i in range(count)]
-    return [_quantize_to_step(price, tick, ROUND_HALF_UP) for price in raw]
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("Invalid QFEX price increment")
+
+    return build_ladder_prices(
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        price_increment=tick,
+        rounding="nearest",
+        single_order="start",
+        allow_duplicate_prices=True,
+    )
 
 
-def _ladder_sizes(total: Decimal, count: int, distribution: str, step: Decimal = Decimal("0"), min_size: Decimal = Decimal("0")) -> list[Decimal]:
+def _ladder_sizes(
+    total: Decimal,
+    count: int,
+    distribution: str,
+    step: Decimal = Decimal("0"),
+    min_size: Decimal = Decimal("0"),
+) -> list[Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from ..ladder_math import allocate_constrained_ladder_sizes
+
     if count <= 0:
         return []
-    key = str(distribution or "uniform").strip().lower().replace(" ", "_")
-    if key == "uniform" or count == 1:
-        weights = [Decimal("1")] * count
-    elif key == "half_gaussian":
-        span = Decimal(count - 1)
-        weights = [
-            Decimal(str(math.exp(-(float(Decimal("3") * (span - Decimal(i)) / span) ** 2) / 2)))
-            for i in range(count)
-        ]
-    else:
-        raise ValueError("distribution must be uniform or half_gaussian")
-    weight_sum = sum(weights)
-    raw = [total * weight / weight_sum for weight in weights]
-    if step <= 0:
-        return raw
-    total_units = int((total / step).to_integral_value(rounding=ROUND_DOWN))
-    min_units = int((min_size / step).to_integral_value(rounding=ROUND_HALF_UP)) if min_size > 0 else 0
-    if total_units <= 0 or total_units < min_units * count:
-        raise ValueError("Total volume is too small for QFEX ladder size increment/minimum.")
-    allocation = [max(min_units, int((item / step).to_integral_value(rounding=ROUND_DOWN))) for item in raw]
-    # If minimum sizing pushed the sum over total, fail instead of oversizing.
-    if sum(allocation) > total_units:
-        raise ValueError("Total volume is too small for QFEX ladder minimum size.")
-    residual = total_units - sum(allocation)
-    remainders = [(raw[i] / step) - int((raw[i] / step).to_integral_value(rounding=ROUND_DOWN)) for i in range(count)]
-    order = sorted(range(count), key=lambda i: (remainders[i], -i), reverse=True)
-    for idx in order[:residual]:
-        allocation[idx] += 1
-    return [Decimal(units) * step for units in allocation]
+
+    key = str(
+        distribution or "uniform"
+    ).strip().lower().replace(" ", "_")
+
+    return allocate_constrained_ladder_sizes(
+        prices=[Decimal("1")] * count,
+        total_volume=total,
+        size_increment=step,
+        distribution=key,
+        min_qty=min_size,
+    )
+
+
+def _build_qfex_ladder_plan(
+    *,
+    start: Decimal,
+    end: Decimal,
+    count: int,
+    total: Decimal,
+    side: str,
+    distribution: str,
+    row: Mapping[str, Any],
+):
+    """Build a complete QFEX ladder before any submission."""
+    import math
+
+    from ..ladder_math import (
+        allocate_constrained_ladder_sizes,
+        validate_ladder_child_math,
+    )
+
+    if not 1 <= count <= 100:
+        raise ValueError("Invalid QFEX ladder order count")
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (start, end, total)
+    ):
+        raise ValueError("Invalid QFEX ladder price or volume")
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("Invalid QFEX ladder side")
+
+    if count > 1:
+        if side == "buy" and end >= start:
+            raise ValueError("Invalid BUY ladder direction")
+
+        if side == "sell" and end <= start:
+            raise ValueError("Invalid SELL ladder direction")
+
+    if not isinstance(row, Mapping) or not row:
+        raise ValueError("Missing QFEX instrument metadata")
+
+    def constraint(key, *, required=False):
+        value = row.get(key)
+
+        if value is None or value == "":
+            if required:
+                raise ValueError(
+                    f"Missing QFEX constraint: {key}"
+                )
+
+            return Decimal("0")
+
+        try:
+            number = Decimal(str(value))
+        except (ArithmeticError, ValueError, TypeError) as exc:
+            raise ValueError(
+                f"Invalid QFEX constraint: {key}"
+            ) from exc
+
+        if not number.is_finite() or number < 0:
+            raise ValueError(
+                f"Invalid QFEX constraint: {key}"
+            )
+
+        if required and number <= 0:
+            raise ValueError(
+                f"Invalid QFEX constraint: {key}"
+            )
+
+        return number
+
+    tick = constraint("tick_size", required=True)
+    step = constraint("lot_size", required=True)
+
+    min_qty = max(
+        step,
+        constraint("min_quantity"),
+    )
+
+    # Preserve existing single-order start-price semantics.
+    # The end price does not determine a one-child ladder.
+    effective_end = start if count == 1 else end
+
+    prices = _ladder_prices(
+        start,
+        effective_end,
+        count,
+        tick,
+    )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=total,
+        size_increment=step,
+        distribution=distribution,
+        min_qty=min_qty,
+    )
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("QFEX ladder child count mismatch")
+
+    if sum(sizes, Decimal("0")) > total:
+        raise ValueError("QFEX ladder exceeds volume budget")
+
+    for price, size in zip(prices, sizes):
+        if not min(start, effective_end) <= price <= max(
+            start, effective_end
+        ):
+            raise ValueError(
+                "QFEX ladder price outside requested range"
+            )
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=min_qty,
+        )
+
+        if error:
+            raise ValueError(error)
+
+        # The existing _new_order path serializes numeric
+        # quantities as JSON floating-point numbers.
+        # Conservatively require exact decimal round trips
+        # for both price and quantity.
+
+        for label, value in (
+            ("price", price),
+            ("quantity", size),
+        ):
+            try:
+                wire_value = float(value)
+            except (OverflowError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid QFEX wire {label}"
+                ) from exc
+
+            if not math.isfinite(wire_value):
+                raise ValueError(
+                    f"Non-finite QFEX wire {label}"
+                )
+
+            if Decimal(str(wire_value)) != value:
+                raise ValueError(
+                    f"QFEX wire {label} loses precision"
+                )
+
+            if Decimal(_format_decimal(value)) != value:
+                raise ValueError(
+                    f"QFEX formatted {label} loses precision"
+                )
+
+        if _quantize_to_step(
+            price, tick, ROUND_HALF_UP
+        ) != price:
+            raise ValueError("QFEX price quantization mismatch")
+
+        if _quantize_to_step(
+            size, step, ROUND_DOWN
+        ) != size:
+            raise ValueError("QFEX quantity quantization mismatch")
+
+    return prices, sizes
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
@@ -986,7 +1160,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         end = Decimal(str(request.get("end_price") or "0").strip())
     except Exception:  # noqa: BLE001
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="symbol, side, order_count, total_volume, start_price and end_price are required.")
-    if not native or side_q not in {"BUY", "SELL"} or count <= 0 or total <= 0 or start <= 0 or end <= 0:
+    if (
+        not native
+        or side_q not in {"BUY", "SELL"}
+        or side_in not in {"buy", "sell"}
+        or count <= 0
+        or not all(
+            value.is_finite() and value > 0
+            for value in (total, start, end)
+        )
+    ):
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="symbol, side, order_count, total_volume, start_price and end_price must be valid positive values.")
     if count > 100:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="order_count exceeds safety cap (100).")
@@ -994,16 +1177,21 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="For a BUY ladder, end_price must be lower than start_price.")
     if count > 1 and side_in == "sell" and not (end > start):
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="For a SELL ladder, end_price must be higher than start_price.")
-    if distribution not in {"uniform", "half_gaussian"}:
-        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="distribution must be uniform or half_gaussian.")
+    if distribution not in {"uniform", "half_gaussian", "gaussian"}:
+        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="distribution must be uniform, half_gaussian or gaussian.")
 
     try:
-        row = _find_refdata_symbol(native) or {}
-        tick = _decimal_or_zero(row.get("tick_size"))
-        step = _decimal_or_zero(row.get("lot_size"))
-        min_size = _decimal_or_zero(row.get("min_quantity"))
-        prices = _ladder_prices(start, end, count, tick)
-        sizes = _ladder_sizes(total, count, distribution, step, min_size)
+        row = _find_refdata_symbol(native)
+
+        prices, sizes = _build_qfex_ladder_plan(
+            start=start,
+            end=end,
+            count=count,
+            total=total,
+            side=side_in,
+            distribution=distribution,
+            row=row,
+        )
         batches: list[dict[str, Any]] = []
         child_ids: list[str | int] = []
         submitted_volume = Decimal("0")
