@@ -9,7 +9,7 @@ from typing import Iterable
 
 from .dukascopy_format import DukascopyCandle
 
-DEFAULT_DUKASCOPY_CACHE_PATH = Path("/root/kam/GoldenFibo/data/dukascopy_klines.sqlite")
+DEFAULT_DUKASCOPY_CACHE_PATH = Path(__file__).resolve().parents[2] / "data" / "dukascopy_klines.sqlite"
 
 # A day is verified for a side only when that side's own status says so.
 # "failed" for one side never says anything about the other side.
