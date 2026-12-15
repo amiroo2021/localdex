@@ -194,6 +194,7 @@ def initialize_ledger(cache):
     import legacy coverage records.
     """
     with _connect(cache) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS
@@ -230,6 +231,103 @@ def initialize_ledger(cache):
                 )
             """
         )
+        _install_invalidation_triggers(conn)
+
+
+
+
+def _install_invalidation_triggers(conn):
+    """Invalidate evidence when its underlying records change.
+
+    Triggers participate in the originating SQLite transaction.
+    Both aggregate and raw trade mutations are considered.
+    """
+
+    def invalidate(row):
+        return f"""
+            DELETE FROM portable_verified_coverage
+            WHERE market = {row}.market
+              AND symbol = {row}.symbol
+              AND start_ms <= {row}.timestamp_ms
+              AND end_ms >= {row}.timestamp_ms;
+        """
+
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS
+            portable_coverage_after_insert_v1
+        AFTER INSERT ON agg_trades
+        BEGIN
+            {invalidate("NEW")}
+        END
+        """
+    )
+
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS
+            portable_coverage_after_delete_v1
+        AFTER DELETE ON agg_trades
+        BEGIN
+            {invalidate("OLD")}
+        END
+        """
+    )
+
+    conn.execute(
+        f"""
+        CREATE TRIGGER IF NOT EXISTS
+            portable_coverage_after_update_v1
+        AFTER UPDATE ON agg_trades
+        BEGIN
+            {invalidate("OLD")}
+            {invalidate("NEW")}
+        END
+        """
+    )
+
+    # SQLite REPLACE may suppress delete triggers when
+    # recursive_triggers is disabled. Protect the original
+    # record's interval before a conflicting insertion.
+    #
+    # Identical duplicate insertions do not invalidate.
+    # Conflicting duplicates conservatively invalidate
+    # the existing interval even if the insert is ignored.
+
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS
+            portable_coverage_before_replace_v1
+        BEFORE INSERT ON agg_trades
+        BEGIN
+            DELETE FROM portable_verified_coverage
+            WHERE EXISTS (
+                SELECT 1
+                FROM agg_trades AS existing
+                WHERE existing.market = NEW.market
+                  AND existing.symbol = NEW.symbol
+                  AND existing.agg_trade_id = NEW.agg_trade_id
+                  AND existing.market =
+                      portable_verified_coverage.market
+                  AND existing.symbol =
+                      portable_verified_coverage.symbol
+                  AND existing.timestamp_ms BETWEEN
+                      portable_verified_coverage.start_ms
+                      AND portable_verified_coverage.end_ms
+                  AND (
+                      existing.timestamp_ms IS NOT NEW.timestamp_ms
+                      OR existing.price IS NOT NEW.price
+                      OR existing.quantity IS NOT NEW.quantity
+                      OR existing.first_trade_id IS NOT NEW.first_trade_id
+                      OR existing.last_trade_id IS NOT NEW.last_trade_id
+                      OR existing.buyer_is_maker IS NOT NEW.buyer_is_maker
+                      OR existing.id_domain IS NOT NEW.id_domain
+                  )
+            );
+        END
+        """
+    )
+
 
 
 def _ledger_exists(conn):

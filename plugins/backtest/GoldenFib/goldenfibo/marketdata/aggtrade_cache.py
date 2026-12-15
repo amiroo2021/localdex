@@ -346,8 +346,7 @@ class AggTradeCache:
         if not rows:
             return 0
         with self._connect() as conn:
-            before = conn.total_changes
-            conn.executemany(
+            cursor = conn.executemany(
                 """
                 INSERT INTO agg_trades(
                     market, symbol, agg_trade_id, price, quantity,
@@ -358,7 +357,7 @@ class AggTradeCache:
                 """,
                 rows,
             )
-            inserted = conn.total_changes - before
+            inserted = cursor.rowcount
         return int(inserted)
 
     def query_trades_range(

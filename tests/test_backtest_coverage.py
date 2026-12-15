@@ -585,3 +585,366 @@ assert not any(
     )
 
     assert not list(root.iterdir())
+
+
+def _insert_trade(
+    cache,
+    *,
+    agg_id=1,
+    ts=START,
+    price="100",
+    market=MARKET,
+    symbol=SYMBOL,
+):
+    return cache.insert_trades(
+        market,
+        symbol,
+        [{
+            "a": agg_id,
+            "p": price,
+            "q": "2",
+            "f": agg_id,
+            "l": agg_id,
+            "T": ts,
+            "m": False,
+        }],
+        source="rest",
+    )
+
+
+def _execute_mutation(cache, sql, params=()):
+    with closing(
+        sqlite3.connect(str(cache.path))
+    ) as conn:
+        with conn:
+            conn.execute(sql, params)
+
+
+def test_invalidation_insert(cache):
+    seed(cache)
+
+    assert covered(cache)
+
+    assert _insert_trade(cache) == 1
+
+    assert not covered(cache)
+
+
+def test_invalidation_identical_duplicate(cache):
+    assert _insert_trade(cache) == 1
+
+    seed(cache)
+
+    assert _insert_trade(cache) == 0
+
+    assert covered(cache)
+
+
+def test_invalidation_conflicting_duplicate(cache):
+    assert _insert_trade(cache) == 1
+
+    seed(cache)
+
+    assert _insert_trade(
+        cache, price="101"
+    ) == 0
+
+    assert not covered(cache)
+
+
+def test_invalidation_delete(cache):
+    _insert_trade(cache)
+    seed(cache)
+
+    _execute_mutation(
+        cache,
+        "DELETE FROM agg_trades",
+    )
+
+    assert not covered(cache)
+
+
+def test_invalidation_update_price(cache):
+    _insert_trade(cache)
+    seed(cache)
+
+    _execute_mutation(
+        cache,
+        "UPDATE agg_trades SET price='101'",
+    )
+
+    assert not covered(cache)
+
+
+def test_invalidation_update_timestamp(cache):
+    _insert_trade(cache)
+
+    seed(cache)
+    seed(cache, END + 1, END + 1000)
+
+    _execute_mutation(
+        cache,
+        "UPDATE agg_trades SET timestamp_ms=?",
+        (END + 1,),
+    )
+
+    assert not covered(cache)
+    assert not covered(
+        cache, END + 1, END + 1000
+    )
+
+
+def test_invalidation_update_symbol(cache):
+    _insert_trade(cache)
+
+    seed(cache)
+    seed(cache, symbol="ETHUSDT")
+
+    _execute_mutation(
+        cache,
+        "UPDATE agg_trades SET symbol='ETHUSDT'",
+    )
+
+    assert not covered(cache)
+
+    assert not c.coverage_covers(
+        cache, MARKET, "ETHUSDT",
+        START, END,
+    )
+
+
+def test_invalidation_update_market(cache):
+    _insert_trade(cache)
+
+    seed(cache)
+    seed(cache, market="futures")
+
+    _execute_mutation(
+        cache,
+        "UPDATE agg_trades SET market='futures'",
+    )
+
+    assert not covered(cache)
+
+    assert not c.coverage_covers(
+        cache, "futures", SYMBOL,
+        START, END,
+    )
+
+
+def test_invalidation_unrelated_timestamp(cache):
+    seed(cache)
+
+    assert _insert_trade(
+        cache, ts=END + 1
+    ) == 1
+
+    assert covered(cache)
+
+
+def test_invalidation_unrelated_symbol(cache):
+    seed(cache)
+
+    assert _insert_trade(
+        cache, symbol="ETHUSDT"
+    ) == 1
+
+    assert covered(cache)
+
+
+def test_invalidation_unrelated_market(cache):
+    seed(cache)
+
+    assert _insert_trade(
+        cache, market="futures"
+    ) == 1
+
+    assert covered(cache)
+
+
+def test_invalidation_inclusive_boundaries(cache):
+    seed(cache)
+
+    _insert_trade(cache, ts=END)
+
+    assert not covered(cache)
+
+    seed(cache)
+
+    _insert_trade(
+        cache, agg_id=2, ts=START
+    )
+
+    assert not covered(cache)
+
+
+def test_invalidation_multiple_evidence_records(cache):
+    seed(cache, source="archive")
+    seed(cache, source="rest")
+    seed(cache, START, START + 100)
+
+    assert len(c.verified_intervals(
+        cache, MARKET, SYMBOL, START, END
+    )) == 3
+
+    assert _insert_trade(cache) == 1
+
+    assert c.verified_intervals(
+        cache, MARKET, SYMBOL, START, END
+    ) == []
+
+
+def test_invalidation_insert_count(cache):
+    seed(cache, source="archive")
+    seed(cache, source="rest")
+
+    # Two coverage deletions must not be counted
+    # as two additional inserted trades.
+    assert _insert_trade(cache) == 1
+
+    assert not covered(cache)
+
+
+def test_invalidation_batch_count(cache):
+    seed(cache)
+
+    inserted = cache.insert_trades(
+        MARKET,
+        SYMBOL,
+        [
+            {
+                "a": i,
+                "p": "100",
+                "q": "2",
+                "f": i,
+                "l": i,
+                "T": START + i,
+                "m": False,
+            }
+            for i in range(1, 11)
+        ],
+        source="rest",
+    )
+
+    assert inserted == 10
+    assert not covered(cache)
+
+
+def test_invalidation_raw_trade(cache):
+    seed(cache)
+
+    assert cache.insert_trades(
+        MARKET,
+        SYMBOL,
+        [{
+            "t": 100,
+            "p": "100",
+            "q": "2",
+            "T": START,
+            "m": False,
+        }],
+        source="ws",
+    ) == 1
+
+    assert not covered(cache)
+
+
+def test_invalidation_replace_without_recursive_triggers(cache):
+    _insert_trade(cache)
+
+    seed(cache)
+    seed(cache, END + 1, END + 1000)
+
+    with closing(
+        sqlite3.connect(str(cache.path))
+    ) as conn:
+        conn.execute(
+            "PRAGMA recursive_triggers=OFF"
+        )
+
+        with conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO agg_trades (
+                    market, symbol, agg_trade_id,
+                    price, quantity,
+                    first_trade_id, last_trade_id,
+                    timestamp_ms, buyer_is_maker,
+                    id_domain
+                ) VALUES (?, ?, 1, '100', '2',
+                          1, 1, ?, 0, 'aggtrade')
+                """,
+                (MARKET, SYMBOL, END + 1),
+            )
+
+    assert not covered(cache)
+
+    assert not covered(
+        cache, END + 1, END + 1000
+    )
+
+
+def test_invalidation_transaction_rollback(cache):
+    _insert_trade(cache)
+    seed(cache)
+
+    with closing(
+        sqlite3.connect(str(cache.path))
+    ) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        conn.execute(
+            "DELETE FROM agg_trades"
+        )
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM "
+            "portable_verified_coverage"
+        ).fetchone()[0] == 0
+
+        conn.rollback()
+
+    assert covered(cache)
+
+
+def test_invalidation_legacy_ledger_untouched(cache):
+    cache.record_coverage(
+        MARKET, SYMBOL, START, END,
+        source="legacy",
+    )
+
+    seed(cache)
+    _insert_trade(cache)
+
+    assert not covered(cache)
+
+    assert cache.coverage_covers(
+        MARKET, SYMBOL, START, END
+    )
+
+
+def test_invalidation_trigger_installation_idempotent(cache):
+    c.initialize_ledger(cache)
+    c.initialize_ledger(cache)
+
+    with closing(
+        sqlite3.connect(str(cache.path))
+    ) as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type='trigger'
+                  AND name LIKE 'portable_coverage_%'
+                """
+            )
+        }
+
+    assert names == {
+        "portable_coverage_after_insert_v1",
+        "portable_coverage_after_delete_v1",
+        "portable_coverage_after_update_v1",
+        "portable_coverage_before_replace_v1",
+    }
