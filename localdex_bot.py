@@ -31,8 +31,8 @@ from plugins.trade.wizard import (
 )
 
 from plugins.trade import wizard as perpetual_wizard
-from plugins.trade import tradespot_wizard as spot_wizard
-from plugins.trade.tradespot_wizard import (
+from plugins.tradespot import wizard as spot_wizard
+from plugins.tradespot.wizard import (
     handle_tradespot_command,
     handle_tradespot_callback,
     handle_tradespot_text,

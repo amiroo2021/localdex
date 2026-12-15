@@ -1,0 +1,4 @@
+name: backtest
+version: 0.1.0
+description: Historical strategy simulation.
+hooks: []

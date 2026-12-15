@@ -280,3 +280,41 @@ def read_private_text(path: Path) -> str:
 
     finally:
         os.close(fd)
+
+
+# Capability plugin paths
+
+def plugins_dir() -> Path:
+    return checked_path("plugins")
+
+
+def plugin_dir(name: str) -> Path:
+    return checked_path("plugins", name)
+
+
+def trade_plugin_dir() -> Path:
+    return plugin_dir("trade")
+
+
+def tradespot_plugin_dir() -> Path:
+    return plugin_dir("tradespot")
+
+
+def backtest_plugin_dir() -> Path:
+    return plugin_dir("backtest")
+
+
+def goldenfib_dir() -> Path:
+    return checked_path("plugins", "backtest", "GoldenFib")
+
+
+def goldenfib_data_dir() -> Path:
+    return checked_path("plugins", "backtest", "GoldenFib", "data")
+
+
+def goldenfib_outputs_dir() -> Path:
+    return checked_path("plugins", "backtest", "GoldenFib", "outputs")
+
+
+def goldenfib_jobs_dir() -> Path:
+    return checked_path("plugins", "backtest", "GoldenFib", "jobs")
