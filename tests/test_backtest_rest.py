@@ -1074,3 +1074,93 @@ def test_invalid_boundary_policy():
         r.RestLimits(
             verify_start_boundary="false"
         )
+
+
+def test_rest_result_fingerprint(cache):
+    import sqlite3
+    from contextlib import closing
+    from plugins.backtest.acquisition import reconcile
+
+    result = ingest(
+        cache,
+        FakeHTTP(
+            [
+                trade(10, START),
+                trade(11, END),
+                boundary(12),
+            ],
+            [
+                trade(9, START - 1),
+            ],
+        ),
+        limits=STRICT,
+    )
+
+    assert result.fingerprint.count == 2
+    assert result.fingerprint.first_id == 10
+    assert result.fingerprint.last_id == 11
+
+    with closing(
+        sqlite3.connect(str(cache.path))
+    ) as conn:
+        actual = reconcile.fingerprint_persisted(
+            conn,
+            result.market,
+            result.symbol,
+            result.start_ms,
+            result.end_ms,
+            batch_size=1,
+        )
+
+    reconcile.assert_reconciled(
+        result.fingerprint,
+        actual,
+    )
+
+    assert_no_coverage(cache)
+
+
+def test_rest_empty_interval_fingerprint(cache):
+    from plugins.backtest.acquisition import reconcile
+
+    result = ingest(
+        cache,
+        FakeHTTP(
+            [boundary(10)],
+            [trade(9, START - 1)],
+        ),
+        limits=STRICT,
+    )
+
+    expected = reconcile.TradeDigest(
+        result.market,
+        result.symbol,
+        result.start_ms,
+        result.end_ms,
+    ).result()
+
+    assert result.start_boundary_verified
+    assert result.fingerprint == expected
+    assert result.fingerprint.count == 0
+
+    assert_no_coverage(cache)
+
+
+def test_rest_repeat_fingerprint(cache):
+    def acquire():
+        return ingest(
+            cache,
+            FakeHTTP(
+                [trade(10), boundary(11)],
+                [trade(9, START - 1)],
+            ),
+            limits=STRICT,
+        )
+
+    first = acquire()
+    second = acquire()
+
+    assert first.fingerprint == second.fingerprint
+    assert second.inserted_rows == 0
+
+    assert_no_coverage(cache)

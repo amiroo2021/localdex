@@ -635,3 +635,43 @@ def test_missing_persisted_trade_rejected(
 
     assert count(cache) == 0
     assert_no_coverage(cache)
+
+
+def test_archive_result_fingerprint(cache):
+    import sqlite3
+    from contextlib import closing
+    from plugins.backtest.acquisition import reconcile
+
+    result = ingest(cache)
+
+    assert result.fingerprint.count == result.parsed_rows
+    assert result.fingerprint.count > 0
+
+    with closing(
+        sqlite3.connect(str(cache.path))
+    ) as conn:
+        actual = reconcile.fingerprint_persisted(
+            conn,
+            result.market,
+            result.symbol,
+            result.start_ms,
+            result.end_ms,
+            batch_size=1,
+        )
+
+    reconcile.assert_reconciled(
+        result.fingerprint,
+        actual,
+    )
+
+    assert_no_coverage(cache)
+
+
+def test_archive_repeat_fingerprint(cache):
+    first = ingest(cache)
+    second = ingest(cache)
+
+    assert first.fingerprint == second.fingerprint
+    assert second.inserted_rows == 0
+
+    assert_no_coverage(cache)

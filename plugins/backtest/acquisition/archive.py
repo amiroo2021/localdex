@@ -79,6 +79,7 @@ class ArchiveResult:
     compressed_bytes: int
     parsed_rows: int
     inserted_rows: int
+    fingerprint: "TradeFingerprint"
 
 
 def _identity(market: str, symbol: str, day: str):
@@ -438,6 +439,12 @@ def ingest_archive_day(
         market, symbol, day
     )
 
+    from .reconcile import TradeDigest
+
+    digest = TradeDigest(
+        market, symbol, start_ms, end_ms
+    )
+
     url = archive_url(market, symbol, day)
 
     deadline = time.monotonic() + limits.max_seconds
@@ -603,6 +610,7 @@ def ingest_archive_day(
                     previous_id = trade.agg_id
                     previous_ts = trade.ts_ms
 
+                    digest.add_trade(trade)
                     batch.append(trade)
                     parsed += 1
 
@@ -630,4 +638,5 @@ def ingest_archive_day(
         compressed_bytes=compressed_bytes,
         parsed_rows=parsed,
         inserted_rows=inserted,
+        fingerprint=digest.result(),
     )

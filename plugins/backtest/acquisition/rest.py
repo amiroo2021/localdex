@@ -113,6 +113,7 @@ class RestResult:
     start_boundary_verified: bool
     preceding_trade_id: int | None
     preceding_timestamp_ms: int | None
+    fingerprint: "TradeFingerprint"
 
 
 def _identity(market, symbol):
@@ -312,6 +313,12 @@ def ingest_rest_range(
         and start_ms < now - _TWO_DAYS_MS
     ):
         raise AcquisitionError("FUTURES_REST_HISTORY_LIMIT")
+
+    from .reconcile import TradeDigest
+
+    digest = TradeDigest(
+        market, symbol, start_ms, end_ms
+    )
 
     cache_path = _validate_cache_path(cache)
     deadline = time.monotonic() + limits.max_seconds
@@ -626,6 +633,7 @@ def ingest_rest_range(
                 first_id = trade.agg_id
 
             last_id = trade.agg_id
+            digest.add_trade(trade)
             batch.append(trade)
 
         if batch:
@@ -681,6 +689,7 @@ def ingest_rest_range(
                 start_boundary_verified=start_boundary_verified,
                 preceding_trade_id=preceding_trade_id,
                 preceding_timestamp_ms=preceding_timestamp_ms,
+                fingerprint=digest.result(),
             )
 
         params = {
