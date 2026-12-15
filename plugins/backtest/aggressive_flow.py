@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from . import service
+from .acquisition import coverage
 
 
 INCOMPLETE_AGGTRADE_COVERAGE = "INCOMPLETE_AGGTRADE_COVERAGE"
@@ -293,6 +294,33 @@ def _cache_aggressor_metrics(
     )
 
 
+class _SnapshotMetrics:
+    """Bind all SQL metric queries to one read snapshot."""
+
+    def __init__(self, cache, conn):
+        self._cache = cache
+        self._conn = conn
+        self._memo = {}
+
+    def aggregate_aggressive_metrics(
+        self, market, symbol, start_ms, end_ms
+    ):
+        key = (market, symbol, start_ms, end_ms)
+
+        if key not in self._memo:
+            self._memo[key] = (
+                self._cache.aggregate_aggressive_metrics_on_connection(
+                    self._conn,
+                    market,
+                    symbol,
+                    start_ms,
+                    end_ms,
+                )
+            )
+
+        return self._memo[key]
+
+
 def calculate_aggressive_flow(
     candles,
     state,
@@ -374,6 +402,15 @@ def calculate_aggressive_flow(
     metric_end = int(candles[-1][0]) + 60_000 - 1
     required_start = min(ladder_start, step_start)
 
+    leg_times = [_leg_ts_ms(leg) for leg in state.legs]
+
+    if (
+        leg_times != sorted(leg_times)
+        or leg_times[0] < 0
+        or leg_times[-1] > metric_end
+    ):
+        raise ValueError("INVALID_AGGTRADE_LEG_TIMESTAMPS")
+
     result["coverage"] = {
         "required_start_ms": required_start,
         "required_end_ms": metric_end,
@@ -395,20 +432,23 @@ def calculate_aggressive_flow(
     if cache is None:
         cache = service.open_aggtrade_cache()
 
-    if not cache.coverage_covers(
-        market, symbol, required_start, metric_end
-    ):
-        return incomplete()
+    with coverage.analytics_snapshot(cache) as conn:
+        if not coverage.coverage_covers_on_connection(
+            conn, market, symbol, required_start, metric_end
+        ):
+            return incomplete()
 
-    ladder = _cache_aggressor_metrics(
-        cache, market, symbol, ladder_start, metric_end
-    )
-    step = _cache_aggressor_metrics(
-        cache, market, symbol, step_start, metric_end
-    )
-    per_step = _per_step_aggressor_table_from_cache(
-        cache, market, symbol, state, metric_end
-    )
+        snapshot = _SnapshotMetrics(cache, conn)
+
+        ladder = _cache_aggressor_metrics(
+            snapshot, market, symbol, ladder_start, metric_end
+        )
+        step = _cache_aggressor_metrics(
+            snapshot, market, symbol, step_start, metric_end
+        )
+        per_step = _per_step_aggressor_table_from_cache(
+            snapshot, market, symbol, state, metric_end
+        )
 
     result["coverage"]["covered"] = True
 

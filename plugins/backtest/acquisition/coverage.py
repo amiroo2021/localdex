@@ -432,6 +432,20 @@ def missing_ranges(
     start_ms,
     end_ms,
 ):
+    """Find missing certified intervals."""
+    with _connect(cache) as conn:
+        return missing_ranges_on_connection(
+            conn, market, symbol, start_ms, end_ms
+        )
+
+
+def missing_ranges_on_connection(
+    conn,
+    market,
+    symbol,
+    start_ms,
+    end_ms,
+):
     """Find missing ranges without trusting legacy records."""
     market, symbol = _identity(market, symbol)
 
@@ -439,37 +453,36 @@ def missing_ranges(
         start_ms, end_ms
     )
 
-    with _connect(cache) as conn:
-        if not _ledger_exists(conn):
-            return [(start_ms, end_ms)]
+    if not _ledger_exists(conn):
+        return [(start_ms, end_ms)]
 
-        rows = conn.execute(
-            """
-            SELECT start_ms, end_ms
-            FROM portable_verified_coverage
-            WHERE market = ?
-              AND symbol = ?
-              AND verification_version = ?
-              AND start_ms <= ?
-              AND end_ms >= ?
-            ORDER BY start_ms, end_ms
-            """,
-            (
-                market,
-                symbol,
-                VERIFICATION_VERSION,
-                end_ms,
-                start_ms,
-            ),
-        )
+    rows = conn.execute(
+        """
+        SELECT start_ms, end_ms
+        FROM portable_verified_coverage
+        WHERE market = ?
+          AND symbol = ?
+          AND verification_version = ?
+          AND start_ms <= ?
+          AND end_ms >= ?
+        ORDER BY start_ms, end_ms
+        """,
+        (
+            market,
+            symbol,
+            VERIFICATION_VERSION,
+            end_ms,
+            start_ms,
+        ),
+    )
 
-        return list(
-            _iter_missing(
-                start_ms,
-                end_ms,
-                rows,
-            )
+    return list(
+        _iter_missing(
+            start_ms,
+            end_ms,
+            rows,
         )
+    )
 
 
 def coverage_covers(
@@ -486,3 +499,34 @@ def coverage_covers(
         start_ms,
         end_ms,
     )
+
+
+
+def coverage_covers_on_connection(
+    conn,
+    market,
+    symbol,
+    start_ms,
+    end_ms,
+):
+    """Check certified coverage in the caller's snapshot."""
+    return not missing_ranges_on_connection(
+        conn, market, symbol, start_ms, end_ms
+    )
+
+
+@contextmanager
+def analytics_snapshot(cache):
+    """Own one read-only SQLite snapshot for historical analytics.
+
+    No acquisition, certification or ledger initialization
+    is performed inside this context.
+    """
+    with _connect(cache) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        try:
+            yield conn
+        finally:
+            if conn.in_transaction:
+                conn.rollback()

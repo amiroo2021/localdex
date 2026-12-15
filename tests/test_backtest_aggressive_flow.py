@@ -1,11 +1,14 @@
 """Portable aggressive-flow regression tests."""
 
+from contextlib import contextmanager, closing
 from types import SimpleNamespace
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
 
 from plugins.backtest import aggressive_flow as flow
+from plugins.backtest.acquisition import coverage
 
 
 T0 = 1700000040000
@@ -147,35 +150,66 @@ def test_dukascopy_unavailable(monkeypatch):
     opener.assert_not_called()
 
 
-def test_incomplete_aggtrade_never_aggregates():
+def test_incomplete_aggtrade_never_aggregates(monkeypatch):
     cache = Mock()
-    cache.coverage_covers.return_value = False
+    conn = object()
+
+    @contextmanager
+    def snapshot(candidate):
+        assert candidate is cache
+        yield conn
+
+    monkeypatch.setattr(
+        coverage, "analytics_snapshot", snapshot
+    )
+
+    check = Mock(return_value=False)
+
+    monkeypatch.setattr(
+        coverage, "coverage_covers_on_connection", check
+    )
 
     result = flow.calculate_aggressive_flow(
-        candles(),
-        state(),
-        source="aggtrade",
-        cache=cache,
+        candles(), state(),
+        source="aggtrade", cache=cache,
     )
 
-    assert result["status"] == (
-        flow.INCOMPLETE_AGGTRADE_COVERAGE
-    )
-
+    assert result["status"] == flow.INCOMPLETE_AGGTRADE_COVERAGE
     assert result["coverage"]["covered"] is False
     assert result["ladder"]["buy_vwap"] is None
     assert result["per_step"] == {}
 
+    check.assert_called_once_with(
+        conn, "spot", "BTCUSDT", T0, T2 - 1
+    )
+
+    cache.coverage_covers.assert_not_called()
     cache.aggregate_aggressive_metrics.assert_not_called()
+    cache.aggregate_aggressive_metrics_on_connection.assert_not_called()
     cache.query_trades_range.assert_not_called()
     cache.ensure_coverage.assert_not_called()
 
 
-def test_complete_aggtrade_uses_sql_only():
+def test_complete_aggtrade_uses_sql_only(monkeypatch):
     cache = Mock()
-    cache.coverage_covers.return_value = True
+    conn = object()
 
-    cache.aggregate_aggressive_metrics.return_value = {
+    @contextmanager
+    def snapshot(candidate):
+        assert candidate is cache
+        yield conn
+
+    monkeypatch.setattr(
+        coverage, "analytics_snapshot", snapshot
+    )
+
+    check = Mock(return_value=True)
+
+    monkeypatch.setattr(
+        coverage, "coverage_covers_on_connection", check
+    )
+
+    cache.aggregate_aggressive_metrics_on_connection.return_value = {
         "status": "COMPLETE",
         "trade_count": 10,
         "buy_qty": 6,
@@ -188,8 +222,7 @@ def test_complete_aggtrade_uses_sql_only():
     }
 
     result = flow.calculate_aggressive_flow(
-        candles(),
-        state(),
+        candles(), state(),
         source="aggtrade",
         market="futures",
         cache=cache,
@@ -200,22 +233,27 @@ def test_complete_aggtrade_uses_sql_only():
     assert result["ladder"]["buy_vwap"] == 101
     assert result["step"]["sell_vwap"] == 99
 
-    cache.coverage_covers.assert_called_once_with(
-        "futures", "BTCUSDT", T0, T2 - 1
+    check.assert_called_once_with(
+        conn, "futures", "BTCUSDT", T0, T2 - 1
     )
 
-    windows = {
-        tuple(call.args)
-        for call in
-        cache.aggregate_aggressive_metrics.call_args_list
-    }
+    calls = (
+        cache.aggregate_aggressive_metrics_on_connection
+        .call_args_list
+    )
 
-    assert windows == {
+    assert len(calls) == 3
+
+    assert all(call.args[0] is conn for call in calls)
+
+    assert {tuple(call.args[1:]) for call in calls} == {
         ("futures", "BTCUSDT", T0, T2 - 1),
         ("futures", "BTCUSDT", T1, T2 - 1),
         ("futures", "BTCUSDT", T0, T1 - 1),
     }
 
+    cache.coverage_covers.assert_not_called()
+    cache.aggregate_aggressive_metrics.assert_not_called()
     cache.query_trades_range.assert_not_called()
     cache.ensure_coverage.assert_not_called()
 
@@ -347,6 +385,34 @@ def seed_sqlite_trades(cache):
             )
 
 
+def seed_verified_interval(
+    cache, start=T0, end=T2 - 1,
+    market="spot", symbol="BTCUSDT",
+    version=None,
+):
+    coverage.initialize_ledger(cache)
+
+    if version is None:
+        version = coverage.VERIFICATION_VERSION
+
+    with closing(sqlite3.connect(cache.path)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO portable_verified_coverage (
+                    market, symbol, start_ms, end_ms,
+                    source, verification_version,
+                    verified_at_ms, evidence_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    market, symbol, start, end,
+                    "rest", version, T2,
+                    '{"fixture":true}',
+                ),
+            )
+
+
 def test_real_sqlite_aggressive_flow(
     real_aggtrade_cache, monkeypatch
 ):
@@ -354,14 +420,10 @@ def test_real_sqlite_aggressive_flow(
 
     seed_sqlite_trades(cache)
 
-    cache.record_coverage(
-        "spot", "BTCUSDT", T0, T2 - 1,
-        source="test",
-        note="synthetic complete interval",
-    )
+    seed_verified_interval(cache)
 
-    assert cache.coverage_covers(
-        "spot", "BTCUSDT", T0, T2 - 1
+    assert coverage.coverage_covers(
+        cache, "spot", "BTCUSDT", T0, T2 - 1
     )
 
     def forbidden(*args, **kwargs):
@@ -424,11 +486,7 @@ def test_real_sqlite_partial_coverage(
 
     seed_sqlite_trades(cache)
 
-    cache.record_coverage(
-        "spot", "BTCUSDT", T0, T1 - 1,
-        source="test",
-        note="synthetic partial interval",
-    )
+    seed_verified_interval(cache, T0, T1 - 1)
 
     result = flow.calculate_aggressive_flow(
         candles(),
@@ -454,11 +512,7 @@ def test_real_sqlite_market_separation(
 
     seed_sqlite_trades(cache)
 
-    cache.record_coverage(
-        "spot", "BTCUSDT", T0, T2 - 1,
-        source="test",
-        note="spot only",
-    )
+    seed_verified_interval(cache)
 
     result = flow.calculate_aggressive_flow(
         candles(),
@@ -480,11 +534,7 @@ def test_real_sqlite_symbol_separation(
 
     seed_sqlite_trades(cache)
 
-    cache.record_coverage(
-        "spot", "BTCUSDT", T0, T2 - 1,
-        source="test",
-        note="BTC only",
-    )
+    seed_verified_interval(cache)
 
     result = flow.calculate_aggressive_flow(
         candles(),
@@ -497,3 +547,324 @@ def test_real_sqlite_symbol_separation(
     assert result["status"] == (
         flow.INCOMPLETE_AGGTRADE_COVERAGE
     )
+
+
+def calculate_exact(cache, **kwargs):
+    return flow.calculate_aggressive_flow(
+        candles(), state(),
+        source="aggtrade",
+        cache=cache,
+        **kwargs,
+    )
+
+
+def test_legacy_coverage_rejected(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+
+    cache.record_coverage(
+        "spot", "BTCUSDT", T0, T2 - 1,
+        source="legacy",
+    )
+
+    assert cache.coverage_covers(
+        "spot", "BTCUSDT", T0, T2 - 1
+    )
+
+    result = calculate_exact(cache)
+
+    assert result["status"] == flow.INCOMPLETE_AGGTRADE_COVERAGE
+    assert result["coverage"]["covered"] is False
+
+
+def test_wrong_verification_version_rejected(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+
+    seed_verified_interval(
+        cache, version=coverage.VERIFICATION_VERSION + 1
+    )
+
+    assert calculate_exact(cache)["status"] == (
+        flow.INCOMPLETE_AGGTRADE_COVERAGE
+    )
+
+
+def test_adjacent_certified_intervals(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+
+    seed_verified_interval(cache, T0, T1 - 1)
+    seed_verified_interval(cache, T1, T2 - 1)
+
+    result = calculate_exact(cache)
+
+    assert result["coverage"]["covered"] is True
+    assert result["ladder"]["trade_count"] == 4
+
+
+def test_one_millisecond_gap_rejected(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+
+    seed_verified_interval(cache, T0, T1 - 2)
+    seed_verified_interval(cache, T1, T2 - 1)
+
+    assert calculate_exact(cache)["status"] == (
+        flow.INCOMPLETE_AGGTRADE_COVERAGE
+    )
+
+
+def test_read_snapshot_rejects_writes(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+    seed_verified_interval(cache)
+
+    with coverage.analytics_snapshot(cache) as conn:
+        assert conn.in_transaction
+        assert conn.execute(
+            "PRAGMA query_only"
+        ).fetchone()[0] == 1
+
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute(
+                "DELETE FROM agg_trades"
+            )
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+def test_snapshot_connection_closed_on_exception(
+    real_aggtrade_cache
+):
+    cache = real_aggtrade_cache
+
+    with pytest.raises(RuntimeError, match="synthetic"):
+        with coverage.analytics_snapshot(cache) as conn:
+            raise RuntimeError("synthetic")
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+def test_shared_sql_matches_legacy_api(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+
+    windows = [
+        (T0, T2 - 1),
+        (T0, T1 - 1),
+        (T1, T2 - 1),
+        (T0, T0),
+        (T0 + 2, T1 - 1),
+        (T1, T0),
+    ]
+
+    expected = [
+        cache.aggregate_aggressive_metrics(
+            "spot", "BTCUSDT", start, end
+        )
+        for start, end in windows
+    ]
+
+    with coverage.analytics_snapshot(cache) as conn:
+        actual = [
+            cache.aggregate_aggressive_metrics_on_connection(
+                conn, "spot", "BTCUSDT", start, end
+            )
+            for start, end in windows
+        ]
+
+        assert conn.in_transaction
+
+    assert actual == expected
+
+
+def test_certified_empty_interval(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_verified_interval(cache)
+
+    result = calculate_exact(cache)
+
+    assert result["coverage"]["covered"] is True
+    assert result["ladder"]["trade_count"] == 0
+    assert result["ladder"]["buy_vwap"] is None
+    assert result["ladder"]["sell_vwap"] is None
+
+
+def test_uninitialized_ledger_not_created_by_analytics(
+    real_aggtrade_cache
+):
+    cache = real_aggtrade_cache
+
+    assert calculate_exact(cache)["coverage"]["covered"] is False
+
+    with closing(sqlite3.connect(cache.path)) as conn:
+        assert conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type='table'
+              AND name='portable_verified_coverage'
+            """
+        ).fetchone() is None
+
+
+def test_snapshot_survives_concurrent_trade_mutation(
+    real_aggtrade_cache, monkeypatch
+):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+    seed_verified_interval(cache)
+
+    original = cache.aggregate_aggressive_metrics_on_connection
+    connections = []
+    mutated = False
+
+    def aggregate(conn, market, symbol, start, end):
+        nonlocal mutated
+
+        connections.append(conn)
+
+        if not mutated:
+            # Coverage was already read in the analytics
+            # transaction. Commit a write using a different
+            # connection before the first metric query.
+            with closing(
+                sqlite3.connect(cache.path, timeout=2)
+            ) as writer:
+                with writer:
+                    cursor = writer.execute(
+                        """
+                        UPDATE agg_trades
+                        SET price='999'
+                        WHERE market='spot'
+                          AND symbol='BTCUSDT'
+                          AND timestamp_ms=?
+                        """,
+                        (T0,),
+                    )
+
+                    assert cursor.rowcount == 1
+
+            mutated = True
+
+            # The writer invalidated the current ledger,
+            # while the original reader retains its snapshot.
+            assert not coverage.coverage_covers(
+                cache, "spot", "BTCUSDT", T0, T2 - 1
+            )
+
+        return original(
+            conn, market, symbol, start, end
+        )
+
+    monkeypatch.setattr(
+        cache,
+        "aggregate_aggressive_metrics_on_connection",
+        aggregate,
+    )
+
+    result = calculate_exact(cache)
+
+    assert mutated
+    assert result["coverage"]["covered"] is True
+
+    # Every metric must reflect the original database state.
+    assert result["ladder"]["buy_vwap"] == pytest.approx(106)
+    assert result["per_step"][0]["buy_vwap"] == pytest.approx(100)
+    assert result["per_step"][1]["ladder_buy_vwap"] == pytest.approx(106)
+
+    assert len(connections) == 3
+    assert all(c is connections[0] for c in connections)
+
+    # A new calculation must reject the invalidated coverage.
+    subsequent = calculate_exact(cache)
+
+    assert subsequent["status"] == flow.INCOMPLETE_AGGTRADE_COVERAGE
+    assert subsequent["coverage"]["covered"] is False
+    assert len(connections) == 3
+
+
+def test_unordered_leg_timestamps_rejected(real_aggtrade_cache):
+    s = state()
+    s.legs.reverse()
+
+    with pytest.raises(
+        ValueError, match="INVALID_AGGTRADE_LEG_TIMESTAMPS"
+    ):
+        flow.calculate_aggressive_flow(
+            candles(), s,
+            source="aggtrade",
+            cache=real_aggtrade_cache,
+        )
+
+
+def test_future_leg_timestamp_rejected(real_aggtrade_cache):
+    s = state()
+    s.legs[-1].ts_ms = T2
+
+    with pytest.raises(
+        ValueError, match="INVALID_AGGTRADE_LEG_TIMESTAMPS"
+    ):
+        flow.calculate_aggressive_flow(
+            candles(), s,
+            source="aggtrade",
+            cache=real_aggtrade_cache,
+        )
+
+
+def test_equal_leg_timestamps_supported(real_aggtrade_cache):
+    cache = real_aggtrade_cache
+    seed_sqlite_trades(cache)
+    seed_verified_interval(cache)
+
+    s = state()
+    s.legs[1].ts_ms = T0
+
+    result = flow.calculate_aggressive_flow(
+        candles(), s,
+        source="aggtrade",
+        cache=cache,
+    )
+
+    assert result["coverage"]["covered"] is True
+    assert result["per_step"][0]["trade_count"] == 0
+    assert result["per_step"][1]["trade_count"] == 4
+
+
+def test_candle_mode_never_opens_snapshot(monkeypatch):
+    forbidden = Mock(
+        side_effect=AssertionError("Unexpected SQLite snapshot")
+    )
+
+    monkeypatch.setattr(
+        coverage, "analytics_snapshot", forbidden
+    )
+
+    result = flow.calculate_aggressive_flow(
+        candles(), state(), source="candle"
+    )
+
+    assert result["status"] == "COMPLETE"
+    assert result["ladder"]["buy_base"] == 14
+    forbidden.assert_not_called()
+
+
+def test_dukascopy_never_opens_snapshot(monkeypatch):
+    forbidden = Mock(
+        side_effect=AssertionError("Unexpected SQLite snapshot")
+    )
+
+    monkeypatch.setattr(
+        coverage, "analytics_snapshot", forbidden
+    )
+
+    result = flow.calculate_aggressive_flow(
+        candles(), state(),
+        provider="dukascopy",
+        source="aggtrade",
+    )
+
+    assert result["status"] == flow.UNAVAILABLE_DUKASCOPY
+    forbidden.assert_not_called()
