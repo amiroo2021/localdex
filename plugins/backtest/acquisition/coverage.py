@@ -231,9 +231,39 @@ def initialize_ledger(cache):
                 )
             """
         )
+        if not _invalidation_triggers_present(conn):
+            conn.execute(
+                "DELETE FROM portable_verified_coverage"
+            )
+
         _install_invalidation_triggers(conn)
 
 
+
+
+_REQUIRED_TRIGGERS = frozenset({
+    "portable_coverage_after_insert_v1",
+    "portable_coverage_after_delete_v1",
+    "portable_coverage_after_update_v1",
+    "portable_coverage_before_replace_v1",
+    "portable_coverage_before_update_replace_v1",
+})
+
+
+def _invalidation_triggers_present(conn):
+    names = {
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'trigger'
+              AND tbl_name = 'agg_trades'
+            """
+        )
+    }
+
+    return _REQUIRED_TRIGGERS <= names
 
 
 def _install_invalidation_triggers(conn):
@@ -330,6 +360,37 @@ def _install_invalidation_triggers(conn):
 
 
 
+    # UPDATE OR REPLACE may silently delete the row
+    # occupying the destination primary key.
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS
+            portable_coverage_before_update_replace_v1
+        BEFORE UPDATE ON agg_trades
+        WHEN OLD.market IS NOT NEW.market
+          OR OLD.symbol IS NOT NEW.symbol
+          OR OLD.agg_trade_id IS NOT NEW.agg_trade_id
+        BEGIN
+            DELETE FROM portable_verified_coverage
+            WHERE EXISTS (
+                SELECT 1
+                FROM agg_trades AS existing
+                WHERE existing.market = NEW.market
+                  AND existing.symbol = NEW.symbol
+                  AND existing.agg_trade_id = NEW.agg_trade_id
+                  AND existing.market =
+                      portable_verified_coverage.market
+                  AND existing.symbol =
+                      portable_verified_coverage.symbol
+                  AND existing.timestamp_ms BETWEEN
+                      portable_verified_coverage.start_ms
+                      AND portable_verified_coverage.end_ms
+            );
+        END
+        """
+    )
+
+
 def _ledger_exists(conn):
     row = conn.execute(
         """
@@ -341,7 +402,10 @@ def _ledger_exists(conn):
         (TABLE,),
     ).fetchone()
 
-    return row is not None
+    return (
+        row is not None
+        and _invalidation_triggers_present(conn)
+    )
 
 
 def verified_intervals(

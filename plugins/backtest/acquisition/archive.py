@@ -348,6 +348,16 @@ def _validate_zip_directory(path: Path):
 
     eocd_offset = size - tail_size + offset
 
+    # ZipFile independently checks for a ZIP64 locator
+    # immediately before the ordinary EOCD.
+    if eocd_offset >= 20:
+        with path.open("rb") as handle:
+            handle.seek(eocd_offset - 20)
+            locator_signature = handle.read(4)
+
+        if locator_signature == bytes.fromhex("504b0607"):
+            raise AcquisitionError("ZIP64_UNSUPPORTED")
+
     if (
         directory_size < 46
         or directory_offset + directory_size

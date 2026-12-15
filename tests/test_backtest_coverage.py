@@ -947,4 +947,5 @@ def test_invalidation_trigger_installation_idempotent(cache):
         "portable_coverage_after_delete_v1",
         "portable_coverage_after_update_v1",
         "portable_coverage_before_replace_v1",
+        "portable_coverage_before_update_replace_v1",
     }
