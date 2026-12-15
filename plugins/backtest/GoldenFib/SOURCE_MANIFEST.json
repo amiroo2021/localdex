@@ -1,0 +1,802 @@
+{
+  "upstream_repository": "https://github.com/amiroo2021/kam",
+  "upstream_commit": "6e209c5e42154b8a69d1209d81cfadd27825379b",
+  "upstream_directory": "GoldenFibo",
+  "migration_phase": "326A",
+  "source_modified": false,
+  "imported_files": 113,
+  "excluded_files": [],
+  "files": [
+    {
+      "upstream_path": "GoldenFibo/.gitignore",
+      "local_path": "UPSTREAM_GITIGNORE.txt",
+      "sha256": "e2f154e971229d547c5e5f7089e56aaaea955c24115e3c3ecf0ea462c3f076ff",
+      "bytes": 130,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/README.md",
+      "local_path": "UPSTREAM_README.md",
+      "sha256": "fc54c725afbf7f8b9643ca35b694d1a97dcce23e6e1e3628c303b45f444fbf29",
+      "bytes": 2351,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/__init__.py",
+      "local_path": "goldenfibo/__init__.py",
+      "sha256": "b9c0d5f8c55321f6cffccf766fea05c9891be5a200d6a0941e15eb789b5e219e",
+      "bytes": 853,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/api/__init__.py",
+      "local_path": "goldenfibo/api/__init__.py",
+      "sha256": "77b5cc12c7bac30b4b391aab4269e168a308f0a3379494b345513b1d5b24ab5c",
+      "bytes": 19,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/api/app.py",
+      "local_path": "goldenfibo/api/app.py",
+      "sha256": "e82f289bf612d1805683bd84f2e6dffa9d121ead1226e13645e4a7fedaf26248",
+      "bytes": 8159,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/api/schemas.py",
+      "local_path": "goldenfibo/api/schemas.py",
+      "sha256": "6eec9a56da582799219d47dee8e8c704691cb20f36fa219f56adcd6265698a57",
+      "bytes": 9147,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/api/session.py",
+      "local_path": "goldenfibo/api/session.py",
+      "sha256": "831638287218e420e06cb3fe779a5b0807f901cdd16fe52373b2b2923fac2ca2",
+      "bytes": 285,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/backtest.py",
+      "local_path": "goldenfibo/backtest.py",
+      "sha256": "82182ab72dedc34f5f2a554db75784282610be511be4f8d96ed02251a3ba37d1",
+      "bytes": 4985,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/__init__.py",
+      "local_path": "goldenfibo/engine/__init__.py",
+      "sha256": "298cff4c8d6e31fb51547cb7d5753216851f3d037df4c9b510cc527297287411",
+      "bytes": 710,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/ambiguity.py",
+      "local_path": "goldenfibo/engine/ambiguity.py",
+      "sha256": "1d2f658a967d435e06e6c871a877bff583ecad23292edf4d7eb9bda0b42a10c8",
+      "bytes": 2431,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/config.py",
+      "local_path": "goldenfibo/engine/config.py",
+      "sha256": "6d8b25da41b45d0804c9798d8b3a867c45ff7b4687bcc7ff25c7fa38c7638064",
+      "bytes": 1601,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/engine.py",
+      "local_path": "goldenfibo/engine/engine.py",
+      "sha256": "95223e5cef9aed2f2d588bf5c337b52ddd1557fc978af4ace7fe5a5fb987bf0d",
+      "bytes": 7343,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/events.py",
+      "local_path": "goldenfibo/engine/events.py",
+      "sha256": "bc4a61bfa6d18629bc636fed1b800d5c3471a601833fe424bd6f815527900d20",
+      "bytes": 1828,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/levels.py",
+      "local_path": "goldenfibo/engine/levels.py",
+      "sha256": "5e2d02800b1659d466a3b12194cd322c8f4cca7c25d7e0e3987c0918017e3830",
+      "bytes": 2377,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/engine/state.py",
+      "local_path": "goldenfibo/engine/state.py",
+      "sha256": "006d50afa01b241744d8abbf8707242aaca1f29658d9468f00f114ddab71cc45",
+      "bytes": 4715,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/feeders/__init__.py",
+      "local_path": "goldenfibo/feeders/__init__.py",
+      "sha256": "02f6e9e88cbf2c4a34d7c57807f76ae61fbd0ed5d68672bb3922e0512afe5f8b",
+      "bytes": 191,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/feeders/base.py",
+      "local_path": "goldenfibo/feeders/base.py",
+      "sha256": "18e8f577456a835895e0a3eb3e0ea14cc39dfcb1713e40b9459a61448aaf0669",
+      "bytes": 229,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/feeders/historical_ohlc.py",
+      "local_path": "goldenfibo/feeders/historical_ohlc.py",
+      "sha256": "c6bd5c117d063c4235c729c8405685ba225e00876b5e02624a68da6cfa6a5f69",
+      "bytes": 8046,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/live/__init__.py",
+      "local_path": "goldenfibo/live/__init__.py",
+      "sha256": "dbe525ac448c609d61159371c4f9157ceb5d0dcdf79091ac2dfd89bdd0e91229",
+      "bytes": 20,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/live/price_path.py",
+      "local_path": "goldenfibo/live/price_path.py",
+      "sha256": "c5ef839ac63457533d7c850e7f6363eb7f3aa94a01c117fe16c2527ab8c072ad",
+      "bytes": 3607,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/__init__.py",
+      "local_path": "goldenfibo/marketdata/__init__.py",
+      "sha256": "faec4e8e254a0a5440a0ba9d36ec8436f74a58ad1c6b9672e74dbb0f0fb4cb1c",
+      "bytes": 28,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/aggtrade_cache.py",
+      "local_path": "goldenfibo/marketdata/aggtrade_cache.py",
+      "sha256": "86d9649bf70f061cd401562660799fbe0d9ae2fc9cf125be9796555b1ba8a1e6",
+      "bytes": 48680,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/binance_agg_trades.py",
+      "local_path": "goldenfibo/marketdata/binance_agg_trades.py",
+      "sha256": "7df1fa81e429f4c6a3b3738b9108b191c84755534ced69d0b6e9381429da05a5",
+      "bytes": 7401,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/binance_klines_range.py",
+      "local_path": "goldenfibo/marketdata/binance_klines_range.py",
+      "sha256": "efde6813aa7299b099e9f9016e67e7f890d44f32b8b9cb9f19efe94d2fc40e9f",
+      "bytes": 7519,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/binance_provider.py",
+      "local_path": "goldenfibo/marketdata/binance_provider.py",
+      "sha256": "2df598031d4c788c337d7766d07d692ae13ae892b3555ea5caedc0f33a473edd",
+      "bytes": 1087,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/binance_public.py",
+      "local_path": "goldenfibo/marketdata/binance_public.py",
+      "sha256": "d574fe4d849c9e47a0d6c2fdc6e5bc32d7d85b9c6ad2c21f5c228cbb08446061",
+      "bytes": 6074,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/dukascopy_cache.py",
+      "local_path": "goldenfibo/marketdata/dukascopy_cache.py",
+      "sha256": "4b1a013d225ee1a6b239afa24c74d00992457e0ca9567e46a4a38a82df5703b2",
+      "bytes": 16722,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/dukascopy_format.py",
+      "local_path": "goldenfibo/marketdata/dukascopy_format.py",
+      "sha256": "8cc394f78c671efe97387e438a8cc13aafad850bb48c9557ce4680d3fa4615b5",
+      "bytes": 2782,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/dukascopy_provider.py",
+      "local_path": "goldenfibo/marketdata/dukascopy_provider.py",
+      "sha256": "63b8fe8dfc9e985267bf599e0a5c8870d987b5a6d586750949963430b23863fa",
+      "bytes": 20018,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/historical.py",
+      "local_path": "goldenfibo/marketdata/historical.py",
+      "sha256": "df33280b85acd802ad17377994d69ab9a47c66c4cf2b5ebaf5cd7df7641a8230",
+      "bytes": 1831,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/kline_cache.py",
+      "local_path": "goldenfibo/marketdata/kline_cache.py",
+      "sha256": "77f9d0a01602b4fa78f08f290ddcbc0535c1b40e1351596a2a6d665a6e232eae",
+      "bytes": 32702,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/sources.py",
+      "local_path": "goldenfibo/marketdata/sources.py",
+      "sha256": "24536dd1b3a03b631c48d85190044da6f909a0ab61d6ca090c487c0442518998",
+      "bytes": 815,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/symbols.py",
+      "local_path": "goldenfibo/marketdata/symbols.py",
+      "sha256": "48f59e2b9580a4b61670c9b7432ef099fe6e34b11365b31c83a9d68b3d86adf1",
+      "bytes": 245,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/marketdata/timeframes.py",
+      "local_path": "goldenfibo/marketdata/timeframes.py",
+      "sha256": "2e1afd3143ee83a5958ac4fcdccf0d8b522ecdd236632627131144d4d1da2ba8",
+      "bytes": 1993,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/metrics/__init__.py",
+      "local_path": "goldenfibo/metrics/__init__.py",
+      "sha256": "0fa35823d5048fd310f4388df44ddbd9b345929c6368bd42cc30cdc46bfd347a",
+      "bytes": 7703,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/metrics/backfill_scheduler.py",
+      "local_path": "goldenfibo/metrics/backfill_scheduler.py",
+      "sha256": "8cbcb21bc113470985053055f6f0be5182b574812aee1613e878053142b1b481",
+      "bytes": 10683,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/metrics/trade_store.py",
+      "local_path": "goldenfibo/metrics/trade_store.py",
+      "sha256": "35065144e973e25d2e8d84852a456b6ac994e14bf77d0ffc2b342294f098ec54",
+      "bytes": 37338,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/metrics/trade_vap.py",
+      "local_path": "goldenfibo/metrics/trade_vap.py",
+      "sha256": "9d75f391f00bd84ecbe6c2b6dc8d2ac00688b541aefd2060fa8944d99733c197",
+      "bytes": 28446,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/session/__init__.py",
+      "local_path": "goldenfibo/session/__init__.py",
+      "sha256": "64e2d35f6099e2b3304d5924f0a8c128fbe0f7c09936a0d05dc3bcaaf621a935",
+      "bytes": 278,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/session/controller.py",
+      "local_path": "goldenfibo/session/controller.py",
+      "sha256": "cfc9950541559e3219073a16afdfc747a33052ca5e1bb8132818cd00523bf7da",
+      "bytes": 64453,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/session/event_log.py",
+      "local_path": "goldenfibo/session/event_log.py",
+      "sha256": "3cd6318fac84790953b32a2970a359b2917148e244e81edb14b0c99b020e4d05",
+      "bytes": 1563,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/session/runner.py",
+      "local_path": "goldenfibo/session/runner.py",
+      "sha256": "44208d0ab552ae38e8a3dffb67d240b146c7a2b1bd532c03208eaa8e82b76889",
+      "bytes": 3701,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/session/types.py",
+      "local_path": "goldenfibo/session/types.py",
+      "sha256": "551409cda86e924a19d4bd610dd9a783a9cf5a6f23abf1a92b5937f7190f51c2",
+      "bytes": 501,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/simulation/__init__.py",
+      "local_path": "goldenfibo/simulation/__init__.py",
+      "sha256": "adf11a659f4acd2bc42db900ec740ec47bf3b75fa00613f1a6f43c468c23998f",
+      "bytes": 128,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/simulation/sizing.py",
+      "local_path": "goldenfibo/simulation/sizing.py",
+      "sha256": "3f4916891df1dd4d6049e7547cbf3f1484940238f794681e3a6247dcfefca661",
+      "bytes": 838,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/static/app.js",
+      "local_path": "goldenfibo/static/app.js",
+      "sha256": "a8e9e0a9d1be8ada720300aad905eacd20d7d0af69fe59185dedd63610a79c13",
+      "bytes": 26437,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/static/index.html",
+      "local_path": "goldenfibo/static/index.html",
+      "sha256": "39914df996078949e7ef6a344fb316d1fd721373763819f95d7a77959e3244ee",
+      "bytes": 2909,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/goldenfibo/static/style.css",
+      "local_path": "goldenfibo/static/style.css",
+      "sha256": "0d18aff24c79b248d597f1383100b7499994eb5389f53b7d3b81920cf767f297",
+      "bytes": 2844,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/pyproject.toml",
+      "local_path": "pyproject.toml",
+      "sha256": "f29652362624c0289dd9818c043c5d069d147e145d016587a21ad2da1f79ceed",
+      "bytes": 609,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/LEGACY_SNAPSHOT.md",
+      "local_path": "reference/legacy_research/LEGACY_SNAPSHOT.md",
+      "sha256": "fcc442fcb00cb1198a31bfb268b5e8cb99106053d7a4ae4aef8aea2f59eaba4e",
+      "bytes": 648,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/README.md",
+      "local_path": "reference/legacy_research/README.md",
+      "sha256": "feec029a5843d716b49bdaab1e99756e43967d8a8e2e1aae91fb2b0cf117cf21",
+      "bytes": 2253,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/__init__.py",
+      "local_path": "reference/legacy_research/golden_fibo/__init__.py",
+      "sha256": "3360c28f721e3d76b49261818bbf7b8753c7638b7db7b2a83481c35bdba52d8d",
+      "bytes": 378,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/broker.py",
+      "local_path": "reference/legacy_research/golden_fibo/broker.py",
+      "sha256": "181054c68af9e565e12c50dc26a977139758600785edc70812950d5dec2b60d6",
+      "bytes": 11341,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/constants.py",
+      "local_path": "reference/legacy_research/golden_fibo/constants.py",
+      "sha256": "3537de1aef47f12a2023029211b70cb0628b32703b40649b7a95a2c5c82f5386",
+      "bytes": 994,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/engine.py",
+      "local_path": "reference/legacy_research/golden_fibo/engine.py",
+      "sha256": "6a05ecedb3a0166b22abc7997f01275c17bb65d7d4fab7012787c8c0b75400a0",
+      "bytes": 1584,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/historical_replay.py",
+      "local_path": "reference/legacy_research/golden_fibo/historical_replay.py",
+      "sha256": "8f6d25e771cf3054de12a49077fc8b8ba06b649435d7eadfdc1b936e2383f14d",
+      "bytes": 6177,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/hl_paper.py",
+      "local_path": "reference/legacy_research/golden_fibo/hl_paper.py",
+      "sha256": "b4ac6e58858248be1eeb8a1ca130c05cff5eec72f3480c8cf2983bf484325103",
+      "bytes": 1592,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/ladder.py",
+      "local_path": "reference/legacy_research/golden_fibo/ladder.py",
+      "sha256": "0a10a12358b62ae362336d9fd6af31eda762b39dc13dfbdac33cbd486cfc9fc0",
+      "bytes": 2852,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/multi_engine.py",
+      "local_path": "reference/legacy_research/golden_fibo/multi_engine.py",
+      "sha256": "03d5a345ee1c5ff9afead6369c63bef4728e7d4d382680372a2909c5f402a344",
+      "bytes": 1448,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/golden_fibo/side_book.py",
+      "local_path": "reference/legacy_research/golden_fibo/side_book.py",
+      "sha256": "760a4015633a21c5385959075b21b858306f4c6f4bbd1de49b7787b24f86e795",
+      "bytes": 12947,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/pyproject.toml",
+      "local_path": "reference/legacy_research/pyproject.toml",
+      "sha256": "ef510daea871e96a60f63353f86f4fb51e3bae7268ed2f2f3c488c17a13e93e5",
+      "bytes": 315,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/tests/test_acceptance.py",
+      "local_path": "reference/legacy_research/tests/test_acceptance.py",
+      "sha256": "b078c6a237d500ee3cc533c928adbe1f26e83b5ffecc9d458abbb4f593b67ce7",
+      "bytes": 4628,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/tests/test_backtest_percentage.py",
+      "local_path": "reference/legacy_research/tests/test_backtest_percentage.py",
+      "sha256": "abf06ceda56c5e3d54c5e490e1132b7db976681565e4319bf80ca3c39d46941f",
+      "bytes": 929,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/reference/legacy_research/tests/test_historical_replay.py",
+      "local_path": "reference/legacy_research/tests/test_historical_replay.py",
+      "sha256": "ad1de36ba4caeb2133ef13c4aa01233d4eaf73732984208b4887d17b00ba0828",
+      "bytes": 3138,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/__init__.py",
+      "local_path": "tests/__init__.py",
+      "sha256": "acfb7d816c1436fba939747e17459732d95b934219781564e173f02bf5e9fc01",
+      "bytes": 64,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/fixtures/dukascopy/EURUSD/2019/01/04/ASK_candles_min_1.bi5",
+      "local_path": "tests/fixtures/dukascopy/EURUSD/2019/01/04/ASK_candles_min_1.bi5",
+      "sha256": "5607e30376c0db36b7da0701ed37c20d2af3c127d0e5b162965af449addf2096",
+      "bytes": 11706,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/fixtures/dukascopy/XAUUSD/2024/01/03/BID_candles_min_1.bi5",
+      "local_path": "tests/fixtures/dukascopy/XAUUSD/2024/01/03/BID_candles_min_1.bi5",
+      "sha256": "03cf70fe768099d93f5256d7209c9ff06e7c7e61911bc8ce1ca95549b3fde5e3",
+      "bytes": 15491,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_aggtrade_cache.py",
+      "local_path": "tests/test_aggtrade_cache.py",
+      "sha256": "c23c86673085f823086a8791317b8a3cc642034c02d1df6aa0580dd04c67c1cb",
+      "bytes": 22574,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_aggtrade_cache_migration.py",
+      "local_path": "tests/test_aggtrade_cache_migration.py",
+      "sha256": "4938594f9578ef6d98d1900988d3a720ced228323e87b3feb4c9b37a37ef7032",
+      "bytes": 2862,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_aggtrade_cache_side.py",
+      "local_path": "tests/test_aggtrade_cache_side.py",
+      "sha256": "a6c6b00f6d5f3bec8dfbccee83791d20071cdee9fb77d5cf65d0799dcea29888",
+      "bytes": 371,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_api_app.py",
+      "local_path": "tests/test_api_app.py",
+      "sha256": "8c687b2dddeee67417693f6b20814083d90593c810058cd956b624916acefffb",
+      "bytes": 4924,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_api_schemas.py",
+      "local_path": "tests/test_api_schemas.py",
+      "sha256": "9078465df67c588a7851132b0c1bc07894c8c677266a5f3a21ed39b89bcf4726",
+      "bytes": 8240,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_backfill_scheduler_controller.py",
+      "local_path": "tests/test_backfill_scheduler_controller.py",
+      "sha256": "51494b9fc861e8872b70a0970da72b228402b6875a423766949d55ab845ff1dc",
+      "bytes": 16662,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_backtest_cache_boundaries.py",
+      "local_path": "tests/test_backtest_cache_boundaries.py",
+      "sha256": "b9557121e3a437d71a6036027cd26fc1d4c3eac93007893481a5c252fe3eec4a",
+      "bytes": 4824,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_backtest_regressions.py",
+      "local_path": "tests/test_backtest_regressions.py",
+      "sha256": "e43b33c1346e266474586ca01203b4c31e8d8fa7fe0b9a4f73de1be0e4937847",
+      "bytes": 10432,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_backtest_runner.py",
+      "local_path": "tests/test_backtest_runner.py",
+      "sha256": "ffc8a3a84b2c66b8f0982a9825649706bd44c7e698ffb20c1975132ac26c56d3",
+      "bytes": 1016,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_binance_agg_trades.py",
+      "local_path": "tests/test_binance_agg_trades.py",
+      "sha256": "7cd0176719b09578ee816cc057c11867a1e5ee7dd6e1b0fd222c1535c11dbfcb",
+      "bytes": 3003,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_binance_provider.py",
+      "local_path": "tests/test_binance_provider.py",
+      "sha256": "17ab5e4d557356c34138057ec7ae7b1edb1094dcd3bc820eed98e9a04c1740b9",
+      "bytes": 1049,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_binance_range.py",
+      "local_path": "tests/test_binance_range.py",
+      "sha256": "742d5d5c6455d9dc4dbf326e95c549c4d4a405343332a60ed29fdfd2e2d25a2b",
+      "bytes": 1830,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_binance_range_futures.py",
+      "local_path": "tests/test_binance_range_futures.py",
+      "sha256": "0465ba89d0d145930141b5fcab01ba23ec47801dc912a64c9352fda6979c4738",
+      "bytes": 2876,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_canonical_finite_backtest.py",
+      "local_path": "tests/test_canonical_finite_backtest.py",
+      "sha256": "843689e86d3835d7edd9611df521d0d9657fb5a137267ad208683b2c94c509cc",
+      "bytes": 5947,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_determinism_split.py",
+      "local_path": "tests/test_determinism_split.py",
+      "sha256": "cd823a22be6908c3073e87ef049202e33215696771a1f6bc556fa945829d8aeb",
+      "bytes": 2846,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_authentic_fixture.py",
+      "local_path": "tests/test_dukascopy_authentic_fixture.py",
+      "sha256": "57e655b70d920008ea00d9cf969f30ba572ae2a7a4d645f9e664f733e0555f0c",
+      "bytes": 1032,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_cache_provider.py",
+      "local_path": "tests/test_dukascopy_cache_provider.py",
+      "sha256": "0ab43b81bbb3f03c92364029dc3f77bf29c36f900d963605c7a791a79a27940b",
+      "bytes": 7912,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_coverage_migration_ledger.py",
+      "local_path": "tests/test_dukascopy_coverage_migration_ledger.py",
+      "sha256": "306777a1e380a90569ca26e2fd870001646444928f5a6e574ffb332b96877b8b",
+      "bytes": 7212,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_disk_budget.py",
+      "local_path": "tests/test_dukascopy_disk_budget.py",
+      "sha256": "08d89198a892bb64d8ef40cbe6f5ccc349f2b353b888cf83eb0739f721335fac",
+      "bytes": 8987,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_format.py",
+      "local_path": "tests/test_dukascopy_format.py",
+      "sha256": "b4a453a3617763cabf38c80ef8154da3a2b7cc1f4c36d954160d83aa20134ca0",
+      "bytes": 2555,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_side_coverage.py",
+      "local_path": "tests/test_dukascopy_side_coverage.py",
+      "sha256": "24d59c82483a0c66475ceb675a9d35bda0df4672b3204923701c1446a3e17444",
+      "bytes": 19380,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_dukascopy_xauusd_authentic_fixture.py",
+      "local_path": "tests/test_dukascopy_xauusd_authentic_fixture.py",
+      "sha256": "b529aa03bc7d4ed206651b5f93dd771845504f66bdc3ade866df9b5717e79176",
+      "bytes": 2578,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_engine_path.py",
+      "local_path": "tests/test_engine_path.py",
+      "sha256": "dc8f9e2f1e4e3090feeb56ecbc4e3b30fec4b80c6dd3ad43790c09b2a24341ad",
+      "bytes": 4885,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_feeder_parity.py",
+      "local_path": "tests/test_feeder_parity.py",
+      "sha256": "f57f1eaa24339dae06b59b6b6a1b612e5ee97741bf86e2eea3619c5097b85afa",
+      "bytes": 2104,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_geometry.py",
+      "local_path": "tests/test_geometry.py",
+      "sha256": "5d129812dc80c4dec48843a6db893f5863f33c89f9f50e9b9b8d9825d69c3fe5",
+      "bytes": 2089,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_handoff.py",
+      "local_path": "tests/test_handoff.py",
+      "sha256": "e1eb289aa32ffe50ee780210bbb45f28a77a7d4b3c4e27002ee4d3cd62bad97e",
+      "bytes": 2138,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_hist_stream.py",
+      "local_path": "tests/test_hist_stream.py",
+      "sha256": "18df90123cf12d46d3ae456fe01d651e4620dfbe00406f273b845742f7cc4947",
+      "bytes": 3443,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_inclusive_end.py",
+      "local_path": "tests/test_inclusive_end.py",
+      "sha256": "36373d97a7b98b49dc0c49be885c7066143ed9de1e4ba4438ef1f266e0981080",
+      "bytes": 2947,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_kline_cache.py",
+      "local_path": "tests/test_kline_cache.py",
+      "sha256": "da5c4fe2fafade2bf8afe00ab7a69b0ac81fb4cc88d748662d0014d042aa66cb",
+      "bytes": 8521,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_kline_cache_availability.py",
+      "local_path": "tests/test_kline_cache_availability.py",
+      "sha256": "44b9edf9bc9e5ed1db5db35e4c57222c21ad774d8c416a082db185d01ec42223",
+      "bytes": 7870,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_legacy_parity.py",
+      "local_path": "tests/test_legacy_parity.py",
+      "sha256": "509a5c13c9ce91823248d24b1f7b195b96f0bd23aa2b5e2e3c5b4eea6d0eed00",
+      "bytes": 4741,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_live_price_path.py",
+      "local_path": "tests/test_live_price_path.py",
+      "sha256": "995028251003546d0d8324a7f46f04576e19cc14a5f4255afbf9a5b0b1d87723",
+      "bytes": 2524,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_live_startup_market_routing.py",
+      "local_path": "tests/test_live_startup_market_routing.py",
+      "sha256": "ae754cf0b256090daa87f0becf138a5adbc2ca6dd9183de67cb0c788de53891a",
+      "bytes": 1311,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_live_trade_metrics.py",
+      "local_path": "tests/test_live_trade_metrics.py",
+      "sha256": "a4bd1fddfecfb18a26e0817f4dc0122f59dcc430800eaf2a96d1cf809e90992f",
+      "bytes": 19661,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_metrics.py",
+      "local_path": "tests/test_metrics.py",
+      "sha256": "a1fba8240edf7c61f9c6bb40556ec88326d5742ff36bb7a5769d8dd4e7c50a41",
+      "bytes": 2456,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_ohlc_feeder.py",
+      "local_path": "tests/test_ohlc_feeder.py",
+      "sha256": "8aead259559f7a87ace9186ca0a979b689f65bc14be5d7a612a7d6a4a1357c0b",
+      "bytes": 4140,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_phase3_audit_regressions.py",
+      "local_path": "tests/test_phase3_audit_regressions.py",
+      "sha256": "6c86ab206904d7d5c2a2bff2495ded60697edb76692cbc754414b3096d603f3e",
+      "bytes": 16804,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_sizing.py",
+      "local_path": "tests/test_sizing.py",
+      "sha256": "78cc5ba2e8931e05ed504a66bfcb004b03e9beb0694ca8132065b7343c20243f",
+      "bytes": 1639,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_streaming_handoff.py",
+      "local_path": "tests/test_streaming_handoff.py",
+      "sha256": "b0c05cbbd300dbf6d6825f774c89f791c0d7e732a060640440b94a702b646e04",
+      "bytes": 20305,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_streaming_lifecycle.py",
+      "local_path": "tests/test_streaming_lifecycle.py",
+      "sha256": "9c4770c83a6e46d687fdfbf0f1569bb8f676156e156127d6739ede03f69da2e5",
+      "bytes": 29392,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_streaming_metrics.py",
+      "local_path": "tests/test_streaming_metrics.py",
+      "sha256": "a924daeffdf35dbb05e80355af475457de7c2a252d5496266adb482628819ffc",
+      "bytes": 17589,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_trade_store.py",
+      "local_path": "tests/test_trade_store.py",
+      "sha256": "fcb69f01454b10e849da95e72247f2763ff7c423418e9e1916d39c2cf116c598",
+      "bytes": 6800,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_trade_vap.py",
+      "local_path": "tests/test_trade_vap.py",
+      "sha256": "ea05b3e30db1e7d9ebc75b92dd24fe13b3a4597d9eead9ee3cf736538955e0af",
+      "bytes": 6979,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_trade_vap_value_area.py",
+      "local_path": "tests/test_trade_vap_value_area.py",
+      "sha256": "f1766c4c95cf021da04278690675e54043090de2b806656dfb9df744948211a7",
+      "bytes": 4779,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_web_backtest_cache_convergence.py",
+      "local_path": "tests/test_web_backtest_cache_convergence.py",
+      "sha256": "782ba35309089c23f0048161bfcd967f6c9e2c8505e5db152483c20f60c5705e",
+      "bytes": 11956,
+      "git_mode": "100644"
+    },
+    {
+      "upstream_path": "GoldenFibo/tests/test_ws_continuation.py",
+      "local_path": "tests/test_ws_continuation.py",
+      "sha256": "ccad9bd4c2103f759d42b83e881e128d467fa9cd38e94035121b398d7fa4a8b4",
+      "bytes": 3826,
+      "git_mode": "100644"
+    }
+  ]
+}
