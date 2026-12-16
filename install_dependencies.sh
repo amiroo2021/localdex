@@ -108,6 +108,9 @@ from paths import (
     env_file,
     private_directory,
     checked_path,
+    goldenfib_data_dir,
+    goldenfib_outputs_dir,
+    goldenfib_jobs_dir,
 )
 
 root = installation_root()
@@ -149,6 +152,29 @@ finally:
 
 for name in ("journals", "logs", "cache", "data"):
     path = private_directory(checked_path(name))
+    print(f"Storage ready: {path.relative_to(root)}")
+
+# Prepare private backtest storage without creating databases.
+for resolver in (
+    goldenfib_data_dir,
+    goldenfib_outputs_dir,
+    goldenfib_jobs_dir,
+):
+    path = private_directory(resolver())
+    info = path.stat()
+
+    if info.st_uid != os.geteuid():
+        raise SystemExit(
+            "Backtest storage owner mismatch: "
+            + str(path.relative_to(root))
+        )
+
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise SystemExit(
+            "Backtest storage must have mode 0700: "
+            + str(path.relative_to(root))
+        )
+
     print(f"Storage ready: {path.relative_to(root)}")
 
 print(".env ready; existing contents preserved")
@@ -216,6 +242,51 @@ print("Pacifica solders signing: OK")
 print("Telegram SDK: OK")
 print("Python dotenv: OK")
 PY
+
+echo "=== Verify historical backtest dependencies ==="
+
+.venv/bin/python - <<'PY_BACKTEST_VERIFY'
+from importlib.metadata import version
+from io import BytesIO
+
+from PIL import Image
+
+from plugins.backtest.GoldenFib.goldenfibo.backtest import (
+    run_finite_backtest,
+)
+from plugins.backtest.service import cache_path
+from paths import installation_root
+
+if version("Pillow") != "13.0.0":
+    raise SystemExit("Unexpected Pillow version")
+
+if not callable(run_finite_backtest):
+    raise SystemExit("GoldenFib engine unavailable")
+
+buffer = BytesIO()
+
+Image.new("RGB", (32, 32), "white").save(
+    buffer, format="JPEG"
+)
+
+buffer.seek(0)
+
+with Image.open(buffer) as image:
+    if image.format != "JPEG" or image.size != (32, 32):
+        raise SystemExit("JPEG verification failed")
+
+    image.load()
+
+for kind in ("binance", "dukascopy", "aggtrade"):
+    path = cache_path(kind)
+
+    if not path.is_relative_to(installation_root()):
+        raise SystemExit("Backtest cache outside installation")
+
+print("GoldenFib historical engine: OK")
+print("Pillow JPEG rendering: OK")
+print("Portable backtest cache paths: OK")
+PY_BACKTEST_VERIFY
 
 echo "=== Dependency consistency report ==="
 
