@@ -708,6 +708,9 @@ def test_native_batch_complete_workflow(
         assert not result.success
         assert ladder.accepted_child_count == 20
         assert ladder.uncertain_child_count == 20
+        assert ladder.exchange_reason
+        assert "Synthetic batch timeout" in ladder.exchange_reason
+
         assert ladder.not_attempted_child_count == 10
         assert ladder.batch_count == 2
         assert len(calls) == 2

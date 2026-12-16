@@ -1797,7 +1797,9 @@ def _place_native_batches(
         except AzverseRateLimitError as exc:
             if exc.locked:
                 _LIMITER.halt_writes()
-            transport_error = "rate_limited"
+            transport_error = (
+                _redact(exc, credentials) or "rate_limited"
+            )
         except Exception as exc:
             transport_error = _redact(exc, credentials)
 
@@ -2129,6 +2131,28 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         partial_n = accepted not in {0, order_count} or unknown_n > 0
         verified = accepted == order_count and unknown_n == 0 and rejected == 0 and unsubmitted_n == 0
         status = "success" if verified else ("unknown" if unknown_n else ("partial" if accepted else "failed"))
+        exchange_errors = []
+
+        for report in child_reports:
+            if report.get("status") not in {"unknown", "rejected"}:
+                continue
+
+            reason = str(report.get("error") or "").strip()
+
+            if reason and reason not in exchange_errors:
+                exchange_errors.append(reason)
+
+        exchange_reason = (
+            " | ".join(exchange_errors)[:500]
+            if exchange_errors else None
+        )
+
+        if submission_mode == "batch" and unknown_n and not exchange_reason:
+            exchange_reason = (
+                "Native batch response could not be reconciled "
+                "with exchange order records."
+            )
+
         result = CanonicalLadderResult(
             symbol=display,
             side=side,
@@ -2151,6 +2175,7 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             rejected_child_count=rejected,
             uncertain_child_count=unknown_n,
             not_attempted_child_count=unsubmitted_n,
+            exchange_reason=exchange_reason,
         )
         data = {
             "children": prepared,
@@ -2174,11 +2199,28 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 name,
                 credentials["account"],
                 "ORDER_STATUS_UNKNOWN",
-                "One or more ladder orders have unknown venue status. Do not retry this ladder until open orders are reconciled. Accepted children were not cancelled.",
+                (
+                    "One or more ladder orders have unknown venue status. "
+                    "Do not retry this ladder until open orders are "
+                    "reconciled. Accepted children were not cancelled."
+                    + (
+                        f" Exchange detail: {exchange_reason}"
+                        if exchange_reason else ""
+                    )
+                ),
                 ladder=result,
                 data=data,
             )
-        return make_failure(operation, name, credentials["account"], "AZVERSE_ORDER_ERROR", "AZverse ladder submission failed.", ladder=result, data=data)
+        return make_failure(
+            operation, name, credentials["account"],
+            "AZVERSE_ORDER_ERROR",
+            "AZverse ladder submission failed."
+            + (
+                f" Exchange detail: {exchange_reason}"
+                if exchange_reason else ""
+            ),
+            ladder=result, data=data,
+        )
     except AzverseWriteHalt as exc:
         return make_failure(operation, name, account, "AZVERSE_WRITE_HALTED", _redact(exc, credentials))
     except Exception as exc:  # noqa: BLE001
