@@ -350,13 +350,72 @@ class DukascopyKlineCache:
             day += timedelta(days=1)
         return out
 
-    def rows(self, instrument: str, start_ms: int, end_ms: int, *, price_side: str = "bid") -> list[list]:
+    def rows(self, instrument: str, start_ms: int, end_ms: int, *, price_side: str = "bid", on_progress=None) -> list[list]:
         side = price_side.lower()
         if side not in {"bid", "ask"}:
             raise ValueError("price side must be bid or ask")
+        import time
+
+        started = time.monotonic()
+        params = (instrument.lower(), start_ms, end_ms)
+        where = (
+            "instrument=? AND open_time_ms>=? "
+            f"AND open_time_ms<? AND {side}_open IS NOT NULL"
+        )
+
         with self._connect() as db:
-            data = db.execute(f"SELECT open_time_ms,{side}_open,{side}_high,{side}_low,{side}_close,{side}_volume FROM candles WHERE instrument=? AND open_time_ms>=? AND open_time_ms<? ORDER BY open_time_ms", (instrument.lower(), start_ms, end_ms)).fetchall()
-        # Replay keeps base volume in the legacy slot, but quote volume and
-        # taker-buy fields are deliberately zero: Dukascopy volume is not
-        # Binance quote/notional volume.
-        return [[int(ts), o, h, l, c, float(vol or 0), int(ts) + 59_999, 0.0, 0, 0.0, 0.0, "0"] for ts, o, h, l, c, vol in data if o is not None]
+            total = None
+            if on_progress is not None:
+                total = db.execute(
+                    "SELECT COUNT(*) FROM candles WHERE " + where,
+                    params,
+                ).fetchone()[0]
+
+            def report(done):
+                if on_progress is None:
+                    return
+                elapsed = time.monotonic() - started
+                rate = done / elapsed if elapsed > 0 else 0
+                on_progress({
+                    "stage": "loading_cache",
+                    "phase": "loading",
+                    "done": done,
+                    "total": total,
+                    "rate": rate,
+                    "eta_seconds": (
+                        max(0, total - done) / rate
+                        if rate > 0 else None
+                    ),
+                })
+
+            report(0)
+            cursor = db.execute(
+                f"SELECT open_time_ms,{side}_open,{side}_high,"
+                f"{side}_low,{side}_close,{side}_volume "
+                "FROM candles WHERE " + where
+                + " ORDER BY open_time_ms",
+                params,
+            )
+
+            result = []
+            last_report = time.monotonic()
+
+            while True:
+                batch = cursor.fetchmany(8192)
+                if not batch:
+                    break
+
+                result.extend(
+                    [int(ts), o, h, l, c, float(vol or 0),
+                     int(ts) + 59_999, 0.0, 0, 0.0, 0.0, "0"]
+                    for ts, o, h, l, c, vol in batch
+                )
+
+                now = time.monotonic()
+                if now - last_report >= 0.5:
+                    report(len(result))
+                    last_report = now
+
+            report(len(result))
+
+        return result

@@ -405,12 +405,48 @@ class KlineCache:
         end_ms: int,
         *,
         market: str = MARKET_SPOT,
+        on_progress: Optional[Callable[[dict], None]] = None,
     ) -> List[list]:
         """Return cached klines in half-open [start_ms, end_ms) ordered by open_time."""
         symbol = canonical_binance_symbol(symbol)
         timeframe = validate_interval(timeframe)
         with self._connect() as conn:
-            rows = conn.execute(
+            params = (
+                SOURCE, market, symbol, timeframe,
+                int(start_ms), int(end_ms),
+            )
+            total = None
+            started = time.monotonic()
+
+            if on_progress is not None:
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM candles "
+                    "WHERE source=? AND market=? "
+                    "AND symbol=? AND timeframe=? "
+                    "AND open_time>=? AND open_time<?",
+                    params,
+                ).fetchone()[0]
+
+            def report(done):
+                if on_progress is None:
+                    return
+                elapsed = time.monotonic() - started
+                rate = done / elapsed if elapsed > 0 else 0
+                on_progress({
+                    "stage": "loading_cache",
+                    "phase": "loading",
+                    "done": done,
+                    "total": total,
+                    "rate": rate,
+                    "eta_seconds": (
+                        max(0, total - done) / rate
+                        if rate > 0 else None
+                    ),
+                })
+
+            report(0)
+
+            cursor = conn.execute(
                 """
                 SELECT open_time, open, high, low, close, volume, close_time,
                        quote_volume, trades, taker_buy_base, taker_buy_quote
@@ -420,8 +456,25 @@ class KlineCache:
                 ORDER BY open_time ASC
                 """,
                 (SOURCE, market, symbol, timeframe, int(start_ms), int(end_ms)),
-            ).fetchall()
-        return [_binance_from_row(r) for r in rows]
+            )
+            result = []
+            last_report = time.monotonic()
+
+            while True:
+                batch = cursor.fetchmany(8192)
+                if not batch:
+                    break
+
+                result.extend(_binance_from_row(r) for r in batch)
+
+                now = time.monotonic()
+                if now - last_report >= 0.5:
+                    report(len(result))
+                    last_report = now
+
+            report(len(result))
+
+        return result
 
     def upsert_klines(
         self,
@@ -660,12 +713,12 @@ def fetch_range_cached(
                 requested_candles=requested_candles,
                 cached_candles=stats.bars_from_cache,
                 missing_candles=missing_total,
-                download_total=missing_total,
+                download_total=download_total,
                 download_done=stats.bars_downloaded,
                 final_candles=stats.bars_total,
                 bars_done=stats.bars_from_cache + stats.bars_downloaded,
                 pages=stats.rest_pages,
-                pct=min(99.0, 100.0 * stats.bars_downloaded / max(1, missing_total)),
+                pct=min(99.0, 100.0 * stats.bars_downloaded / max(1, download_total)),
                 range_start=a,
                 range_end=b,
                 last_open_ms=int(page[-1][0]) if page else None,
@@ -699,7 +752,11 @@ def fetch_range_cached(
     # AUTO
     t_read = time.perf_counter()
     emit("loading_cache")
-    initial_cached = cache.read_range(symbol, interval, start_ms, closed_end, market=market)
+    initial_cached = cache.read_range(
+        symbol, interval, start_ms, closed_end,
+        market=market,
+        **({"on_progress": on_progress} if on_progress else {}),
+    )
     avail = cache.get_availability(symbol, interval, market=market)
     first_available = avail.get("first_available_open_time")
     last_available = avail.get("last_available_open_time")
@@ -748,13 +805,29 @@ def fetch_range_cached(
 
     stats.bars_downloaded = 0
     stats.rest_pages = 0
+    download_total = sum(
+        max(0, (b - a) // step)
+        for a, b in split_ranges
+    )
+
+    if split_ranges:
+        emit(
+            "downloading_gaps",
+            download_done=0,
+            download_total=download_total,
+        )
+
     for a, b in split_ranges:
         part = download(a, b, store=True)
         if part:
             stats.gaps_filled += 1
 
     t_read2 = time.perf_counter()
-    kl = cache.read_range(symbol, interval, effective_start, effective_end, market=market)
+    kl = cache.read_range(
+        symbol, interval, effective_start, effective_end,
+        market=market,
+        **({"on_progress": on_progress} if on_progress else {}),
+    )
     stats.cache_read_ms += (time.perf_counter() - t_read2) * 1000
     # Keep half-open [start, end)
     kl = [k for k in kl if effective_start <= int(k[0]) < effective_end]

@@ -366,7 +366,19 @@ class DukascopyProvider:
                 raise DukascopyProviderError(f"Dukascopy {instrument} {day} failed: {exc}") from exc
         coverage = self.cache.coverage(instrument, start_day, end_day)
         coverage_by_day = {entry.day: entry for entry in coverage}
-        rows = self.cache.rows(instrument, request.start_ms, request.end_ms, price_side=requested_side)
+        if on_progress and missing:
+            on_progress({
+                "stage": "downloading_gaps",
+                "provider": self.provider_id,
+                "artifact_done": len(missing),
+                "artifact_total": len(missing),
+            })
+
+        rows = self.cache.rows(
+            instrument, request.start_ms, request.end_ms,
+            price_side=requested_side,
+            **({"on_progress": on_progress} if on_progress else {}),
+        )
         logger.warning(
             "Dukascopy cache result instrument=%s side=%s verified_candles=%d",
             instrument,

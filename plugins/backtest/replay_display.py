@@ -26,10 +26,13 @@ def valid_number(value):
 def replay_display(snapshot):
     """Return stage label, percentage and detail lines."""
 
-    if (
-        snapshot.stage != "replay"
-        or snapshot.status != "RUNNING"
-    ):
+    if snapshot.status != "RUNNING":
+        return None
+
+    if snapshot.stage == "historical":
+        return historical_display(snapshot)
+
+    if snapshot.stage != "replay":
         return None
 
     progress = getattr(snapshot, "progress", {}) or {}
@@ -93,3 +96,45 @@ def telegram_bar(pct):
         + "░" * (20 - filled)
         + f"] {pct:.1f}%"
     )
+
+
+def historical_display(snapshot):
+    progress = getattr(snapshot, "progress", {}) or {}
+    phase = progress.get("phase")
+
+    labels = {
+        "download": "Downloading historical data",
+        "loading": "Loading historical data",
+        "validating": "Validating historical data",
+        "ready": "Historical data ready",
+    }
+
+    label = labels.get(phase, "Loading historical data")
+    done = progress.get("done")
+    total = progress.get("total")
+
+    if (
+        type(done) is not int
+        or type(total) is not int
+        or not 0 <= done <= total
+        or total == 0
+    ):
+        return label, None, []
+
+    unit = (
+        "days" if progress.get("unit") == "days"
+        else "candles"
+    )
+
+    pct = 100.0 * done / total
+    lines = [f"{unit.capitalize()}: {done:,} / {total:,}"]
+
+    rate = progress.get("rate")
+    if valid_number(rate) and rate > 0:
+        lines.append(f"Speed: {rate:,.1f} {unit}/s")
+
+    eta = progress.get("eta_seconds")
+    if valid_number(eta):
+        lines.append(f"Stage ETA: {duration_text(eta)}")
+
+    return label, pct, lines

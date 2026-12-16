@@ -7,6 +7,7 @@ or web server dependencies.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
@@ -304,10 +305,70 @@ def _execute(
 
         _check_cancel(cancelled)
 
+    historical_phase = None
+    historical_started = time.monotonic()
+
     def historical_progress(payload):
+        nonlocal historical_phase, historical_started
+
+        stage = payload.get("stage")
+        phase = payload.get("phase")
+        done = total = None
+        unit = "candles"
+
+        if phase == "loading":
+            done = payload.get("done")
+            total = payload.get("total")
+
+        elif stage == "downloading_gaps":
+            phase = "download"
+
+            if "artifact_total" in payload:
+                done = payload.get("artifact_done")
+                total = payload.get("artifact_total")
+                unit = "days"
+            else:
+                done = payload.get("download_done")
+                total = payload.get("download_total")
+
+        elif stage == "validating":
+            phase = "validating"
+
+        elif stage == "cache_ready":
+            phase = "ready"
+
+        else:
+            phase = "loading"
+
+        if phase != historical_phase:
+            historical_phase = phase
+            historical_started = time.monotonic()
+
+        rate = eta = None
+
+        if (
+            type(done) is int
+            and type(total) is int
+            and 0 <= done <= total
+            and total > 0
+        ):
+            elapsed = time.monotonic() - historical_started
+            rate = payload.get("rate")
+
+            if rate is None and elapsed > 0:
+                rate = done / elapsed
+
+            if rate and rate > 0:
+                eta = (total - done) / rate
+
         emit(
             "historical",
-            detail=dict(payload),
+            phase=phase,
+            done=done,
+            total=total,
+            unit=unit,
+            rate=rate,
+            eta_seconds=eta,
         )
 
     def acquisition_progress(payload):
