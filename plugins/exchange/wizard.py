@@ -326,6 +326,7 @@ class ExchangeWizard:
                     position_group_label(
                         groups[index],
                         len(state.accounts),
+                        snapshot.position_failures,
                     ),
                     f"position:{index}",
                 )
@@ -429,7 +430,7 @@ class ExchangeWizard:
         )
 
         if unavailable_reason:
-            detail += "\\n\\n⚠️ " + unavailable_reason
+            detail += "\n\n⚠️ " + unavailable_reason
         else:
             unavailable = [
                 label for operation, label in (
@@ -442,7 +443,7 @@ class ExchangeWizard:
 
             if unavailable:
                 detail += (
-                    "\\n\\nUnavailable on this exchange: "
+                    "\n\nUnavailable on this exchange: "
                     + ", ".join(unavailable)
                 )
 

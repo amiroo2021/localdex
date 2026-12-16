@@ -415,7 +415,7 @@ def test_position_management_detail():
     group = snapshot.positions[0]
 
     assert position_group_label(group, 2) == (
-        "🟢 BTC LONG — 2/2 accounts"
+        "🔵 BTC LONG | 2 PnL values with unknown units [partial] | 2/2 accounts"
     )
 
     text = render_position_detail(snapshot, group)

@@ -1,7 +1,7 @@
 """Exchange-scoped discovery and read-only aggregation."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 
@@ -260,6 +260,7 @@ class PositionGroup:
     instrument: str
     side: str
     members: list
+    pnl_units: dict = field(default_factory=dict)
 
     @property
     def accounts(self):
@@ -272,6 +273,112 @@ class PositionGroup:
         return weighted_statistics(
             self.members, "size", "entry_price"
         )
+
+
+def position_pnl_unit(response, row):
+    """Use existing response metadata; never guess a currency."""
+    data = field_value(response, "data") or {}
+
+    candidates = (
+        field_value(row, "pnl_unit"),
+        field_value(row, "pnl_currency"),
+        field_value(data, "pnl_unit"),
+        field_value(data, "pnl_currency"),
+    )
+
+    for candidate in candidates:
+        unit = str(candidate or "").strip().upper()
+        if unit and unit not in {"?", "UNKNOWN", "NONE"}:
+            return unit
+
+    summary = field_value(response, "portfolio_summary")
+    balance = field_value(response, "balance")
+
+    for source in (summary, balance):
+        unit = str(
+            field_value(source, "unit") or ""
+        ).strip().upper()
+
+        if unit and unit not in {"?", "UNKNOWN", "NONE"}:
+            return unit
+
+    return ""
+
+
+def position_pnl_value(row):
+    raw = field_value(row, "pnl")
+
+    if isinstance(raw, str):
+        raw = raw.strip().replace(",", "")
+
+    return decimal_value(raw)
+
+
+def position_pnl_text(group, failures=(), account=None):
+    """Render compatible currency totals from the existing snapshot."""
+    from plugins.trade.portfolio_report import (
+        _monetary_normalization,
+    )
+
+    totals = defaultdict(Decimal)
+    unknown = []
+    missing = 0
+
+    for owner, row in group.members:
+        if account is not None and owner != account:
+            continue
+
+        value = position_pnl_value(row)
+
+        if value is None:
+            missing += 1
+            continue
+
+        unit = group.pnl_units.get(
+            (owner, id(row)), ""
+        )
+
+        if not unit:
+            unknown.append(value)
+            continue
+
+        normalized, factor = _monetary_normalization(
+            "", unit
+        )
+
+        totals[normalized] += value * factor
+
+    parts = [
+        f"{value:+,.2f} {unit}"
+        for unit, value in sorted(totals.items())
+    ]
+
+    # Unknown currencies must not be silently combined.
+    if len(unknown) == 1:
+        parts.append(
+            f"{unknown[0]:+,.2f} (unit unconfirmed)"
+        )
+    elif unknown:
+        parts.append(
+            f"{len(unknown)} PnL values with unknown units"
+        )
+
+    text = " / ".join(parts) or "Unavailable"
+
+    incomplete = (
+        bool(missing)
+        or bool(unknown)
+        or (
+            bool(failures)
+            if account is None
+            else account in failures
+        )
+    )
+
+    if incomplete and text != "Unavailable":
+        text += " [partial]"
+
+    return text
 
 
 @dataclass
@@ -343,6 +450,9 @@ def collect_positions_orders(desk, exchange, accounts):
                 )
 
             positions[key].members.append((account, row))
+            positions[key].pnl_units[(account, id(row))] = (
+                position_pnl_unit(response, row)
+            )
 
         for row in response.order_groups or []:
             symbol = str(field_value(row, "symbol") or "")
@@ -396,7 +506,7 @@ def collect_positions_orders(desk, exchange, accounts):
 
 
 def direction_emoji(side):
-    return "🟢" if side == "buy" else "🔴"
+    return "🔵" if side == "buy" else "🔴"
 
 
 def order_group_label(group, total_accounts):
@@ -441,6 +551,9 @@ def render_positions_orders(snapshot):
             f"{len(group.accounts)}/{total_accounts}",
             f"Size: {display_number(size)} "
             f"Entry: {display_number(entry)}",
+            "PnL: " + position_pnl_text(
+                group, snapshot.position_failures
+            ),
             "",
         ])
 
@@ -1151,12 +1264,13 @@ def execute_group_cancellation(
         return "\n".join(lines)
 
 
-def position_group_label(group, total_accounts):
+def position_group_label(group, total_accounts, failures=()):
     side = "LONG" if group.side == "buy" else "SHORT"
 
     return (
         f"{direction_emoji(group.side)} "
-        f"{group.symbol} {side} — "
+        f"{group.symbol} {side} | "
+        f"{position_pnl_text(group, failures)} | "
         f"{len(group.accounts)}/{total_accounts} accounts"
     )
 
@@ -1207,11 +1321,24 @@ def render_position_detail(snapshot, group):
         "",
         f"Total size: {display_number(size)}",
         f"Average entry: {display_number(entry)}",
+        "Aggregated PnL: " + position_pnl_text(
+            group, snapshot.position_failures
+        ),
         f"Accounts: {len(group.accounts)}"
         f"/{len(snapshot.accounts)}",
         "",
-        "Current protection:",
+        "PnL by account:",
     ]
+
+    for account in group.accounts:
+        lines.append(
+            f"{account_name(account)}: "
+            + position_pnl_text(
+                group, snapshot.position_failures, account
+            )
+        )
+
+    lines.extend(["", "Current protection:"])
 
     for account, row in group.members:
         tp = field_value(row, "tp")
