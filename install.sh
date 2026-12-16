@@ -455,6 +455,10 @@ PY_COLLISIONS
 
         ENV_HASH="$(sha256sum .env | awk '{print $1}')"
 
+        # Existing SDK metadata conflicts must not block
+        # source-only upgrades with unchanged dependencies.
+        PIP_BASELINE="$(.venv/bin/python -m pip check 2>&1 || true)"
+
         rollback_upgrade() {
             local rc="${1:-1}"
 
@@ -515,7 +519,21 @@ SPARSE_UPGRADE
         test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
         test -z "$(git status --porcelain --untracked-files=no)"
 
-        .venv/bin/python -m pip check
+        PIP_AFTER="$(.venv/bin/python -m pip check 2>&1 || true)"
+
+        if [ "$PIP_AFTER" != "$PIP_BASELINE" ]; then
+            echo "STOP: Dependency validation changed during upgrade."
+            printf '%s\\n' "$PIP_AFTER"
+            false
+        fi
+
+        if [ "$PIP_AFTER" != "No broken requirements found." ]; then
+            echo "WARNING: Pre-existing dependency diagnostics unchanged."
+            printf '%s\\n' "$PIP_AFTER"
+            echo "Continuing with adapter and configuration validation."
+        else
+            echo "Dependency validation passed."
+        fi
 
         .venv/bin/python webtrade.py --check-config
 
