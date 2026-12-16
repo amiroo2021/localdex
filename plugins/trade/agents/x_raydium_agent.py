@@ -233,7 +233,35 @@ def _signed_post(credentials: Dict[str, str], path: str, payload: Any) -> Dict[s
         "orderly-signature": signature,
     }
     response = requests.post(url, headers=headers, data=body, timeout=API_TIMEOUT_SECONDS)
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError as exc:
+        try:
+            error_payload = response.json()
+        except (ValueError, TypeError):
+            error_payload = None
+
+        if isinstance(error_payload, dict):
+            error_code = error_payload.get("code")
+            error_message = (
+                error_payload.get("message")
+                or error_payload.get("msg")
+            )
+            if isinstance(error_message, str) and error_message:
+                detail = sanitize_error_message(
+                    error_message[:500]
+                )
+                code = (
+                    str(error_code)
+                    if isinstance(error_code, int)
+                    else "UNKNOWN"
+                )
+                raise RuntimeError(
+                    f"Orderly HTTP {response.status_code} "
+                    f"[{code}]: {detail}"
+                ) from exc
+        raise
+
     payload_obj = response.json()
     if not isinstance(payload_obj, dict):
         raise RuntimeError("Raydium response was not an object")
