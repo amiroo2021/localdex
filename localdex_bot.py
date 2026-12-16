@@ -38,6 +38,10 @@ from plugins.tradespot.wizard import (
     handle_tradespot_text,
 )
 
+from plugins.backtest.telegram_router import BacktestTelegram
+
+BACKTEST = BacktestTelegram()
+
 ACTIVE_WIZARDS = {}
 
 RESTART_EXIT_CODE = 75
@@ -77,6 +81,13 @@ async def restart(update, context):
         await update.message.reply_text(
             "Restart postponed: trading operation active. "
             "Please try again shortly."
+        )
+        return
+
+    if BACKTEST.is_busy():
+        await update.message.reply_text(
+            "Restart postponed: backtest active. "
+            "Please wait for completion or cancel it."
         )
         return
 
@@ -131,6 +142,7 @@ async def post_init(app):
         await app.bot.set_my_commands([
             BotCommand("trade", "Perpetual trading"),
             BotCommand("tradespot", "Spot trading"),
+            BotCommand("backtest", "GoldenFib historical backtest"),
             BotCommand("restart", "Restart trading service"),
         ])
     except Exception:
@@ -178,7 +190,7 @@ async def post_start(app):
             text=(
                 "🟢 Telegram trading service restarted "
                 "successfully.\\n"
-                "Open /trade or /tradespot to continue."
+                "Open /trade, /tradespot or /backtest to continue."
             ),
         )
 
@@ -221,6 +233,7 @@ def activate_wizard(message, mode):
     key = perpetual_wizard._chat_key_from_message(message)
     perpetual_wizard._WIZARD.reset(key)
     spot_wizard._WIZARD.reset(key)
+    BACKTEST.reset(key)
     ACTIVE_WIZARDS[key] = mode
     return key
 
@@ -249,11 +262,31 @@ async def tradespot(update, context):
     )
 
 
+async def backtest(update, context):
+    if not authorized(update):
+        return
+
+    if BACKTEST.is_busy():
+        await update.message.reply_text(
+            "A backtest is already active."
+        )
+        return
+
+    key = activate_wizard(update.message, "backtest")
+    await BACKTEST.open(update, context, key)
+
+
 async def callback(update, context):
     query = update.callback_query
 
     if not authorized(update):
         await query.answer("Unauthorized", show_alert=True)
+        return
+
+    # Cancellation remains available after switching
+    # to /trade or /tradespot.
+    if query.data.startswith("backtest:cancel:"):
+        await BACKTEST.cancel(update)
         return
 
     mode = query.data.split(":", 1)[0]
@@ -272,6 +305,8 @@ async def callback(update, context):
         await handle_tradespot_callback(adapter, query, query.data)
     elif mode == "trade":
         await handle_trade_callback(adapter, query, query.data)
+    elif mode == "backtest":
+        await BACKTEST.callback(update, context, key)
 
 
 async def text(update, context):
@@ -286,6 +321,8 @@ async def text(update, context):
         await handle_tradespot_text(adapter, update.message)
     elif mode == "trade":
         await handle_trade_text(adapter, update.message)
+    elif mode == "backtest":
+        await BACKTEST.text(update, context, key)
 
 
 
@@ -324,9 +361,12 @@ def main():
 
     app.add_handler(CommandHandler("trade", tracked_operation(trade)))
     app.add_handler(CommandHandler("tradespot", tracked_operation(tradespot)))
+    app.add_handler(
+        CommandHandler("backtest", tracked_operation(backtest))
+    )
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(
-        CallbackQueryHandler(tracked_operation(callback), pattern=r"^(trade|tradespot):")
+        CallbackQueryHandler(tracked_operation(callback), pattern=r"^(trade|tradespot|backtest):")
     )
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, tracked_operation(text))

@@ -41,7 +41,7 @@ def test_telegram_menu_registration():
             )
 
             assert {c.command for c in commands} == {
-                "trade", "tradespot", "restart"
+                "backtest", "trade", "tradespot", "restart"
             }
 
             notify.assert_awaited_once_with(app)
