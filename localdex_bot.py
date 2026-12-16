@@ -12,7 +12,12 @@ from paths import (
     atomic_write_text,
     read_private_text,
 )
-from telegram import BotCommand
+from telegram import (
+    BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+)
 
 from dotenv import dotenv_values
 from telegram.ext import (
@@ -137,14 +142,66 @@ async def restart(update, context):
         context.application.stop_running()
 
 
+def telegram_commands():
+    """Canonical native Telegram command menu."""
+    return [
+        BotCommand("trade", "Perpetual trading"),
+        BotCommand("tradespot", "Spot trading"),
+        BotCommand("backtest", "GoldenFib historical backtest"),
+        BotCommand("restart", "Restart trading service"),
+    ]
+
+
+async def sync_telegram_commands(bot):
+    """Replace inherited command menus in supported private scopes."""
+    commands = telegram_commands()
+
+    scopes = [
+        BotCommandScopeDefault(),
+        BotCommandScopeAllPrivateChats(),
+    ]
+
+    scopes.extend(
+        BotCommandScopeChat(chat_id=user_id)
+        for user_id in sorted(ALLOWED_USERS)
+    )
+
+    successful = 0
+    failed = 0
+
+    for scope in scopes:
+        for language in ("", "en", "fa"):
+            try:
+                result = await bot.set_my_commands(
+                    commands,
+                    scope=scope,
+                    language_code=language,
+                )
+                if result is False:
+                    raise RuntimeError(
+                        "Telegram rejected command registration"
+                    )
+                successful += 1
+            except Exception:
+                failed += 1
+                logging.warning(
+                    "Telegram command menu synchronization failed: "
+                    "scope=%s language=%s",
+                    scope.type,
+                    language or "default",
+                )
+
+    logging.info(
+        "Telegram command menus synchronized: "
+        "%s successful, %s failed",
+        successful,
+        failed,
+    )
+
+
 async def post_init(app):
     try:
-        await app.bot.set_my_commands([
-            BotCommand("trade", "Perpetual trading"),
-            BotCommand("tradespot", "Spot trading"),
-            BotCommand("backtest", "GoldenFib historical backtest"),
-            BotCommand("restart", "Restart trading service"),
-        ])
+        await sync_telegram_commands(app.bot)
     except Exception:
         logging.exception("Telegram command registration failed")
 
