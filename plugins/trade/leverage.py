@@ -33,7 +33,7 @@ class LeverageInfo:
             raise ValueError("Invalid current leverage")
         if positive_integer(self.maximum) != self.maximum:
             raise ValueError("Invalid maximum leverage")
-        if self.margin_mode not in {"cross", "isolated"}:
+        if self.margin_mode not in {"cross", "isolated", "unspecified"}:
             raise ValueError("Unknown margin mode")
 
     def to_dict(self):

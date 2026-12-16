@@ -306,6 +306,7 @@ def capabilities() -> List[str]:
         "set_tp",
         "set_sl",
         "cancel_stop_orders",
+        "get_leverage",
         "set_leverage",
         "resolve_instrument",
         "list_instruments",
@@ -5127,35 +5128,275 @@ def _set_tp_sl(credentials: Dict[str, str], request: Mapping[str, Any], operatio
     )
 
 
-def _set_leverage(credentials: Dict[str, str], request: Mapping[str, Any]) -> CanonicalResponse:
-    symbol = str(request.get("symbol") or "").strip()
-    market = _find_market(credentials, symbol) if symbol else {"chId": str(request.get("ch_id") or request.get("marketId") or "")}
-    leverage = request.get("leverage")
-    if leverage is None:
-        raise ValueError("set_leverage requires leverage")
+
+def _read_instrument_leverage(credentials, symbol):
+    from decimal import Decimal, ROUND_FLOOR
+    from plugins.trade.leverage import LeverageInfo
+
+    requested = str(symbol or "").strip()
+
+    if not requested:
+        raise ValueError("Missing instrument")
+
+    rows = _all_markets(credentials)
+
+    # Native market IDs take precedence over display symbols.
+    matches = [
+        row for row in rows
+        if _market_id(row) == requested
+    ]
+
+    if not matches and not requested.startswith("0x"):
+        matches = [
+            row for row in rows
+            if _symbol_lookup_key(_market_symbol(row))
+            == _symbol_lookup_key(requested)
+        ]
+
+    if len(matches) != 1:
+        raise ValueError("Market not uniquely identified")
+
+    market = matches[0]
+    market_id = _market_id(market)
     ch_id = _ch_id(market)
-    if not ch_id:
-        raise ValueError("set_leverage requires a resolvable market ch_id")
-    build_payload: Dict[str, Any] = {
-        "accountId": _resolve_cap_id(credentials),
-        "chId": ch_id,
-        "leverage": float(leverage),
-        "metadata": _build_metadata(credentials),
-    }
-    if _is_dry_run(request):
-        build_response = _post_json(credentials, _BUILD_ROUTES["setLeverage"], build_payload)
-        return _dryrun_success(
-            "set_leverage",
-            credentials,
-            build_response,
-            data={"build_path": _BUILD_ROUTES["setLeverage"], "payload": _safe_payload(build_payload)},
+
+    if not market_id or not ch_id:
+        raise ValueError("Missing market identity")
+
+    ratio = Decimal(str(
+        _market_params(market)["marginRatioInitial"]
+    ))
+
+    if not ratio.is_finite() or not (0 < ratio <= 1):
+        raise ValueError("Invalid initial margin ratio")
+
+    maximum = int(
+        (Decimal(1) / ratio).to_integral_value(
+            rounding=ROUND_FLOOR
         )
-    submit = _sign_and_submit(credentials, "setLeverage", build_payload)
-    return _live_success(
-        "set_leverage",
+    )
+
+    account = _account_positions(credentials)
+    positions = account.get("positions")
+
+    if not isinstance(positions, list):
+        raise ValueError("Invalid account positions")
+
+    matches = [
+        row for row in positions
+        if isinstance(row, Mapping)
+        and str(row.get("marketId") or "") == market_id
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Configured leverage unavailable")
+
+    value = Decimal(str(matches[0]["leverage"]))
+
+    if (
+        not value.is_finite()
+        or value < 1
+        or value != value.to_integral_value()
+    ):
+        raise ValueError("Unsupported leverage value")
+
+    info = LeverageInfo(
+        symbol=requested,
+        current=int(value),
+        maximum=maximum,
+        margin_mode="unspecified",
+    )
+
+    return info, market_id, ch_id
+
+
+def _get_leverage(credentials, request):
+    try:
+        info, _, _ = _read_instrument_leverage(
+            credentials, request.get("symbol")
+        )
+    except Exception:
+        return make_failure(
+            operation="get_leverage",
+            exchange=name,
+            account=credentials["account"],
+            code="LEVERAGE_UNAVAILABLE",
+            message="Configured instrument leverage is unavailable.",
+        )
+
+    return make_success(
+        operation="get_leverage",
+        exchange=name,
+        account=credentials["account"],
+        data={"leverage": info.to_dict()},
+    )
+
+
+def _resolve_leverage_cap_id(credentials):
+    """Resolve only a capability belonging to the configured account."""
+
+    configured = str(credentials.get("account_id") or "").strip()
+
+    if not configured:
+        raise ValueError("Missing configured account number")
+
+    response = _post_json(
         credentials,
-        submit,
-        data={"build_path": _BUILD_ROUTES["setLeverage"], "payload": _safe_payload(build_payload), "operation": "set_leverage"},
+        "/api/ccxt/accounts",
+        {"address": credentials["address"]},
+    )
+
+    if not isinstance(response, list):
+        raise ValueError("Invalid capability response")
+
+    matches = [
+        row for row in response
+        if isinstance(row, Mapping)
+        and row.get("type") == "capability"
+        and _strip_bigint(row.get("accountNumber")) == configured
+    ]
+
+    if len(matches) != 1:
+        raise ValueError(
+            "Configured account capability not uniquely identified"
+        )
+
+    cap_id = str(matches[0].get("id") or "").strip()
+
+    if not _SUI_ADDRESS_PATTERN.fullmatch(cap_id):
+        raise ValueError("Invalid account capability ID")
+
+    return cap_id
+
+
+def _set_leverage(credentials, request):
+    import time
+    from plugins.trade.leverage import positive_integer
+
+    operation = "set_leverage"
+
+    def failure(code, message):
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=credentials["account"],
+            code=code,
+            message=message,
+        )
+
+    def success(info, changed):
+        return make_success(
+            operation=operation,
+            exchange=name,
+            account=credentials["account"],
+            data={
+                "leverage": info.to_dict(),
+                "verified": True,
+                "changed": changed,
+            },
+        )
+
+    if request.get("confirmed") is not True:
+        return failure(
+            "CONFIRMATION_REQUIRED",
+            "Explicit leverage confirmation is required.",
+        )
+
+    if request.get("dry_run", False) is not False:
+        return failure(
+            "INVALID_REQUEST",
+            "Invalid leverage execution mode.",
+        )
+
+    try:
+        before, market_id, ch_id = _read_instrument_leverage(
+            credentials, request.get("symbol")
+        )
+
+        target = before.validate_target(
+            request.get("leverage")
+        )
+
+        expected = positive_integer(
+            request.get("expected_current")
+        )
+
+        if (
+            expected != before.current
+            or request.get("expected_margin_mode")
+            != before.margin_mode
+        ):
+            return failure(
+                "STALE_LEVERAGE",
+                "Leverage changed. Refresh before confirming.",
+            )
+
+    except Exception:
+        return failure(
+            "LEVERAGE_UNAVAILABLE",
+            "Unable to validate requested leverage.",
+        )
+
+    if target == before.current:
+        return success(before, False)
+
+    # Use the exact clearing-house ID from the validated read.
+    # Do not resolve the instrument again through fuzzy matching.
+    try:
+        build_payload = {
+            "accountId": _resolve_leverage_cap_id(credentials),
+            "chId": ch_id,
+            "leverage": float(target),
+            "metadata": _build_metadata(credentials),
+        }
+    except Exception:
+        return failure(
+            "LEVERAGE_PREPARATION_FAILED",
+            "Unable to prepare leverage change.",
+        )
+
+    # Submit once. Do not automatically retry uncertain writes.
+    acknowledged = False
+
+    try:
+        submit = _sign_and_submit(
+            credentials, "setLeverage", build_payload
+        )
+
+        acknowledged = (
+            isinstance(submit, Mapping)
+            and submit.get("executed") is True
+        )
+
+    except Exception:
+        pass
+
+    for delay in (0, 0.5, 1.0, 2.0):
+        if delay:
+            time.sleep(delay)
+
+        try:
+            after, actual_market, actual_ch = (
+                _read_instrument_leverage(
+                    credentials, before.symbol
+                )
+            )
+
+            if (
+                acknowledged
+                and actual_market == market_id
+                and actual_ch == ch_id
+                and after.current == target
+                and after.margin_mode == before.margin_mode
+            ):
+                return success(after, True)
+
+        except Exception:
+            continue
+
+    return failure(
+        "LEVERAGE_VERIFICATION_PENDING",
+        "Leverage change not verified. Refresh before retrying.",
     )
 
 
@@ -5285,6 +5526,8 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             return _set_tp_sl(credentials, request, "set_sl")
         if operation == "cancel_stop_orders":
             return _cancel_native_stop_orders(credentials, request)
+        if operation == "get_leverage":
+            return _get_leverage(credentials, request)
         if operation == "set_leverage":
             return _set_leverage(credentials, request)
         if operation == "list_instruments":
