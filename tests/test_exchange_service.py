@@ -801,3 +801,166 @@ def test_exchange_protection_with_coordinated_desk():
 
     assert len(desk.writes) == 2
     assert "Confirmed positions: 2/2" in result
+
+
+def test_hyperliquid_explicit_id_cancellation():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from plugins.exchange.service import (
+        Account,
+        OrderGroup,
+        ExchangeSnapshot,
+        hyperliquid_entry_order_ids,
+        cancellation_scope_safe,
+        cancellation_fingerprint,
+        execute_group_cancellation,
+    )
+    from plugins.trade.canonical import CanonicalOrderGroup
+
+    accounts = [Account("a", "a"), Account("b", "b")]
+
+    class HyperliquidDesk:
+        def __init__(self):
+            self.writes = []
+            self.rows = {}
+
+            for index, account in enumerate(accounts):
+                ids = [100 + index * 10, 101 + index * 10]
+
+                entry = CanonicalOrderGroup(
+                    symbol="VVV",
+                    side="sell",
+                    order_count=2,
+                    total_size="10",
+                    vwap="20",
+                    min_price="19",
+                    max_price="21",
+                    classification="entry_limit",
+                    display_type="SELL LIMIT",
+                    reduce_only=False,
+                    order_ids=ids,
+                )
+
+                protection = replace(
+                    entry,
+                    order_count=1,
+                    classification="take_profit",
+                    display_type="TAKE PROFIT",
+                    reduce_only=True,
+                    order_ids=[900 + index],
+                )
+
+                self.rows[account.alias] = [
+                    entry, protection
+                ]
+
+        def list_accounts(self, exchange):
+            return [a.alias for a in accounts]
+
+        def capabilities(self, exchange):
+            return [
+                "positions_orders",
+                "cancel_order_group",
+            ]
+
+        def execute(self, request):
+            alias = request["account"]
+
+            if request["operation"] == "positions_orders":
+                return SimpleNamespace(
+                    success=True,
+                    positions=[],
+                    order_groups=list(self.rows[alias]),
+                    data={},
+                )
+
+            assert request["operation"] == "cancel_order_group"
+            assert request["classification"] == "entry_limit"
+            assert request["dry_run"] is False
+
+            entry = self.rows[alias][0]
+
+            assert request["order_ids"] == entry.order_ids
+
+            self.writes.append(dict(request))
+
+            # Simulated native cancellation: preserve TP.
+            self.rows[alias].pop(0)
+
+            return SimpleNamespace(
+                success=True,
+                cancel_group=SimpleNamespace(
+                    requested_cancel_count=2,
+                    targeted_order_count=2,
+                    cancelled_order_count=2,
+                    remaining_target_count=0,
+                    verified=True,
+                ),
+            )
+
+    desk = HyperliquidDesk()
+
+    discovered = discover_accounts(desk, "hyperliquid")
+
+    snapshot = collect_positions_orders(
+        desk, "hyperliquid", discovered
+    )
+
+    group = next(
+        g for g in snapshot.orders
+        if g.classification == "entry_limit"
+    )
+
+    protection = next(
+        g for g in snapshot.orders
+        if g.classification == "take_profit"
+    )
+
+    assert cancellation_scope_safe(snapshot, group)
+    assert not cancellation_scope_safe(snapshot, protection)
+
+    # Incomplete and duplicate IDs must be rejected.
+    owner, row = group.members[0]
+
+    for invalid_ids in (
+        None,
+        [],
+        [100],
+        [100, 100],
+        [True, 101],
+        ["100", "101"],
+    ):
+        invalid = replace(
+            group,
+            members=[
+                (owner, replace(row, order_ids=invalid_ids))
+            ],
+        )
+
+        assert hyperliquid_entry_order_ids(
+            invalid, owner
+        ) is None
+
+    # Incomplete snapshots must remain blocked.
+    incomplete = replace(
+        snapshot,
+        order_failures=[discovered[0]],
+    )
+
+    assert not cancellation_scope_safe(incomplete, group)
+
+    result = execute_group_cancellation(
+        desk,
+        "hyperliquid",
+        discovered,
+        group,
+        cancellation_fingerprint(group),
+    )
+
+    assert len(desk.writes) == 2
+    assert "Verified accounts: 2/2" in result
+    assert "Verified cancelled orders: 4/4" in result
+
+    # Protective orders must survive.
+    assert desk.rows["a"][0].order_ids == [900]
+    assert desk.rows["b"][0].order_ids == [901]

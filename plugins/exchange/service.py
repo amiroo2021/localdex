@@ -561,12 +561,93 @@ def group_identity(group):
     )
 
 
+def hyperliquid_entry_order_ids(group, account):
+    """Return exact, complete entry-limit IDs or reject the scope."""
+    if group.classification != "entry_limit":
+        return None
+
+    if group.reduce_only:
+        return None
+
+    if group.side not in {"buy", "sell"}:
+        return None
+
+    display = group.display_type.strip().upper()
+
+    if display not in {
+        "LIMIT",
+        f"{group.side.upper()} LIMIT",
+    }:
+        return None
+
+    rows = [
+        row for owner, row in group.members
+        if owner == account
+    ]
+
+    if len(rows) != 1:
+        return None
+
+    row = rows[0]
+    count = field_value(row, "order_count")
+    ids = field_value(row, "order_ids")
+
+    if type(count) is not int or count <= 0:
+        return None
+
+    if not isinstance(ids, (list, tuple)):
+        return None
+
+    if len(ids) != count:
+        return None
+
+    if any(type(oid) is not int or oid <= 0 for oid in ids):
+        return None
+
+    if len(set(ids)) != count:
+        return None
+
+    return list(ids)
+
+
 def cancellation_scope_safe(snapshot, selected):
     if snapshot.order_failures:
         return False
 
     if selected.count <= 0 or selected.reduce_only:
         return False
+
+    if snapshot.exchange.lower() == "hyperliquid":
+        if not selected.symbol or not selected.accounts:
+            return False
+
+        for account in selected.accounts:
+            ids = hyperliquid_entry_order_ids(
+                selected, account
+            )
+
+            if not ids:
+                return False
+
+            # Explicit IDs must not overlap another group.
+            selected_ids = set(ids)
+
+            for group in snapshot.orders:
+                if group is selected:
+                    continue
+
+                for owner, row in group.members:
+                    if owner != account:
+                        continue
+
+                    other_ids = field_value(
+                        row, "order_ids"
+                    ) or []
+
+                    if selected_ids.intersection(other_ids):
+                        return False
+
+        return True
 
     if selected.display_type.strip().upper() != "LIMIT":
         return False
@@ -712,6 +793,26 @@ def execute_group_cancellation(
                 "dry_run": False,
             })
 
+            explicit_ids = None
+
+            if exchange.lower() == "hyperliquid":
+                explicit_ids = hyperliquid_entry_order_ids(
+                    candidates[0], account
+                )
+
+                if not explicit_ids:
+                    lines.append(
+                        f"⚠️ {account_name(account)}: "
+                        "Incomplete order IDs; stopped."
+                    )
+                    stopped = True
+                    break
+
+                request.update({
+                    "classification": "entry_limit",
+                    "order_ids": explicit_ids,
+                })
+
             attempted_accounts += 1
 
             try:
@@ -752,6 +853,45 @@ def execute_group_cancellation(
                 and targeted == expected.count
                 and cancelled == expected.count
             )
+
+            if verified and explicit_ids is not None:
+                post = collect_positions_orders(
+                    desk, exchange, [account]
+                )
+
+                remaining_ids = {
+                    str(oid)
+                    for group in post.orders
+                    for owner, row in group.members
+                    if owner == account
+                    for oid in (
+                        field_value(row, "order_ids") or []
+                    )
+                }
+
+                complete_ids = all(
+                    isinstance(
+                        field_value(row, "order_ids"),
+                        (list, tuple),
+                    )
+                    and len(field_value(row, "order_ids"))
+                    == field_value(row, "order_count")
+                    and len({
+                        str(oid)
+                        for oid in field_value(row, "order_ids")
+                    }) == field_value(row, "order_count")
+                    for group in post.orders
+                    for owner, row in group.members
+                    if owner == account
+                )
+
+                verified = (
+                    not post.order_failures
+                    and complete_ids
+                    and not remaining_ids.intersection(
+                        str(oid) for oid in explicit_ids
+                    )
+                )
 
             if verified:
                 verified_accounts += 1
