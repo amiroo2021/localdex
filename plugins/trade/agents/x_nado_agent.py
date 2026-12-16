@@ -544,7 +544,12 @@ def _request_weight(payload: Mapping[str, Any], classification: str) -> int:
             break
         if action == "place_orders":
             orders = payload["place_orders"]["orders"]
-            return max(1, len(orders)) * nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+            return max(1, sum(
+                nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+                if order.get("spot_leverage") is False
+                else _NADO_NATIVE_BATCH_CHILD_WEIGHT
+                for order in orders
+            ))
         if action == "place_order":
             return nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
         if action in ("cancel_orders", "cancel_product_orders"):
@@ -1860,7 +1865,10 @@ def _place_limit_child(
 
 
 
-_NADO_NATIVE_BATCH_SIZE = 2
+# Native batch qualification using the SDK's default spot-leverage
+# semantics. Actual gateway accounting remains subject to live testing.
+_NADO_NATIVE_BATCH_SIZE = 10
+_NADO_NATIVE_BATCH_CHILD_WEIGHT = 1
 
 
 def _place_limit_batch(
@@ -1951,13 +1959,8 @@ def _place_limit_batch(
         }
 
     try:
-        # Retain conservative per-child order-count admission.
-        for _ in prepared:
-            nado_rate_limit.LIMITER.acquire_order_count(
-                key=_wallet_budget_key(credentials),
-                host="gateway",
-            )
-
+        # The restrictive no-spot-leverage order-count pool is not
+        # applied to native batches using the SDK's default semantics.
         response = _with_rate_limit(
             credentials,
             build_and_send,
@@ -1965,7 +1968,7 @@ def _place_limit_batch(
             key=_wallet_budget_key(credentials),
             weight=(
                 len(prepared)
-                * nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+                * _NADO_NATIVE_BATCH_CHILD_WEIGHT
             ),
             retry=False,
         )
@@ -1988,7 +1991,9 @@ def _place_limit_batch(
 
     # Without a complete positional response, do not infer acceptance.
     if (
-        not isinstance(rows, list)
+        not isinstance(response, Mapping)
+        or response.get("status") != "success"
+        or not isinstance(rows, list)
         or len(rows) != len(prepared)
         or not all(isinstance(row, Mapping) for row in rows)
     ):

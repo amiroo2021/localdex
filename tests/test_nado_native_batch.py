@@ -83,9 +83,9 @@ def test_native_batch_success(setup_batch, side):
 
     assert transport.call_count == 1
     assert signer.call_count == 2
-    assert limiter.acquire_order_count.call_count == 2
+    assert limiter.acquire_order_count.call_count == 0
 
-    assert limiter.acquire.call_args.kwargs["weight"] == 40
+    assert limiter.acquire.call_args.kwargs["weight"] == 2
 
     payload = transport.call_args.kwargs["payload"]
 
@@ -98,7 +98,7 @@ def test_native_batch_success(setup_batch, side):
 
     assert orders[0]["order"]["nonce"] != orders[1]["order"]["nonce"]
 
-    assert N._request_weight(payload, "execute") == 40
+    assert N._request_weight(payload, "execute") == 2
 
     for order in orders:
         amount = int(order["order"]["amount"])
@@ -248,6 +248,8 @@ def test_complete_native_ladder(
     )
     monkeypatch.setattr(N.time, "sleep", lambda _: None)
 
+    monkeypatch.setattr(N, "_NADO_NATIVE_BATCH_SIZE", 2)
+
     calls = []
     accepted_ids = []
     progress = []
@@ -337,3 +339,59 @@ def test_complete_native_ladder(
         frame["placed"] <= accepted
         for frame in progress
     )
+
+
+def test_native_batch_default_size():
+    assert N._NADO_NATIVE_BATCH_SIZE == 10
+
+
+def test_native_batch_weight_accounting():
+    orders = [{} for _ in range(10)]
+
+    payload = {
+        "place_orders": {"orders": orders}
+    }
+
+    assert N._request_weight(payload, "execute") == 10
+
+    orders[0]["spot_leverage"] = False
+
+    assert N._request_weight(payload, "execute") == 29
+
+
+def test_native_batch_real_limiter_admission():
+    limiter = N.nado_rate_limit.NadoRateLimiter(
+        safety_margin=0.8
+    )
+
+    limiter.acquire(
+        kind="execute",
+        key="offline-wallet",
+        weight=10,
+        host="gateway",
+    )
+
+    assert limiter.stats["execute_weight"] == 10
+    assert limiter.stats["executes"] == 1
+
+
+def test_failed_envelope_not_accepted(setup_batch):
+    submit, transport, _, _ = setup_batch
+
+    transport.return_value = {
+        "status": "failure",
+        "error": "Synthetic exchange failure",
+        "data": {
+            "place_orders": [
+                {"digest": "digest-1"},
+                {"digest": "digest-2"},
+            ]
+        },
+    }
+
+    result = submit()
+
+    assert all(
+        r["outcome"] == "unknown" for r in result
+    )
+    assert transport.call_count == 1
