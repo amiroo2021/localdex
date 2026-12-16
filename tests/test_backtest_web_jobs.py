@@ -234,3 +234,54 @@ def test_startup_failure():
             bridge.start("owner", "request")
     finally:
         bridge.close()
+
+
+def test_shutdown_deadline_preserves_worker(monkeypatch):
+    import threading
+    import time
+
+    from plugins.backtest import web_jobs
+    from plugins.backtest.jobs import BacktestJobs
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def execute(request, *, cancelled, on_progress):
+        entered.set()
+
+        if not release.wait(5):
+            raise RuntimeError("Synthetic worker timeout")
+
+        raise RuntimeError("Synthetic worker finished")
+
+    bridge = web_jobs.WebBacktestJobs(
+        controller_factory=lambda: BacktestJobs(
+            execute=execute
+        )
+    )
+
+    monkeypatch.setattr(
+        web_jobs, "SHUTDOWN_TIMEOUT", 0.1
+    )
+
+    try:
+        bridge.start("owner", "request")
+        assert entered.wait(2)
+
+        started = time.monotonic()
+
+        with pytest.raises(
+            RuntimeError,
+            match="shutdown deadline",
+        ):
+            bridge.close()
+
+        assert time.monotonic() - started < 2
+        assert bridge._thread.is_alive()
+
+    finally:
+        release.set()
+
+        if bridge._thread is not None:
+            bridge._thread.join(timeout=5)
+            assert not bridge._thread.is_alive()

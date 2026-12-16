@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+
+from concurrent.futures import TimeoutError as FutureTimeoutError
 
 from .jobs import BacktestJobs
+
+
+SHUTDOWN_TIMEOUT = 120.0
 
 
 class WebJobsClosed(RuntimeError):
@@ -181,10 +187,50 @@ class WebBacktestJobs:
                 self._shutdown(), loop
             )
 
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+
         try:
-            future.result()
-        finally:
+            future.result(timeout=SHUTDOWN_TIMEOUT)
+
+        except FutureTimeoutError:
+            # Leave cooperative cancellation running.
+            # Stop the loop only when shutdown completes.
+            def stop_when_finished(completed):
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except RuntimeError:
+                        pass
+
+            future.add_done_callback(stop_when_finished)
+
+            raise RuntimeError(
+                "Backtest worker exceeded shutdown deadline"
+            ) from None
+
+        except BaseException:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(loop.stop)
 
-            thread.join()
+            thread.join(
+                timeout=max(
+                    0.0, deadline - time.monotonic()
+                )
+            )
+
+            raise
+
+        else:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
+
+            thread.join(
+                timeout=max(
+                    0.0, deadline - time.monotonic()
+                )
+            )
+
+            if thread.is_alive():
+                raise RuntimeError(
+                    "Backtest worker did not stop before deadline"
+                )
