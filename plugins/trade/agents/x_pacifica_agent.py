@@ -2389,13 +2389,13 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             ladder=ladder_result,
         )
 
-    # --- 3. choose Pacifica-only transport (sequential is the default) ---
-    # Batch and adaptive pacing require an explicit request field or env
-    # override. Request options override env for direct TradeDesk callers.
+    # --- 3. choose Pacifica-only transport (batch is the default) ---
+    # Sequential transport and adaptive pacing remain explicit options.
+    # Request options override env for direct TradeDesk callers.
     # No config is written by this code.
     tuning = _combined_pacifica_env()
     submission_mode = str(request.get("submission_mode") or
-                          tuning.get("PACIFICA_LADDER_SUBMISSION_MODE") or "sequential").strip().lower()
+                          tuning.get("PACIFICA_LADDER_SUBMISSION_MODE") or "batch").strip().lower()
     if submission_mode not in {"batch", "sequential"}:
         return make_failure(operation="ladder", exchange=name, account=creds["account"],
                             code="INVALID_SUBMISSION_MODE", message="Use batch or sequential.")
