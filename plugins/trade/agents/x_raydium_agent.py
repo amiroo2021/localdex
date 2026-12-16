@@ -358,6 +358,10 @@ def _orderly_symbol(symbol: Any) -> str:
     if not text:
         return text
     if text.startswith("PERP_"):
+        # Orderly uses a case-sensitive lowercase broker suffix
+        # for Mythos instruments.
+        if text.endswith("_MYTHOS"):
+            return text[:-len("_MYTHOS")] + "_mythos"
         return text
     # Friendly forms: ZEC, ZECUSD, ZEC_USDC, ZECUSDT → PERP_ZEC_USDC
     base = text
