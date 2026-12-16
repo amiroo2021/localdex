@@ -610,6 +610,12 @@ def hyperliquid_entry_order_ids(group, account):
     return list(ids)
 
 
+EXPLICIT_ID_CANCEL_EXCHANGES = frozenset({
+    "hyperliquid",
+    "lighter",
+})
+
+
 def cancellation_scope_safe(snapshot, selected):
     if snapshot.order_failures:
         return False
@@ -617,7 +623,7 @@ def cancellation_scope_safe(snapshot, selected):
     if selected.count <= 0 or selected.reduce_only:
         return False
 
-    if snapshot.exchange.lower() == "hyperliquid":
+    if snapshot.exchange.lower() in EXPLICIT_ID_CANCEL_EXCHANGES:
         if not selected.symbol or not selected.accounts:
             return False
 
@@ -997,7 +1003,7 @@ def execute_group_cancellation(
                 "No cancellation submitted."
             )
 
-        if exchange.lower() == "hyperliquid":
+        if exchange.lower() in EXPLICIT_ID_CANCEL_EXCHANGES:
             return execute_hyperliquid_cancellation(
                 desk, exchange, current
             )

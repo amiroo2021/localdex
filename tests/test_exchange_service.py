@@ -1508,3 +1508,250 @@ def test_hyperliquid_confirmed_close_guard(
         "CONFIRMED_POSITION_CHANGED"
     )
     assert writes == []
+
+
+@pytest.mark.parametrize(
+    "chain,display,classification,reduce_only,ids,allowed",
+    [
+        ("ARBITRUM", "SELL LIMIT", "entry_limit",
+         False, [101, 102], True),
+        ("ROBINHOOD", "SELL LIMIT", "entry_limit",
+         False, [101, 102], True),
+        ("ROBINHOOD", "LIMIT", "entry_limit",
+         False, [101, 102], True),
+        ("ARBITRUM", "SELL LIMIT", "entry_limit",
+         False, [101], False),
+        ("ROBINHOOD", "SELL LIMIT", "entry_limit",
+         False, [101, 101], False),
+        ("ARBITRUM", "TAKE PROFIT", "take_profit",
+         True, [101, 102], False),
+        ("ROBINHOOD", "SELL LIMIT", "entry_limit",
+         True, [101, 102], False),
+        ("ARBITRUM", "BUY LIMIT", "entry_limit",
+         False, [101, 102], False),
+    ],
+)
+def test_lighter_explicit_cancel_scope(
+    chain, display, classification,
+    reduce_only, ids, allowed,
+):
+    from plugins.exchange.service import (
+        Account,
+        OrderGroup,
+        ExchangeSnapshot,
+        cancellation_scope_safe,
+    )
+
+    account = Account("test", "test", chain)
+
+    row = {
+        "order_count": 2,
+        "order_ids": ids,
+        "total_size": "10",
+        "vwap": "30",
+        "min_price": "29",
+        "max_price": "31",
+    }
+
+    group = OrderGroup(
+        "VVV", "VVV", "sell",
+        classification, display, reduce_only,
+        [(account, row)],
+    )
+
+    snapshot = ExchangeSnapshot(
+        "lighter", [account], [],
+        [group], [], [],
+    )
+
+    assert cancellation_scope_safe(
+        snapshot, group
+    ) is allowed
+
+    request = account.request(
+        "lighter", "cancel_order_group"
+    )
+
+    assert request["account"] == "test"
+    assert request["chain"] == chain
+
+
+def test_lighter_multi_chain_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.exchange.service import (
+        discover_accounts,
+        collect_positions_orders,
+        cancellation_fingerprint,
+        execute_group_cancellation,
+    )
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    class Desk:
+        def __init__(self):
+            self.writes = []
+            self.entries = [
+                {
+                    "account": "amiroo",
+                    "label": "amiroo",
+                    "chain": "ARBITRUM",
+                },
+                {
+                    "account": "bitget",
+                    "label": "bitget",
+                    "chain": "ROBINHOOD",
+                },
+                {
+                    "account": "robin",
+                    "label": "robin",
+                    "chain": "ROBINHOOD",
+                },
+            ]
+
+            # IDs deliberately repeat across accounts.
+            # Account identities must remain independent.
+            self.orders = {
+                entry["account"]: [
+                    {
+                        "symbol": "VVV",
+                        "side": "sell",
+                        "classification": "entry_limit",
+                        "display_type": "SELL LIMIT",
+                        "reduce_only": False,
+                        "order_count": 200,
+                        "order_ids": list(range(1, 201)),
+                        "total_size": "1000",
+                        "vwap": "30",
+                        "min_price": "29",
+                        "max_price": "31",
+                    },
+                    {
+                        "symbol": "VVV",
+                        "side": "sell",
+                        "classification": "take_profit",
+                        "display_type": "TAKE PROFIT",
+                        "reduce_only": True,
+                        "order_count": 1,
+                        "order_ids": [901],
+                        "total_size": "1",
+                        "vwap": "40",
+                        "min_price": "40",
+                        "max_price": "40",
+                    },
+                    {
+                        "symbol": "BTC",
+                        "side": "buy",
+                        "classification": "entry_limit",
+                        "display_type": "BUY LIMIT",
+                        "reduce_only": False,
+                        "order_count": 1,
+                        "order_ids": [902],
+                        "total_size": "0.1",
+                        "vwap": "50000",
+                        "min_price": "50000",
+                        "max_price": "50000",
+                    },
+                ]
+                for entry in self.entries
+            }
+
+        def list_accounts(self, exchange):
+            return self.entries
+
+        def capabilities(self, exchange):
+            return [
+                "positions_orders",
+                "cancel_order_group",
+            ]
+
+        def execute(self, request):
+            alias = request["account"]
+
+            expected_chain = next(
+                e["chain"] for e in self.entries
+                if e["account"] == alias
+            )
+
+            assert request["chain"] == expected_chain
+
+            if request["operation"] == "positions_orders":
+                return SimpleNamespace(
+                    success=True,
+                    data={},
+                    positions=[],
+                    order_groups=list(self.orders[alias]),
+                )
+
+            assert request["operation"] == "cancel_order_group"
+            assert request["symbol"] == "VVV"
+            assert request["side"] == "sell"
+            assert request["classification"] == "entry_limit"
+            assert request["dry_run"] is False
+            assert set(request["order_ids"]) == set(
+                range(1, 201)
+            )
+            assert alias not in self.writes
+
+            self.writes.append(alias)
+
+            if alias == "bitget":
+                # Simulate an uncertain response with
+                # orders still present. No replay.
+                raise RuntimeError("Simulated response loss")
+
+            self.orders[alias] = [
+                row for row in self.orders[alias]
+                if row["classification"] != "entry_limit"
+                or row["symbol"] != "VVV"
+            ]
+
+            return SimpleNamespace(
+                success=True,
+                cancel_group=SimpleNamespace(
+                    cancelled_order_count=200,
+                ),
+            )
+
+    desk = Desk()
+    accounts = discover_accounts(desk, "lighter")
+
+    snapshot = collect_positions_orders(
+        desk, "lighter", accounts
+    )
+
+    group = next(
+        g for g in snapshot.orders
+        if g.symbol == "VVV"
+        and g.classification == "entry_limit"
+    )
+
+    assert group.count == 600
+
+    result = execute_group_cancellation(
+        desk,
+        "lighter",
+        accounts,
+        group,
+        cancellation_fingerprint(group),
+    )
+
+    assert desk.writes == [
+        "amiroo", "bitget", "robin"
+    ]
+
+    assert "Verified accounts: 2/3" in result
+    assert "Verified absent orders: 400/600" in result
+    assert "Accounts attempted: 3" in result
+
+    # Every account retains its protective and BTC orders.
+    for alias in desk.orders:
+        ids = {
+            oid
+            for row in desk.orders[alias]
+            for oid in row["order_ids"]
+        }
+        assert {901, 902}.issubset(ids)
+
+    assert len(desk.orders["bitget"]) == 3
+    assert len(desk.orders["amiroo"]) == 2
+    assert len(desk.orders["robin"]) == 2
