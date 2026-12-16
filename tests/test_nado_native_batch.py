@@ -218,6 +218,11 @@ def test_complete_native_ladder(
     expected_batches,
     verified,
 ):
+    # Exercise the repository default without overrides.
+    monkeypatch.delenv(
+        "NADO_LADDER_SUBMISSION_MODE", raising=False
+    )
+
     credentials = {
         "account": "offline-test",
         "owner": "offline-owner",
@@ -319,7 +324,6 @@ def test_complete_native_ladder(
             "total_volume": "12",
             "start_price": "100",
             "end_price": "90",
-            "submission_mode": "batch",
             "on_progress": lambda frame: progress.append(frame),
         },
     )

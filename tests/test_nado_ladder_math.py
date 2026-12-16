@@ -311,6 +311,11 @@ def request(**overrides):
 
 @pytest.fixture
 def offline_agent(monkeypatch):
+    # This fixture mocks individual child submission.
+    # Exercise the supported concurrent-mode override.
+    monkeypatch.setenv(
+        "NADO_LADDER_SUBMISSION_MODE", "concurrent"
+    )
     meta = market()
 
     monkeypatch.setattr(

@@ -2301,7 +2301,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         mode = str(
             request.get("submission_mode")
             or os.environ.get("NADO_LADDER_SUBMISSION_MODE")
-            or "concurrent"
+            or "batch"
         ).strip().lower()
 
         if mode not in {"concurrent", "batch"}:
