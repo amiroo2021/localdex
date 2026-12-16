@@ -107,7 +107,7 @@ CANCEL_WEIGHT_PER_DIGEST = 1
 
 #: Conservative safety margin: the agent only spends this fraction of the
 #: documented ceiling.  Configurable through the environment.
-DEFAULT_SAFETY_MARGIN = 0.5
+DEFAULT_SAFETY_MARGIN = 0.8
 
 #: Long and short window lengths, in seconds.
 LONG_WINDOW_S = 60.0
