@@ -23,3 +23,7 @@ backups/
 
 # Installation-specific generated systemd units
 /systemd/*.service
+
+# Portable installer dependency recovery
+/.venv.previous/
+/.upgrade-env.*/

@@ -104,8 +104,17 @@ working trees exclude development tests and archives.
 The previous source revision is retained locally under
 refs/localdex/previous instead of duplicating the installation.
 
-Dependency changes and non-fast-forward updates require
-manual review. Source rollback does not reverse data migrations.
+The public installer resolves the latest GitHub main revision
+and downloads its verified installation engine automatically.
+
+Source-only upgrades reuse the existing Python environment.
+Dependency-changing upgrades preserve the previous environment
+and build a validated replacement at the installation-local
+.venv path. Failed upgrades attempt to restore the previous
+source and environment.
+
+Non-fast-forward updates require manual review.
+Source rollback does not reverse data migrations.
 
 Finish active trading submissions and backtests before upgrading.
 

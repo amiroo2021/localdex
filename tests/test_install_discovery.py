@@ -22,7 +22,7 @@ SYNTHETIC_ENV = (
 
 
 def discovery_source():
-    source = (ROOT / "install.sh").read_text()
+    source = (ROOT / "scripts" / "install_portable.sh").read_text()
 
     return source.split(
         "<<'PY_DISCOVERY'\n", 1
