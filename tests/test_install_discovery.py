@@ -246,3 +246,23 @@ def test_existing_https_preference(tmp_path, value, expected):
     )
 
     assert result.stdout.strip() == expected
+
+
+def test_rollback_and_development_copies_ignored(tmp_path):
+    first = create_config(tmp_path, "amdex")
+    second = create_config(tmp_path, "mydex")
+
+    for name in (
+        "amdex-336c-rollback.ArCS1k",
+        "amdex-339-rollback.48c9yw",
+        "amdex-341i-rollback.AclVhT",
+        "amdex-342i-rollback.1SSWhh",
+        "amdex-rollback.C9lFSN",
+        "amdex-backup",
+        "localdex-dev",
+        "localdex-audit",
+        "archive",
+    ):
+        create_config(tmp_path, name)
+
+    assert discover(tmp_path) == [first, second]

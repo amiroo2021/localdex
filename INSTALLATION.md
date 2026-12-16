@@ -20,7 +20,8 @@ To migrate an existing configuration, first copy your
 The installer searches /root, /home, /opt and /srv
 for compatible configuration files, up to five levels.
 
-Hidden directories, backups, symbolic links and unsafe
+Hidden directories, backups, rollback copies, development
+directories, symbolic links and unsafe
 directory ownership or permissions are excluded.
 
 If one compatible configuration is discovered, its
@@ -90,8 +91,23 @@ Use a dedicated Telegram bot token for each running
 installation. Stop the previous bot before migrating
 the same token to another server.
 
-Existing completed installations are protected against
-accidental reinstallation.
+Existing completed installations use a separate upgrade path.
+The installer verifies the repository, service ownership,
+working directory and entrypoints before stopping services.
+
+Routine source upgrades preserve configuration, HTTPS
+certificates, dependencies and persistent storage.
+
+New installations use shallow Git clones. Production
+working trees exclude development tests and archives.
+
+The previous source revision is retained locally under
+refs/localdex/previous instead of duplicating the installation.
+
+Dependency changes and non-fast-forward updates require
+manual review. Source rollback does not reverse data migrations.
+
+Finish active trading submissions and backtests before upgrading.
 
 Configuration files and private backups are excluded
 from Git. Keep .env private with permissions 600.

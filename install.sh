@@ -46,7 +46,8 @@ keys = {
 excluded = {
     "backup", "backups", "cache", "logs", "journals",
     "data", "node_modules", "venv", "__pycache__",
-    "lost+found",
+    "lost+found", "rollback", "rollbacks",
+    "audit", "audits", "archive", "archives",
 }
 
 found = set()
@@ -67,6 +68,11 @@ for base in roots:
             if not name.startswith(".")
             and name.lower() not in excluded
             and "backup" not in name.lower()
+            and "rollback" not in name.lower()
+            and not re.search(
+                r"(?:^|[-_.])(?:dev|audit|archive)(?:$|[-_.])",
+                name.lower(),
+            )
             and not (root / name).is_symlink()
         ]
 
@@ -305,6 +311,263 @@ if [ -e "$INSTALL_ROOT" ]; then
     fi
 fi
 
+# Completed installations use a dedicated source-only upgrade.
+if [ "$RESUME" -eq 1 ]; then
+
+    read -r -p "Existing service base name [$SERVICE_NAME]: " \
+        EXISTING_SERVICE <&3
+
+    SERVICE_NAME="${EXISTING_SERVICE:-$SERVICE_NAME}"
+
+    if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] ||
+       [[ "$SERVICE_NAME" == *.service ]]; then
+        echo "Invalid service name."
+        exit 1
+    fi
+
+    TELEGRAM_UNIT="$SERVICE_NAME.service"
+    WEBTRADE_UNIT="$SERVICE_NAME-webtrade.service"
+
+    if systemctl cat "$TELEGRAM_UNIT" >/dev/null 2>&1 ||
+       systemctl cat "$WEBTRADE_UNIT" >/dev/null 2>&1; then
+
+        echo "===== EXISTING INSTALLATION UPGRADE ====="
+
+        cd "$INSTALL_ROOT"
+
+        UNITS=("$TELEGRAM_UNIT" "$WEBTRADE_UNIT")
+
+        for UNIT in "${UNITS[@]}"; do
+
+            test "$(systemctl show "$UNIT" \
+                -p LoadState --value)" = loaded
+
+            test "$(systemctl show "$UNIT" \
+                -p WorkingDirectory --value)" = "$INSTALL_ROOT"
+
+            test "$(systemctl show "$UNIT" \
+                -p User --value)" = root
+
+            if [ "$UNIT" = "$TELEGRAM_UNIT" ]; then
+                ENTRYPOINT=localdex_bot.py
+            else
+                ENTRYPOINT=webtrade.py
+            fi
+
+            EXEC_START="$(systemctl show "$UNIT" \
+                -p ExecStart --value)"
+
+            [[ "$EXEC_START" == *"$INSTALL_ROOT/.venv/bin/python"* ]]
+            [[ "$EXEC_START" == *"$INSTALL_ROOT/$ENTRYPOINT"* ]]
+
+            systemctl is-active --quiet "$UNIT" || {
+                echo "STOP: Both services must be active."
+                echo "Review the existing installation first."
+                exit 1
+            }
+
+        done
+
+        test "$(git branch --show-current)" = main
+        test -z "$(git status --porcelain --untracked-files=no)"
+        test -x .venv/bin/python
+        test -f .env
+        test ! -L .env
+        test "$(stat -c '%h' .env)" = 1
+
+        # Prevent concurrent installer upgrades.
+        exec 9>"$(git rev-parse --absolute-git-dir)/portable-upgrade.lock"
+        flock -n 9 || {
+            echo "Another upgrade is already running."
+            exit 1
+        }
+
+        OLD="$(git rev-parse HEAD)"
+
+        git fetch --no-tags origin main
+
+        NEW="$(git rev-parse origin/main)"
+
+        echo "Current revision: $OLD"
+        echo "Latest revision:  $NEW"
+
+        if [ "$OLD" = "$NEW" ] &&
+           [ "$(git config --bool core.sparseCheckout || true)" = true ] &&
+           [ ! -e tests ] &&
+           [ ! -e archive ] &&
+           [ ! -e plugins/backtest/GoldenFib/tests ]; then
+
+            echo "Installation is already up to date."
+            echo "Production checkout is already clean."
+            echo "No service restart required."
+            exit 0
+        fi
+
+        git merge-base --is-ancestor "$OLD" "$NEW" || {
+            echo "STOP: Update is not a verified fast-forward."
+            exit 1
+        }
+
+        git diff --quiet "$OLD" "$NEW" -- \
+            requirements.txt install_dependencies.sh || {
+            echo "STOP: Dependency installation has changed."
+            echo "A controlled dependency upgrade is required."
+            exit 1
+        }
+
+        if git cat-file -e "$NEW:.env" 2>/dev/null; then
+            echo "STOP: Target revision unexpectedly tracks .env."
+            exit 1
+        fi
+
+        # Refuse newly tracked files that collide with local data.
+        python3 - "$OLD" "$NEW" <<'PY_COLLISIONS'
+import os
+import subprocess
+import sys
+
+raw = subprocess.check_output([
+    "git", "diff", "--no-renames", "--name-only",
+    "--diff-filter=A", "-z", sys.argv[1], sys.argv[2]
+])
+
+for value in raw.split(b"\0"):
+    if value and os.path.lexists(os.fsdecode(value)):
+        raise SystemExit(
+            "STOP: New tracked file conflicts with local storage."
+        )
+PY_COLLISIONS
+
+        echo
+        echo "Existing configuration and services will be preserved."
+        echo "No dependency reinstall or certificate regeneration."
+        echo "Development files will be excluded."
+        echo
+        echo "Ensure no ladder submission or backtest is running."
+
+        read -r -p "Proceed with upgrade? [y/N]: " \
+            ANSWER <&3
+
+        case "$ANSWER" in
+            y|Y|yes|YES) ;;
+            *) echo "Upgrade cancelled."; exit 0 ;;
+        esac
+
+        ENV_HASH="$(sha256sum .env | awk '{print $1}')"
+
+        rollback_upgrade() {
+            local rc="${1:-1}"
+
+            trap - ERR
+            set +e
+
+            echo "Upgrade failed. Restoring previous source."
+
+            if ! systemctl stop "${UNITS[@]}"; then
+                echo "STOP: Unable to stop services safely."
+                exit "$rc"
+            fi
+
+            if git reset --keep "$OLD" &&
+               test "$(git rev-parse HEAD)" = "$OLD" &&
+               test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"; then
+
+                systemctl start "${UNITS[@]}"
+
+                for UNIT in "${UNITS[@]}"; do
+                    systemctl is-active --quiet "$UNIT" ||
+                        echo "Manual service recovery required: $UNIT"
+                done
+
+                echo "Previous source restored."
+
+            else
+                echo "Automatic rollback could not complete."
+                echo "Manual recovery required."
+            fi
+
+            exit "$rc"
+        }
+
+        trap 'rollback_upgrade $?' ERR
+
+        echo "Stopping existing services..."
+        systemctl stop "${UNITS[@]}"
+
+        for UNIT in "${UNITS[@]}"; do
+            test "$(systemctl show "$UNIT" \
+                -p ActiveState --value)" = inactive
+        done
+
+        if [ "$OLD" != "$NEW" ]; then
+            git update-ref refs/localdex/previous "$OLD"
+            git merge --ff-only --no-overwrite-ignore "$NEW"
+        fi
+
+        git sparse-checkout set --no-cone --stdin <<'SPARSE_UPGRADE'
+/*
+!/tests/
+!/archive/
+!/plugins/backtest/GoldenFib/tests/
+SPARSE_UPGRADE
+
+        test "$(git rev-parse HEAD)" = "$NEW"
+        test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
+        test -z "$(git status --porcelain --untracked-files=no)"
+
+        .venv/bin/python -m pip check
+
+        .venv/bin/python webtrade.py --check-config
+
+        .venv/bin/python - <<'PY_UPGRADE'
+import importlib
+from pathlib import Path
+
+root = Path.cwd().resolve()
+
+adapters = sorted(
+    Path("plugins/trade/agents").glob("x_*_agent.py")
+)
+
+assert adapters, "No exchange adapters found"
+
+for path in adapters:
+    name = ".".join(path.with_suffix("").parts)
+    module = importlib.import_module(name)
+    assert Path(module.__file__).resolve().is_relative_to(root)
+
+import localdex_bot
+
+assert localdex_bot.TOKEN
+assert localdex_bot.ALLOWED_USERS
+
+print("Exchange adapter imports:", len(adapters))
+print("Telegram configuration valid")
+PY_UPGRADE
+
+        systemctl start "${UNITS[@]}"
+
+        sleep 5
+
+        for UNIT in "${UNITS[@]}"; do
+            systemctl is-active --quiet "$UNIT"
+        done
+
+        trap - ERR
+
+        echo
+        echo "===== PORTABLE UPGRADE COMPLETE ====="
+        echo "Installation: $INSTALL_ROOT"
+        echo "Revision: $(git rev-parse HEAD)"
+        echo "Existing configuration preserved."
+        echo "Existing systemd definitions preserved."
+        echo "No full installation backup created."
+        echo "No test trades submitted."
+
+        exit 0
+    fi
+fi
+
 for UNIT in \
     "$SERVICE_NAME.service" \
     "$SERVICE_NAME-webtrade.service"
@@ -371,7 +634,7 @@ elif [ "$PRECONFIGURED" -eq 1 ]; then
 
     git -C "$INSTALL_ROOT" init -b main
     git -C "$INSTALL_ROOT" remote add origin "$REPOSITORY"
-    git -C "$INSTALL_ROOT" fetch origin main
+    git -C "$INSTALL_ROOT" fetch --depth 1 origin main
 
     if git -C "$INSTALL_ROOT" cat-file -e origin/main:.env 2>/dev/null; then
         echo "STOP: Repository unexpectedly tracks .env."
@@ -389,12 +652,34 @@ elif [ "$PRECONFIGURED" -eq 1 ]; then
 
 else
 
-    git clone --branch main --single-branch \
+    git clone --depth 1 --branch main --single-branch \
         "$REPOSITORY" "$INSTALL_ROOT"
 
 fi
 
 cd "$INSTALL_ROOT"
+
+echo "===== CONFIGURE PRODUCTION CHECKOUT ====="
+
+git sparse-checkout set --no-cone --stdin <<'SPARSE_RUNTIME'
+/*
+!/tests/
+!/archive/
+!/plugins/backtest/GoldenFib/tests/
+SPARSE_RUNTIME
+
+test -f localdex_bot.py
+test -f webtrade.py
+test -f paths.py
+test -f requirements.txt
+test -f install_dependencies.sh
+test -f scripts/install_runtime.sh
+test -d plugins/trade
+test -d plugins/tradespot
+test -d plugins/backtest/GoldenFib/goldenfibo
+
+echo "Production checkout configured."
+echo "Development tests and archives excluded."
 
 echo "Installed source revision:"
 git log -1 --oneline
