@@ -3837,6 +3837,39 @@ def _execute_close_position(account: str, request: Dict[str, Any]) -> CanonicalR
     if exchange_client is None or wallet is None:
         return make_failure(operation="close_position", exchange=name, account=account, code="ACCOUNT_NOT_CONFIGURED", message="Account is not configured.")
 
+    # Optional exchange-management confirmation guard.
+    # Existing callers without these fields retain their behavior.
+    expected_size = request.get("expected_close_size")
+    expected_side = request.get("expected_close_side")
+
+    if expected_size is not None or expected_side is not None:
+        confirmed_size = _decimal_or_none(expected_size)
+
+        confirmed_side = {
+            "buy": "long",
+            "sell": "short",
+            "long": "long",
+            "short": "short",
+        }.get(str(expected_side).strip().lower())
+
+        if (
+            confirmed_size is None
+            or not confirmed_size.is_finite()
+            or confirmed_size <= 0
+            or confirmed_size != current_size
+            or confirmed_side != current_side
+        ):
+            return make_failure(
+                operation="close_position",
+                exchange=name,
+                account=account,
+                code="CONFIRMED_POSITION_CHANGED",
+                message=(
+                    "Position size or direction changed "
+                    "after confirmation. Refresh positions."
+                ),
+            )
+
     # --- 1. Submit ---
     try:
         response = exchange_client.market_close(str(context["candidate"].get("route_symbol") or context["candidate"].get("public_symbol") or symbol), sz=float(current_size))

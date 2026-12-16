@@ -1199,3 +1199,312 @@ def test_hyperliquid_cancellation_reliability(
     }:
         assert "Reported cancelled: Unknown" in result
         assert "read-only reconciliation performed" in result
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "write_exception",
+        "failed_response",
+        "delayed_verification",
+        "unavailable_verification",
+        "changed_position",
+        "partial_close",
+        "reversed_position",
+        "unchanged_position",
+    ],
+)
+def test_exchange_close_reliability(
+    monkeypatch, scenario
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from plugins.exchange.service import (
+        discover_accounts,
+        collect_positions_orders,
+        position_fingerprint,
+    )
+    from plugins.exchange.position_execution import (
+        execute_position_operation,
+    )
+    from plugins.trade.canonical import CanonicalPosition
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    class ReliabilityCloseDesk:
+        def __init__(self):
+            self.writes = []
+            self.reads = {"a": 0, "b": 0}
+            self.post_reads = {"a": 0, "b": 0}
+            self.rows = {
+                alias: [
+                    CanonicalPosition(
+                        symbol="VVV",
+                        side="short",
+                        size="10",
+                        entry_price="27",
+                        pnl="0",
+                    )
+                ]
+                for alias in ("a", "b")
+            }
+
+        def list_accounts(self, exchange):
+            return ["a", "b"]
+
+        def capabilities(self, exchange):
+            return [
+                "positions_orders",
+                "close_position",
+            ]
+
+        def execute(self, request):
+            alias = request["account"]
+            operation = request["operation"]
+
+            if operation == "positions_orders":
+                self.reads[alias] += 1
+
+                written = any(
+                    r["account"] == alias
+                    for r in self.writes
+                )
+
+                if written:
+                    self.post_reads[alias] += 1
+
+                if alias == "a":
+                    if (
+                        scenario == "changed_position"
+                        and self.reads[alias] >= 3
+                        and not written
+                    ):
+                        self.rows[alias][0] = replace(
+                            self.rows[alias][0],
+                            size="12",
+                        )
+
+                    if written:
+                        if (
+                            scenario == "unavailable_verification"
+                            and self.post_reads[alias] < 3
+                        ):
+                            return SimpleNamespace(
+                                success=False
+                            )
+
+                        if (
+                            scenario == "delayed_verification"
+                            and self.post_reads[alias] == 3
+                        ):
+                            self.rows[alias] = []
+
+                return SimpleNamespace(
+                    success=True,
+                    positions=list(self.rows[alias]),
+                    order_groups=[],
+                    data={},
+                )
+
+            assert operation == "close_position"
+            assert request["dry_run"] is False
+            assert request["side"] == "sell"
+            assert request["symbol"] == "VVV"
+            assert request["expected_close_size"] == "10"
+            assert request["expected_close_side"] == "sell"
+
+            # A close submission must never be replayed.
+            assert not any(
+                r["account"] == alias
+                for r in self.writes
+            )
+
+            self.writes.append(dict(request))
+
+            if alias == "a":
+                if scenario == "partial_close":
+                    self.rows[alias][0] = replace(
+                        self.rows[alias][0],
+                        size="4",
+                    )
+
+                elif scenario == "reversed_position":
+                    self.rows[alias][0] = replace(
+                        self.rows[alias][0],
+                        side="long",
+                        size="2",
+                    )
+
+                elif scenario in {
+                    "delayed_verification",
+                    "unchanged_position",
+                }:
+                    pass
+
+                else:
+                    self.rows[alias] = []
+
+                if scenario == "write_exception":
+                    raise TimeoutError(
+                        "Simulated lost close response"
+                    )
+
+                if scenario == "failed_response":
+                    return SimpleNamespace(
+                        success=False,
+                        error=None,
+                    )
+
+            else:
+                self.rows[alias] = []
+
+            return SimpleNamespace(
+                success=True,
+                error=None,
+            )
+
+    desk = ReliabilityCloseDesk()
+
+    accounts = discover_accounts(
+        desk, "hyperliquid"
+    )
+
+    snapshot = collect_positions_orders(
+        desk, "hyperliquid", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    result = execute_position_operation(
+        desk,
+        "hyperliquid",
+        accounts,
+        group,
+        position_fingerprint(group),
+        "close_position",
+    )
+
+    written = [
+        request["account"]
+        for request in desk.writes
+    ]
+
+    assert "b" in written
+    assert len(written) == len(set(written))
+    assert desk.rows["b"] == []
+
+    if scenario == "changed_position":
+        assert written == ["b"]
+        assert "Accounts skipped: 1" in result
+        assert "Verified closed accounts: 1/2" in result
+
+    elif scenario in {
+        "partial_close",
+        "reversed_position",
+        "unchanged_position",
+    }:
+        assert written == ["a", "b"]
+        assert "Verified closed accounts: 1/2" in result
+        assert "Accounts unverified: 1" in result
+        assert "No automatic close retry." in result
+
+        if scenario == "partial_close":
+            assert "Remaining: 4 SHORT" in result
+
+        if scenario == "reversed_position":
+            assert "Remaining: 2 LONG" in result
+
+    else:
+        assert written == ["a", "b"]
+        assert "Verified closed accounts: 2/2" in result
+
+    if scenario in {
+        "delayed_verification",
+        "unavailable_verification",
+    }:
+        assert desk.post_reads["a"] == 3
+
+    if scenario in {
+        "write_exception",
+        "failed_response",
+    }:
+        assert "independently verified" in result
+
+
+@pytest.mark.parametrize(
+    "expected_size,expected_side",
+    [
+        ("9", "sell"),
+        ("10", "buy"),
+        ("0", "sell"),
+        ("NaN", "sell"),
+        ("10", None),
+        (None, "sell"),
+    ],
+)
+def test_hyperliquid_confirmed_close_guard(
+    monkeypatch, expected_size, expected_side
+):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from plugins.trade.agents import (
+        x_hyperliquid_agent as agent,
+    )
+
+    context = {
+        "current_position": SimpleNamespace(
+            symbol="VVV",
+            size="10",
+            side="short",
+        ),
+        "current_size": Decimal("10"),
+        "current_side": "short",
+        "candidate": {
+            "route_symbol": "VVV",
+            "public_symbol": "VVV",
+        },
+    }
+
+    monkeypatch.setattr(
+        agent,
+        "_current_position_management_context",
+        lambda *args: (context, None),
+    )
+
+    writes = []
+
+    def forbidden_write(*args, **kwargs):
+        writes.append((args, kwargs))
+        raise AssertionError(
+            "Changed position must not be closed"
+        )
+
+    client = SimpleNamespace(
+        market_close=forbidden_write
+    )
+
+    monkeypatch.setattr(
+        agent,
+        "_build_exchange_client",
+        lambda *args: (
+            client,
+            "test-wallet",
+            "test-secret",
+        ),
+    )
+
+    result = agent._execute_close_position(
+        "test",
+        {
+            "symbol": "VVV",
+            "side": "sell",
+            "expected_close_size": expected_size,
+            "expected_close_side": expected_side,
+        },
+    )
+
+    assert result.success is False
+    assert result.error.code == (
+        "CONFIRMED_POSITION_CHANGED"
+    )
+    assert writes == []

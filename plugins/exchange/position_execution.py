@@ -309,6 +309,43 @@ def execute_protection(
     return "\n".join(lines)
 
 
+def close_read_retry(
+    desk, exchange, account, predicate
+):
+    """Retry reads only. Never replay a close submission."""
+    import time
+
+    latest = None
+
+    for delay in (0, 1, 2):
+        if delay:
+            time.sleep(delay)
+
+        try:
+            latest = collect_positions_orders(
+                desk, exchange, [account]
+            )
+
+            if predicate(latest):
+                return latest
+        except Exception:
+            latest = None
+
+    return latest
+
+
+def close_instrument_groups(snapshot, selected):
+    """Include both directions to detect reversals."""
+    return [
+        candidate
+        for candidate in snapshot.positions
+        if (
+            candidate.instrument == selected.instrument
+            or candidate.symbol == selected.symbol
+        )
+    ]
+
+
 def execute_full_close(desk, exchange, group):
     lines = [
         "Close Positions Result",
@@ -319,14 +356,11 @@ def execute_full_close(desk, exchange, group):
     ]
 
     verified = 0
+    attempted = 0
+    skipped = 0
+    unverified = 0
 
     for account, row in group.members:
-        fresh = collect_positions_orders(
-            desk, exchange, [account]
-        )
-
-        current = matching_group(fresh, group)
-
         expected = type(group)(
             group.symbol,
             group.instrument,
@@ -334,17 +368,44 @@ def execute_full_close(desk, exchange, group):
             [(account, row)],
         )
 
-        if (
-            fresh.position_failures
-            or current is None
-            or position_fingerprint(current)
-            != position_fingerprint(expected)
-        ):
+        def valid_preflight(snapshot):
+            if snapshot.position_failures:
+                return False
+
+            candidates = close_instrument_groups(
+                snapshot, expected
+            )
+
+            if len(candidates) != 1:
+                return False
+
+            current = candidates[0]
+
+            if position_key(current) != position_key(expected):
+                return False
+
+            try:
+                validate_group(snapshot, current)
+            except ValueError:
+                return False
+
+            return (
+                position_fingerprint(current)
+                == position_fingerprint(expected)
+            )
+
+        fresh = close_read_retry(
+            desk, exchange, account, valid_preflight
+        )
+
+        if fresh is None or not valid_preflight(fresh):
+            skipped += 1
+
             lines.append(
                 f"⚠️ {account_name(account)}: "
-                "position changed; execution stopped."
+                "position changed or unavailable; skipped."
             )
-            break
+            continue
 
         request = account.request(
             exchange, "close_position"
@@ -355,6 +416,16 @@ def execute_full_close(desk, exchange, group):
             "side": group.side,
             "dry_run": False,
         })
+
+        if exchange.lower() == "hyperliquid":
+            request.update({
+                "expected_close_size": str(
+                    abs(decimal_value(
+                        field_value(row, "size")
+                    ))
+                ),
+                "expected_close_side": group.side,
+            })
 
         tickets = list(
             field_value(row, "tickets") or []
@@ -368,44 +439,107 @@ def execute_full_close(desk, exchange, group):
         if tickets:
             request["tickets"] = tickets
 
+        attempted += 1
+        response = None
+        response_unknown = False
+
+        # Exactly one close request per account.
         try:
             response = desk.execute(request)
         except Exception:
-            lines.append(
-                f"⚠️ {account_name(account)}: "
-                "execution outcome unknown; stopped."
-            )
-            break
+            response_unknown = True
 
-        after = collect_positions_orders(
-            desk, exchange, [account]
+        def flat_snapshot(snapshot):
+            return (
+                not snapshot.position_failures
+                and not close_instrument_groups(
+                    snapshot, expected
+                )
+            )
+
+        after = close_read_retry(
+            desk, exchange, account, flat_snapshot
         )
 
-        remaining = matching_group(after, group)
-
-        if (
-            response.success
-            and not after.position_failures
-            and remaining is None
-        ):
+        if after is not None and flat_snapshot(after):
             verified += 1
 
             lines.append(
                 f"✅ {account_name(account)}: "
                 "position closed and verified."
             )
-        else:
+
+            if (
+                response_unknown
+                or not getattr(response, "success", False)
+            ):
+                lines.append(
+                    "Flat position independently verified "
+                    "despite uncertain submission response."
+                )
+
+            continue
+
+        unverified += 1
+
+        lines.append(
+            f"⚠️ {account_name(account)}: "
+            "closure not verified."
+        )
+
+        if response_unknown:
+            lines.append("Submission response unavailable.")
+
+        error = getattr(response, "error", None)
+        code = field_value(error, "code")
+
+        if code:
+            lines.append(f"Exchange result: {code}")
+
+        if after is None or after.position_failures:
             lines.append(
-                f"⚠️ {account_name(account)}: "
-                "closure not verified; execution stopped."
+                "Remaining position unavailable."
             )
-            break
+        else:
+            remaining = close_instrument_groups(
+                after, expected
+            )
+
+            for candidate in remaining:
+                for owner, remaining_row in candidate.members:
+                    if owner != account:
+                        continue
+
+                    size = field_value(
+                        remaining_row, "size", "Unknown"
+                    )
+
+                    direction = (
+                        "LONG" if candidate.side == "buy"
+                        else "SHORT"
+                    )
+
+                    lines.append(
+                        f"Remaining: {size} {direction}"
+                    )
+
+        lines.append(
+            "No automatic close retry."
+        )
 
     lines.extend([
         "",
         f"Verified closed accounts: "
         f"{verified}/{len(group.accounts)}",
+        f"Accounts attempted: {attempted}",
+        f"Accounts skipped: {skipped}",
+        f"Accounts unverified: {unverified}",
     ])
+
+    if skipped or unverified:
+        lines.append(
+            "⚠️ Refresh positions before retrying."
+        )
 
     return "\n".join(lines)
 
