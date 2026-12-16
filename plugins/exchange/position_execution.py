@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 """Confirmed exchange-scoped position management."""
 
 import uuid
@@ -416,7 +417,16 @@ def execute_position_operation(
     if operation not in OPERATIONS:
         return "Unsupported position operation."
 
-    with get_runtime().operation():
+    # Protection jobs use worker threads whose desk requests
+    # acquire runtime coordination independently. Holding the
+    # execution lock here would deadlock those workers.
+    ownership = (
+        get_runtime().operation()
+        if operation == "close_position"
+        else nullcontext()
+    )
+
+    with ownership:
         try:
             if operation not in desk.capabilities(exchange):
                 raise ValueError(

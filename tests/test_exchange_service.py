@@ -768,3 +768,36 @@ def test_exchange_rejects_wrong_tp_direction():
 
     assert not desk.writes
     assert "rejected" in result
+
+
+def test_exchange_protection_with_coordinated_desk():
+    from plugins.trade.runtime import coordinated
+
+    class CoordinatedProtectionDesk(ProtectionDesk):
+        @coordinated
+        def execute(self, request):
+            return super().execute(request)
+
+    desk = CoordinatedProtectionDesk()
+    accounts = discover_accounts(desk, "bulk")
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = next(
+        item for item in snapshot.positions
+        if item.symbol == "BTC"
+    )
+
+    result = execute_position_operation(
+        desk,
+        "bulk",
+        accounts,
+        group,
+        position_fingerprint(group),
+        "set_tp",
+        Decimal("70000"),
+    )
+
+    assert len(desk.writes) == 2
+    assert "Confirmed positions: 2/2" in result
