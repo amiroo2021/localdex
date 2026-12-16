@@ -2203,6 +2203,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     HTTP requests do not bypass its documented credit quota. Conservative
     pacing may make a large ladder slower than the old sequential path.
     """
+    from plugins.trade.ladder_progress import emit_progress
     creds = _lookup_credentials(account)
     if creds is None:
         return make_failure(
@@ -2443,6 +2444,12 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             if error:
                 row["reason"] = error
             batches.append(row)
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=sum(b.get("outcome") == "accepted" for b in batches),
+                total=order_count,
+            )
     else:
         for start in range(0, kept_count, batch_size):
             chunk = children[start:start + batch_size]
@@ -2469,6 +2476,15 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 time.sleep(wait)
             rows, rate_limited, preflight_failed = _ladder_submit_batch(creds, chunk, start)
             batches.extend(rows)
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=sum(
+                    b.get("outcome") == "accepted"
+                    for b in batches
+                ),
+                total=order_count,
+            )
             if not preflight_failed:
                 request_count += 1
                 _record_pacifica_spend_observed_or_estimate(
@@ -2548,6 +2564,13 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     # --- 4. reconcile acknowledgements and ambiguous writes by client ID ---
     # Only a positive lookup can resolve an uncertain POST. Absence from the
     # open snapshot is not a rejection: it may already have filled/cancelled.
+    emit_progress(
+        request.get("on_progress"),
+        status="verifying",
+        placed=len(accepted_cloids),
+        total=order_count,
+        omitted=order_count - kept_count,
+    )
     uncertain_ids = [b["client_order_id"] for b in batches if b["outcome"] == "uncertain"]
     confirmed_ids, missing_cloids = _ladder_verify_children(
         creds, accepted_cloids + uncertain_ids,

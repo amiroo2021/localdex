@@ -1289,6 +1289,7 @@ def _verify_ladder_submission(
 
 
 def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     account = str(request.get("account") or "")
     creds = _credentials(account)
     resolved = _resolve_contract(request.get("symbol"))
@@ -1462,6 +1463,12 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                         "size": size,
                     })
                     batch_accepted += 1
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=len(submitted_local),
+                        total=count,
+                    )
                 else:
                     if batch_submitted:
                         batches_local.append({

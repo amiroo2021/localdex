@@ -1,3 +1,4 @@
+import re
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from http.client import HTTPConnection
@@ -43,7 +44,7 @@ def hidden(body, name):
     return parser.fields[name]
 
 
-def http(server, method, path, form=None, cookie=None):
+def raw_http(server, method, path, form=None, cookie=None):
     conn = HTTPConnection(
         "127.0.0.1",
         server.server_address[1],
@@ -79,6 +80,67 @@ def http(server, method, path, form=None, cookie=None):
 
     finally:
         conn.close()
+
+def http(server, method, path, form=None, cookie=None):
+    import time
+
+    response = raw_http(
+        server, method, path,
+        cookie=cookie, form=form,
+    )
+
+    status, headers, body = response
+
+    if (
+        method != "POST"
+        or path not in {
+            "/futures/ladder-confirm",
+            "/spot/ladder-confirm",
+        }
+        or status != 303
+    ):
+        return response
+
+    headers = {
+        key.lower(): value
+        for key, value in headers.items()
+    }
+
+    location = headers.get("location", "")
+
+    assert re.fullmatch(
+        r"/ladder-progress/[0-9a-f]{32}",
+        location,
+    ), location
+
+    deadline = time.monotonic() + 10
+
+    while time.monotonic() < deadline:
+        response = raw_http(
+            server, "GET", location,
+            cookie=cookie,
+        )
+
+        status, headers, body = response
+
+        normalized = {
+            key.lower(): value
+            for key, value in headers.items()
+        }
+
+        if "refresh" not in normalized:
+            return response
+
+        assert status == 200
+        assert "<progress" in body
+        assert normalized["refresh"] == "2"
+
+        time.sleep(0.02)
+
+    raise AssertionError(
+        "Ladder progress did not finish within 10 seconds"
+    )
+
 
 
 def cookie_from(headers):

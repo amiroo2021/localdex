@@ -320,6 +320,7 @@ class SpotWizardState:
     ladder_confirm_token: Optional[str] = None
     ladder_execution_id: Optional[str] = None
     ladder_confirm_consumed: bool = False
+    ladder_on_progress: Any = None
 
 
 class TradeSpotWizard:
@@ -1078,7 +1079,7 @@ class TradeSpotWizard:
                 "client_order_id": f"ts_{execution_id}_{idx:03d}"[:32],
             })
 
-        response = self._desk.execute({
+        live_request = {
             "operation": "ladder",
             "exchange": state.exchange,
             "account": state.account,
@@ -1089,7 +1090,12 @@ class TradeSpotWizard:
             # was minted for. This is what lets the wizard's reconcile
             # button later find the exact persisted record by id.
             "execution_id": state.ladder_execution_id,
-        })
+        }
+
+        if callable(state.ladder_on_progress):
+            live_request["on_progress"] = state.ladder_on_progress
+
+        response = self._desk.execute(live_request)
         # Persist the durable execution_id on the wizard state so the
         # reconcile button can find the persisted record after restart.
         if response.success and isinstance(getattr(response, "data", None), dict):
@@ -2821,6 +2827,9 @@ async def handle_tradespot_command(adapter: Any, msg: Any) -> bool:
         if cmd_name != "tradespot":
             return False
         chat_key = _chat_key_from_message(msg)
+
+        if chat_key in _SPOT_LADDER_ACTIVE:
+            return True
         chat_id = _chat_id_from_message(msg)
         if chat_id is None:
             logger.warning("tradespot wizard: cannot determine chat_id; skipping")
@@ -2833,16 +2842,81 @@ async def handle_tradespot_command(adapter: Any, msg: Any) -> bool:
         return False
 
 
+_SPOT_LADDER_ACTIVE = set()
+
+
+async def _run_spot_ladder_progress(query, chat_key, suffix):
+    from plugins.trade.ladder_progress import observe_telegram_ladder
+
+    state = _WIZARD._state_for(chat_key)
+    previous = state.ladder_on_progress
+
+    def attach(observer):
+        state.ladder_on_progress = observer
+
+    def detach(observer):
+        if state.ladder_on_progress is observer:
+            state.ladder_on_progress = previous
+
+    return await observe_telegram_ladder(
+        query,
+        lambda: _WIZARD.handle_callback(chat_key, suffix),
+        attach,
+        detach,
+    )
+
+
 async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None:
+    reserved = False
     try:
         suffix = data[len("tradespot:") :] if data.startswith("tradespot:") else data
         query_message = getattr(query, "message", None)
         chat_key = _chat_key_from_message(query_message)
+
+        if chat_key in _SPOT_LADDER_ACTIVE:
+            try:
+                await query.answer()
+            except Exception:
+                pass
+            return
+
+        state = _WIZARD._state_for(chat_key)
+        token = (
+            suffix[len("ladder_confirm:"):].strip()
+            if suffix.startswith("ladder_confirm:")
+            else ""
+        )
+
+        if (
+            token
+            and token == state.ladder_confirm_token
+            and not state.ladder_confirm_consumed
+        ):
+            _SPOT_LADDER_ACTIVE.add(chat_key)
+            reserved = True
         try:
             await query.answer()
         except Exception:
             pass
-        screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
+        if reserved:
+            try:
+                await asyncio.wait_for(
+                    query.edit_message_text(
+                        text="⏳ Submitting ladder…",
+                        reply_markup=None,
+                    ),
+                    timeout=5,
+                )
+            except Exception:
+                pass
+
+            screen = await _run_spot_ladder_progress(
+                query, chat_key, suffix
+            )
+        else:
+            screen = await asyncio.to_thread(
+                _WIZARD.handle_callback, chat_key, suffix
+            )
         from plugins.platforms.telegram.adapter import (  # type: ignore[import-not-found]
             InlineKeyboardButton,
             InlineKeyboardMarkup,
@@ -2871,11 +2945,24 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
             await query.answer()
         except Exception:
             pass
+    finally:
+        if reserved:
+            _SPOT_LADDER_ACTIVE.discard(chat_key)
+
 
 
 async def handle_tradespot_text(adapter: Any, msg: Any) -> bool:
     try:
-        screen = await asyncio.to_thread(_WIZARD.handle_text, _chat_key_from_message(msg), getattr(msg, "text", "") or "")
+        chat_key = _chat_key_from_message(msg)
+
+        if chat_key in _SPOT_LADDER_ACTIVE:
+            return True
+
+        screen = await asyncio.to_thread(
+            _WIZARD.handle_text,
+            chat_key,
+            getattr(msg, "text", "") or "",
+        )
         if screen is None:
             return False
         chat_id = _chat_id_from_message(msg)

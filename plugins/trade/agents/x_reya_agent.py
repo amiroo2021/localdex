@@ -1287,6 +1287,7 @@ def _resting_counts(creds: Mapping[str, str], native: str) -> Tuple[int, int]:
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     creds, err = _need_creds(account, "ladder")
     if err:
         return err
@@ -1377,6 +1378,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             if _order_resting(creds, native=native, is_buy=is_buy, qty=size, price=price):
                 accepted += 1
                 submitted_sz += size
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=accepted,
+                    total=count,
+                    confirmed_volume=str(submitted_sz),
+                )
                 continue
             status, oid = _submit_limit_resilient(
                 creds, symbol=native, market_id=int(market["marketId"]),
@@ -1385,6 +1393,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             if status == "accepted":
                 accepted += 1
                 submitted_sz += size
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=accepted,
+                    total=count,
+                    confirmed_volume=str(submitted_sz),
+                )
                 if oid:
                     child_ids.append(oid)
             elif status == "rate_limited_exhausted":

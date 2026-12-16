@@ -2847,6 +2847,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
        order. ``distribution`` (new, optional, kept for
        ``uniform``) round-trips the values back into ``data``.
     """
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if not credentials:
         return make_failure(
@@ -3328,6 +3329,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 "order_id": order_id,
                 "verified_ok": verified_ok,
             }
+        )
+        emit_progress(
+            request.get("on_progress"),
+            status="submitting",
+            placed=len(succeeded),
+            total=len(children),
         )
         diag["http_status"] = 200
         diag["venue_code"] = 0

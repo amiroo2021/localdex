@@ -2389,6 +2389,7 @@ def _place_limit_child(
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if credentials is None:
         return make_failure(
@@ -2519,6 +2520,12 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         "price": child["price"],
                         "size": child["size"],
                     }
+                )
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=len(submitted_children),
+                    total=count,
                 )
             else:
                 err = str(child.get("error") or "failed")

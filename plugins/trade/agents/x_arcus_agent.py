@@ -1658,6 +1658,7 @@ def _submit_arcus_ladder_batch(
 
 
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     account = str(request.get("account") or "").strip()
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -1876,6 +1877,13 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
 
         accepted_child_count += accepted_in_batch
         accepted_volume += batch_volume
+        emit_progress(
+            request.get("on_progress"),
+            status="submitting",
+            placed=accepted_child_count,
+            total=order_count,
+            confirmed_volume=str(accepted_volume),
+        )
         rejected_count += rejected_in_batch
         uncertain_count += uncertain_in_batch
 

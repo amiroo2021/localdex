@@ -1417,6 +1417,9 @@ def _execute_new_order(request: Dict[str, Any]) -> CanonicalResponse:
 
 
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
+
+    progress = request.get("on_progress")
     account = str(request.get("account") or "").strip()
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -1478,6 +1481,17 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         child_order_ids: List[int] = []
         batches: List[Dict[str, Any]] = []
         accepted_volume = Decimal("0")
+
+        emit_progress(
+            progress,
+            status="submitting",
+            placed=0,
+            total=order_count,
+            planned=len(children),
+            omitted=max(0, order_count - len(children)),
+            confirmed_volume="0",
+        )
+
         for child in children:
             try:
                 submission = _submit_order(
@@ -1514,6 +1528,26 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             if submission.get("exchange_order_id") is not None:
                 child_order_ids.append(int(submission["exchange_order_id"]))
             batches.append({"submitted": 1, "accepted": 1, "ok": True})
+            emit_progress(
+                progress,
+                status="submitting",
+                placed=accepted,
+                total=order_count,
+                planned=len(children),
+                omitted=max(0, order_count - len(children)),
+                confirmed_volume=_decimal_text(accepted_volume),
+            )
+
+        emit_progress(
+            progress,
+            status="verifying",
+            placed=accepted,
+            total=order_count,
+            planned=len(children),
+            omitted=max(0, order_count - len(children)),
+            confirmed_volume=_decimal_text(accepted_volume),
+        )
+
         try:
             orders = _fetch_open_orders(credentials)
 

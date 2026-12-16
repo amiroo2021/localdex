@@ -2511,6 +2511,7 @@ def _build_ondo_ladder_children(
 
 
 def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if not credentials:
         return make_failure(
@@ -2681,6 +2682,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                     if coerced is not None:
                         child_order_ids.append(coerced)
                 accepted += 1
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=accepted,
+                    total=order_count,
+                )
         if isinstance(failed, list):
             for entry in failed:
                 if not isinstance(entry, dict):

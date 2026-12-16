@@ -4025,6 +4025,7 @@ def _execute_new_order(account: str, request: Dict[str, Any]) -> CanonicalRespon
 
 
 def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     wallet, signer_private = _lookup_credentials(account)
     if not wallet or not signer_private:
         return make_failure(
@@ -4166,6 +4167,13 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 accepted_payloads.append(accepted_payload)
                 accepted_count += 1
                 accepted_volume += child_volume
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=accepted_count,
+                    total=order_count,
+                    confirmed_volume=str(accepted_volume),
+                )
                 if child_response.order and child_response.order.exchange_order_id is not None:
                     child_order_ids.append(str(child_response.order.exchange_order_id))
                 continue

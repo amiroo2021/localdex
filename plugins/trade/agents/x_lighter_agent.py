@@ -5496,6 +5496,7 @@ def _reconcile_batch_by_client_order_index(
 
 
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     account_name = str(request.get("account") or "").strip()
     credentials = _lookup_credentials(account_name)
     if not credentials:
@@ -5844,6 +5845,12 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 accepted_count > 0
                 or api_rejected_count > 0
                 or unknown_count > 0
+            )
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=sum(int(rec.get("accepted") or 0) for rec in batch_records),
+                total=order_count,
             )
             # Phase 5.1: children the exchange explicitly REJECTED cannot
             # land, so they are excluded from the reconciliation expected

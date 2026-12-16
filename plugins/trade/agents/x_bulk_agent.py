@@ -2108,6 +2108,7 @@ def _payload_ok(payload: Any) -> bool:
 
 
 def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     row = _find_market(credentials, request.get("symbol"))
     symbol = str(row.get("symbol") or "").strip()
     side = str(request.get("side") or "").strip().lower()
@@ -2158,6 +2159,12 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
                 accepted_order_ids.extend(order_ids)
                 accepted_actions += len(batch_actions)
                 accepted_volume += sum((sz for _p, sz in batch_children), Decimal("0"))
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=accepted_actions,
+                    total=requested,
+                )
                 batch_meta["accepted"] = len(batch_actions)
                 if order_ids:
                     batch_meta["order_ids"] = order_ids

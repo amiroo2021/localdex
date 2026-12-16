@@ -3608,7 +3608,7 @@ def ladder_request_form(request):
     }
 
 
-def execute_confirmed_futures_ladder(desk, stored):
+def execute_confirmed_futures_ladder(desk, stored, on_progress=None):
     import uuid
 
     if stored.get("operation") != "ladder":
@@ -3661,6 +3661,8 @@ def execute_confirmed_futures_ladder(desk, stored):
     live["dry_run"] = False
 
     try:
+        if callable(on_progress):
+            live["on_progress"] = on_progress
         response = desk.execute(live)
 
     except Exception:
@@ -5716,7 +5718,7 @@ def spot_ladder_display_result(
     return SpotLadderDisplayResult(result, counts)
 
 
-def execute_confirmed_spot_ladder(desk, stored):
+def execute_confirmed_spot_ladder(desk, stored, on_progress=None):
     import uuid
 
     if stored.get("operation") != "spot_ladder":
@@ -5798,6 +5800,8 @@ def execute_confirmed_spot_ladder(desk, stored):
     # Never retry an uncertain submission.
 
     try:
+        if callable(on_progress):
+            live["on_progress"] = on_progress
         response = desk.execute(live)
     except Exception:
         return "uncertain", None, execution_id
@@ -7278,6 +7282,7 @@ def discovery_page(session, path, desk, query):
 
 
 from plugins.backtest.web_jobs import WebBacktestJobs
+from plugins.trade.web_ladder_jobs import WebLadderJobs, LadderBusy
 from plugins.backtest import web_routes
 
 
@@ -7290,6 +7295,7 @@ class WebTradeServer(ThreadingHTTPServer):
         self.config = config
         self.auth = AuthStore()
         self.backtest_jobs = WebBacktestJobs()
+        self.ladder_jobs = WebLadderJobs()
         self.desks = {}
         self.desk_lock = threading.RLock()
         self.connection_slots = threading.BoundedSemaphore(32)
@@ -7304,7 +7310,10 @@ class WebTradeServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
-            self.backtest_jobs.close()
+            try:
+                self.ladder_jobs.close()
+            finally:
+                self.backtest_jobs.close()
         finally:
             super().server_close()
 
@@ -7329,6 +7338,55 @@ class WebTradeServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self.connection_slots.release()
+
+
+def ladder_progress_page(session, snapshot):
+    frame = snapshot.get("frame") or {}
+    total = max(0, int(frame.get("total") or snapshot.get("total") or 0))
+    placed = max(0, int(frame.get("placed") or 0))
+
+    status = str(frame.get("status") or "submitting")
+
+    label = (
+        "Verifying ladder"
+        if status == "verifying"
+        else "Submitting ladder"
+    )
+
+    if snapshot.get("frame") is not None and total > 0:
+        pct = min(100.0, placed * 100.0 / total)
+
+        progress = (
+            f'<progress max="100" value="{pct:.2f}"></progress>'
+            f'<h2>{pct:.1f}%</h2>'
+            f'<p>Acknowledged: {placed}/{total} orders</p>'
+        )
+    else:
+        progress = (
+            '<progress></progress>'
+            '<p>Waiting for exchange progress...</p>'
+        )
+
+    omitted = int(frame.get("omitted") or 0)
+
+    if omitted:
+        progress += f'<p>Omitted orders: {omitted}</p>'
+
+    if frame.get("confirmed_volume") is not None:
+        progress += (
+            '<p>Acknowledged volume: '
+            + esc(frame["confirmed_volume"])
+            + '</p>'
+        )
+
+    return page(
+        header(session)
+        + '<h2>' + esc(label) + '</h2>'
+        + progress
+        + '<p class="muted">This page refreshes automatically.</p>'
+        + '<p>Do not resubmit the ladder. Closing this page '
+          'does not cancel exchange execution.</p>'
+    )
 
 
 class WebTradeHandler(BaseHTTPRequestHandler):
@@ -7455,6 +7513,58 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         return {key: items[0] for key, items in values.items()}
 
     def do_GET(self):
+        if self.path.startswith("/ladder-progress/"):
+            import re
+
+            token = self._token()
+            session = self.server.auth.get(token)
+
+            if session is None or not session.authenticated:
+                self._respond(403, page("<h2>Access denied</h2>"))
+                return
+
+            job_id = self.path[len("/ladder-progress/"):]
+
+            if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                self._respond(404, page("<h2>Ladder not found</h2>"))
+                return
+
+            snapshot = self.server.ladder_jobs.snapshot(token, job_id)
+
+            if snapshot is None:
+                self._respond(
+                    404,
+                    page(
+                        "<h2>Ladder result unavailable</h2>"
+                        "<p>Check exchange orders before retrying.</p>"
+                    ),
+                )
+                return
+
+            if snapshot["finished"]:
+                result = snapshot["result"]
+
+                if result is None:
+                    self._respond(
+                        502,
+                        page(
+                            "<h2>Ladder outcome uncertain</h2>"
+                            "<p>Check exchange orders before retrying.</p>"
+                        ),
+                    )
+                else:
+                    status, body = result
+                    self._respond(status, body)
+
+                return
+
+            self._respond(
+                200,
+                ladder_progress_page(session, snapshot),
+                refresh=2,
+            )
+            return
+
         path = urlsplit(self.path).path
 
         if web_routes.handle_get(
@@ -7882,36 +7992,62 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            try:
-                outcome, result, execution_id = (
-                    execute_confirmed_spot_ladder(
-                        self.server.desk("/spot"), stored
+            def execute_job(progress):
+                try:
+
+                    outcome, result, execution_id = (
+                        execute_confirmed_spot_ladder(
+                            self.server.desk("/spot"),
+                            stored,
+                            on_progress=progress,
+                        )
                     )
+
+                    body = spot_ladder_result(
+                        session, stored, outcome,
+                        result, execution_id,
+                    )
+
+                except Exception:
+                    return 502, page(
+                        "<h2>Ladder outcome uncertain</h2>"
+                        "<p>Check exchange orders before retrying.</p>"
+                    )
+
+                status = (
+                    409 if outcome == "changed"
+                    else 422 if outcome == "unavailable"
+                    else 502 if outcome == "uncertain"
+                    else 200
                 )
 
-                body = spot_ladder_result(
-                    session, stored, outcome,
-                    result, execution_id,
-                )
+                return status, body
 
+            try:
+                job_id = self.server.ladder_jobs.start(
+                    token, 0, execute_job
+                )
+            except LadderBusy:
+                self._respond(
+                    409,
+                    page(
+                        "<h2>Ladder execution busy</h2>"
+                        "<p>This confirmation did not start a new ladder.</p>"
+                        "<p>Return to trading after the active job finishes.</p>"
+                    ),
+                )
+                return
             except Exception:
                 self._respond(
                     502,
                     page(
-                        "<h2>Spot ladder outcome unavailable</h2>"
-                        "<p>Check exchange state before retrying.</p>"
+                        "<h2>Ladder startup unavailable</h2>"
+                        "<p>Check exchange orders before retrying.</p>"
                     ),
                 )
                 return
 
-            status = (
-                409 if outcome == "changed"
-                else 422 if outcome == "unavailable"
-                else 502 if outcome == "uncertain"
-                else 200
-            )
-
-            self._respond(status, body)
+            self._redirect("/ladder-progress/" + job_id)
             return
 
         if path == "/spot/ladder-preview":
@@ -8397,34 +8533,59 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            def execute_job(progress):
+                try:
+
+                    outcome, response = execute_confirmed_futures_ladder(
+                        self.server.desk("/futures"),
+                        request,
+                        on_progress=progress,
+                    )
+
+                    body = futures_ladder_result_page(
+                        session, request, outcome, response
+                    )
+
+                except Exception:
+                    return 502, page(
+                        "<h2>Ladder outcome uncertain</h2>"
+                        "<p>Check exchange orders before retrying.</p>"
+                    )
+
+                status = (
+                    409 if outcome == "changed"
+                    else 422 if outcome == "unavailable"
+                    else 502 if outcome == "uncertain"
+                    else 200
+                )
+
+                return status, body
+
             try:
-                outcome, response = execute_confirmed_futures_ladder(
-                    self.server.desk("/futures"),
-                    request,
+                job_id = self.server.ladder_jobs.start(
+                    token, 0, execute_job
                 )
-
-                body = futures_ladder_result_page(
-                    session, request, outcome, response
+            except LadderBusy:
+                self._respond(
+                    409,
+                    page(
+                        "<h2>Ladder execution busy</h2>"
+                        "<p>This confirmation did not start a new ladder.</p>"
+                        "<p>Return to trading after the active job finishes.</p>"
+                    ),
                 )
-
+                return
             except Exception:
                 self._respond(
                     502,
                     page(
-                        "<h2>Ladder outcome uncertain</h2>"
-                        "<p>Check orders and fills before retrying.</p>"
-                    )
+                        "<h2>Ladder startup unavailable</h2>"
+                        "<p>Check exchange orders before retrying.</p>"
+                    ),
                 )
                 return
 
-            status = (
-                409 if outcome == "changed"
-                else 422 if outcome == "unavailable"
-                else 502 if outcome == "uncertain"
-                else 200
-            )
-
-            self._respond(status, body)
+            self._redirect("/ladder-progress/" + job_id)
             return
 
         if path == "/futures/ladder-preview":

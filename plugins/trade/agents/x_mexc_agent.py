@@ -1445,6 +1445,7 @@ def secrets_token() -> str:
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if credentials is None:
         return make_failure(
@@ -1584,6 +1585,12 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         "client_order_id": result.get("client_order_id"),
                         "attempts": result.get("attempts"),
                     }
+                )
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=len(submitted_children),
+                    total=count,
                 )
             else:
                 if first_error is None:

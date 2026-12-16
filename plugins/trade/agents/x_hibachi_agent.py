@@ -2469,6 +2469,7 @@ def _extract_hibachi_submit_rejections(payload: Any) -> List[str]:
 
 
 def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if credentials is None:
         return make_failure(
@@ -2739,6 +2740,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             })
 
         accepted_count = len(ids)
+        emit_progress(
+            request.get("on_progress"),
+            status="verifying",
+            placed=accepted_count,
+            total=order_count,
+        )
         uncertain_count = (
             order_count - accepted_count - rejected_count
         )

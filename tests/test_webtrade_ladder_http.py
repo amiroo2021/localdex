@@ -116,7 +116,7 @@ def server():
         thread.join(timeout=5)
 
 
-def http(server, method, path, cookie=None, form=None):
+def raw_http(server, method, path, cookie=None, form=None):
     conn = HTTPConnection(
         "127.0.0.1",
         server.server_address[1],
@@ -154,6 +154,67 @@ def http(server, method, path, cookie=None, form=None):
 
     finally:
         conn.close()
+
+def http(server, method, path, cookie=None, form=None):
+    import time
+
+    response = raw_http(
+        server, method, path,
+        cookie=cookie, form=form,
+    )
+
+    status, headers, body = response
+
+    if (
+        method != "POST"
+        or path not in {
+            "/futures/ladder-confirm",
+            "/spot/ladder-confirm",
+        }
+        or status != 303
+    ):
+        return response
+
+    headers = {
+        key.lower(): value
+        for key, value in headers.items()
+    }
+
+    location = headers.get("location", "")
+
+    assert re.fullmatch(
+        r"/ladder-progress/[0-9a-f]{32}",
+        location,
+    ), location
+
+    deadline = time.monotonic() + 10
+
+    while time.monotonic() < deadline:
+        response = raw_http(
+            server, "GET", location,
+            cookie=cookie,
+        )
+
+        status, headers, body = response
+
+        normalized = {
+            key.lower(): value
+            for key, value in headers.items()
+        }
+
+        if "refresh" not in normalized:
+            return response
+
+        assert status == 200
+        assert "<progress" in body
+        assert normalized["refresh"] == "2"
+
+        time.sleep(0.02)
+
+    raise AssertionError(
+        "Ladder progress did not finish within 10 seconds"
+    )
+
 
 
 def hidden(body, name):
@@ -742,3 +803,137 @@ def test_mt5_http_unrepresentable_volume(server):
     assert status == 200
     assert "/futures/ladder-confirm" not in body
     assert writes(server) == []
+
+
+
+def test_ladder_progress_http_lifecycle(server):
+    import time
+
+    cookie, csrf, confirmation = reviewed(server)
+    other_cookie, _ = login(server)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    original = server.test_desk.execute.side_effect
+
+    def execute(request):
+        if request["operation"] != "ladder":
+            return original(request)
+
+        observer = request.get("on_progress")
+        assert callable(observer)
+
+        observer({
+            "status": "submitting",
+            "placed": 4,
+            "total": 10,
+            "confirmed_volume": "4",
+        })
+
+        entered.set()
+
+        if not release.wait(timeout=10):
+            raise TimeoutError("Synthetic test timeout")
+
+        observer({
+            "status": "verifying",
+            "placed": 10,
+            "total": 10,
+        })
+
+        return original(request)
+
+    server.test_desk.execute.side_effect = execute
+
+    try:
+        status, headers, body = raw_http(
+            server,
+            "POST",
+            "/futures/ladder-confirm",
+            cookie=cookie,
+            form={
+                "csrf": csrf,
+                "confirmation": confirmation,
+            },
+        )
+
+        assert status == 303
+
+        location = headers["location"]
+
+        assert re.fullmatch(
+            r"/ladder-progress/[0-9a-f]{32}",
+            location,
+        )
+
+        assert entered.wait(timeout=5)
+
+        for _ in range(3):
+            status, headers, body = raw_http(
+                server, "GET", location,
+                cookie=cookie,
+            )
+
+            assert status == 200
+            assert headers["refresh"] == "2"
+            assert "<progress" in body
+            assert "40.0%" in body
+            assert "4/10" in body
+            assert len(writes(server)) == 1
+
+        # A different authenticated session cannot
+        # inspect the owner's ladder.
+        assert raw_http(
+            server, "GET", location,
+            cookie=other_cookie,
+        )[0] == 404
+
+        # An unauthenticated request is rejected.
+        assert raw_http(
+            server, "GET", location,
+        )[0] == 403
+
+        # The confirmation token is already consumed.
+        assert raw_http(
+            server,
+            "POST",
+            "/futures/ladder-confirm",
+            cookie=cookie,
+            form={
+                "csrf": csrf,
+                "confirmation": confirmation,
+            },
+        )[0] == 409
+
+        assert len(writes(server)) == 1
+
+    finally:
+        release.set()
+
+    deadline = time.monotonic() + 10
+
+    while time.monotonic() < deadline:
+        status, headers, body = raw_http(
+            server, "GET", location,
+            cookie=cookie,
+        )
+
+        if "refresh" not in headers:
+            break
+
+        time.sleep(0.02)
+    else:
+        pytest.fail("Ladder worker did not finish")
+
+    assert status == 200
+    assert "Backend reports verified ladder submission" in body
+    assert len(writes(server)) == 1
+
+    # Reloading the final result must not place orders.
+    assert raw_http(
+        server, "GET", location,
+        cookie=cookie,
+    )[0] == 200
+
+    assert len(writes(server)) == 1

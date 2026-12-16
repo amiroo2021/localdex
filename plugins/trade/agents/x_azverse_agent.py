@@ -1677,7 +1677,7 @@ def _get_order_by_id(credentials: Mapping[str, str], order_id: str) -> Optional[
     return None
 
 
-def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]], native: str) -> List[Dict[str, Any]]:
+def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]], native: str, on_progress=None, requested_count=None) -> List[Dict[str, Any]]:
     """Exclusive live ladder path: one create at a time, never create-batch."""
     reports: List[Dict[str, Any]] = []
     next_post = 0.0
@@ -1714,6 +1714,20 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
                 reports.append({"client_order_id": cid, "status": "rejected", "order_id": oid})
                 break
             reports.append({"client_order_id": cid, "status": status if status != "cancelled" else "unknown", "order_id": oid})
+            if status != "cancelled":
+                from plugins.trade.ladder_progress import emit_progress
+                emit_progress(
+                    on_progress,
+                    status="submitting",
+                    placed=sum(
+                        r.get("status") in {
+                            "accepted", "filled",
+                            "partially_filled",
+                        }
+                        for r in reports
+                    ),
+                    total=requested_count or len(items),
+                )
             if status == "cancelled":
                 break
         except AzverseWriteHalt as exc:
@@ -1874,7 +1888,16 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 "children": prepared,
             }
         )
-        child_reports = _place_sequential(credentials, prepared, native)
+        if callable(request.get("on_progress")):
+            child_reports = _place_sequential(
+                credentials, prepared, native,
+                on_progress=request["on_progress"],
+                requested_count=order_count,
+            )
+        else:
+            child_reports = _place_sequential(
+                credentials, prepared, native
+            )
         accepted_ids = [
             str(r.get("order_id"))
             for r in child_reports

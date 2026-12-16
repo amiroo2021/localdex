@@ -1484,6 +1484,7 @@ def _execute_new_order(account: str, request: Dict[str, Any]) -> CanonicalRespon
 
 
 def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     alias = _normalize_account_alias(account)
     if not alias:
         return make_failure(
@@ -1692,6 +1693,12 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
 
         accepted_total += accepted_count
+        emit_progress(
+            request.get("on_progress"),
+            status="submitting",
+            placed=accepted_total,
+            total=order_count,
+        )
         child_order_ids.extend(oids)
         submission_records.extend(records)
         batch_summaries.append(

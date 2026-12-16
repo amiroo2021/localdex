@@ -1370,6 +1370,7 @@ def _vwap(children: List[Mapping[str, Any]], qty_key: str, price_key: str) -> Op
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if credentials is None:
         return make_failure(
@@ -1764,6 +1765,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             )
             batch_records.append(record)
             accepted_qty += accepted_qty_batch
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=accepted_count,
+                total=requested_order_count,
+                confirmed_volume=str(accepted_qty),
+            )
             accepted_notional += accepted_notional_batch
             # If MEXC returned any rejected child reasons, surface the latest one.
             if not exchange_reason:

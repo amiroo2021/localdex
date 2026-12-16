@@ -1857,6 +1857,7 @@ def _place_limit_child(
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
+    from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
     if credentials is None:
         return make_failure(
@@ -1987,6 +1988,12 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             results: List[Tuple[int, Dict[str, Any]]] = []
             for idx, (price, size) in enumerate(zip(prices, sizes)):
                 results.append(_one(idx, price, size))
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=sum(bool(c.get("ok") and c.get("digest")) for _, c in results),
+                    total=count,
+                )
                 if idx + 1 < count:
                     time.sleep(LADDER_CHILD_PAUSE_SECONDS)
         else:
@@ -1998,6 +2005,12 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 ]
                 for fut in as_completed(futs):
                     results.append(fut.result())
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=sum(bool(c.get("ok") and c.get("digest")) for _, c in results),
+                        total=count,
+                    )
 
         for idx, child in sorted(results, key=lambda x: x[0]):
             price = prices[idx]

@@ -1227,6 +1227,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                     "error": None if ok else (resp.error.message if resp.error else "failed"),
                 }
             )
+            from plugins.trade.ladder_progress import emit_progress
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=sum(1 for b in batches if b.get("ok")),
+                total=count,
+            )
         submitted = sum(1 for b in batches if b.get("ok"))
         verified = submitted == count
         partial = submitted not in {0, count}

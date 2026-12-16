@@ -1048,6 +1048,7 @@ def _submit_batch(client: Any, batch: List[Mapping[str, Any]], market: Mapping[s
 
 def _ladder(account: str, request: Mapping[str, Any]) -> Any:
     """Submit a Hyperliquid Spot ladder."""
+    from plugins.trade.ladder_progress import emit_progress
     wallet, _secret = _lookup_credentials(account)
     if not wallet:
         return _error("ladder", account, "ACCOUNT_NOT_CONFIGURED", "Account is not configured.")
@@ -1316,6 +1317,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
         )
         batch_records.append(record)
         accepted_qty += accepted_qty_batch
+        emit_progress(
+            request.get("on_progress"),
+            status="submitting",
+            placed=accepted_count,
+            total=requested_order_count,
+            confirmed_volume=str(accepted_qty),
+        )
         accepted_notional += accepted_notional_batch
 
         if rejected_count or unknown_count:

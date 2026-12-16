@@ -5665,6 +5665,9 @@ async def handle_trade_command(adapter: Any, msg: Any) -> bool:
         if cmd_name != "trade":
             return False
         chat_key = _chat_key_from_message(msg)
+
+        if chat_key in _FUTURES_LADDER_ACTIVE:
+            return True
         metadata = _metadata_from_message(msg)
         screen = _WIZARD.open(chat_key)
         chat_id = _chat_id_from_message(msg)
@@ -6596,6 +6599,34 @@ async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_ke
     asyncio.create_task(_job(), name="localdex-trading:wizard")
 
 
+_FUTURES_LADDER_ACTIVE = set()
+
+
+async def _run_ladder_with_progress(query, chat_key, suffix):
+    from plugins.trade.ladder_progress import observe_telegram_ladder
+
+    state = _WIZARD._state_for(chat_key)
+    ladder = state.ladder
+    previous = ladder.get("on_progress")
+
+    def attach(observer):
+        ladder["on_progress"] = observer
+
+    def detach(observer):
+        if ladder.get("on_progress") is observer:
+            if previous is None:
+                ladder.pop("on_progress", None)
+            else:
+                ladder["on_progress"] = previous
+
+    return await observe_telegram_ladder(
+        query,
+        lambda: _WIZARD.handle_callback(chat_key, suffix),
+        attach,
+        detach,
+    )
+
+
 async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
     """Handle a ``trade:`` prefixed callback query.
 
@@ -6614,6 +6645,7 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
     doesn't see a stuck "loading…" indicator) and the failure
     is logged. The wizard's state is left untouched.
     """
+    reserved = False
     try:
         # data still carries the "trade:" prefix here — the adapter
         # passes the raw query.data and we strip it ourselves so
@@ -6623,6 +6655,23 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
             suffix = suffix[len("trade:"):]
         query_message = getattr(query, "message", None)
         chat_key = _chat_key_from_message(query_message)
+
+        if chat_key in _FUTURES_LADDER_ACTIVE:
+            try:
+                await query.answer()
+            except Exception:
+                pass
+            return
+
+        active_state = _WIZARD._state_for(chat_key)
+
+        if (
+            suffix == "confirm"
+            and active_state.state == "ladder_confirm"
+            and active_state.exchange != "aftermath"
+        ):
+            _FUTURES_LADDER_ACTIVE.add(chat_key)
+            reserved = True
 
         # Ack early so Telegram does not show a stuck spinner while a
         # multi-minute ladder runs off the event loop.
@@ -6676,7 +6725,15 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
 
         # NEVER call sync desk/exchange I/O on the gateway event-loop
         # thread — watchdog liveness probes will fail (exit 75).
-        screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
+        if reserved:
+            screen = await _run_ladder_with_progress(
+                query, chat_key, suffix
+            )
+        else:
+            screen = await asyncio.to_thread(
+                _WIZARD.handle_callback, chat_key, suffix
+            )
+
         # Build the inline keyboard for the new screen.
         from plugins.platforms.telegram.adapter import (
             InlineKeyboardButton,
@@ -6721,12 +6778,19 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
             await query.answer()
         except Exception:
             pass
+    finally:
+        if reserved:
+            _FUTURES_LADDER_ACTIVE.discard(chat_key)
+
 
 
 async def handle_trade_text(adapter: Any, msg: Any) -> bool:
     """Handle free-text input for wizard states that explicitly await it."""
     try:
         chat_key = _chat_key_from_message(msg)
+
+        if chat_key in _FUTURES_LADDER_ACTIVE:
+            return True
         text = getattr(msg, "text", "") or ""
         # Off-loop: free-text steps can still trigger exchange I/O.
         screen = await asyncio.to_thread(_WIZARD.handle_text, chat_key, text)
