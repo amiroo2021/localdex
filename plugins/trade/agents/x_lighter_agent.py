@@ -2119,7 +2119,7 @@ def list_accounts() -> List[Dict[str, str]]:
 def capabilities() -> List[str]:
     return [
         "balance", "positions_orders", "positions_management",
-        "new_order", "ladder", "cancel_orders",
+        "new_order", "ladder", "cancel_orders", "cancel_order_group",
         "candles",
         # Public instrument resolve + Phase 2.4 catalog/price readers.
         "resolve_instrument", "list_instruments", "market_price",

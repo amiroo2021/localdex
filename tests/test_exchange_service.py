@@ -1755,3 +1755,40 @@ def test_lighter_multi_chain_cancellation(monkeypatch):
     assert len(desk.orders["bitget"]) == 3
     assert len(desk.orders["amiroo"]) == 2
     assert len(desk.orders["robin"]) == 2
+
+
+def test_lighter_actual_cancellation_registration(monkeypatch):
+    from plugins.trade.agents import x_lighter_agent as agent
+
+    capabilities = agent.capabilities()
+
+    assert "cancel_orders" in capabilities
+    assert "cancel_order_group" in capabilities
+
+    calls = []
+    sentinel = object()
+
+    def fake_cancel(request):
+        calls.append(request)
+        return sentinel
+
+    monkeypatch.setattr(
+        agent,
+        "_execute_cancel_order_group",
+        fake_cancel,
+    )
+
+    request = {
+        "operation": "cancel_order_group",
+        "exchange": "lighter",
+        "account": "test",
+        "chain": "ROBINHOOD",
+        "symbol": "VVV",
+        "side": "sell",
+        "classification": "entry_limit",
+        "order_ids": [101, 102],
+        "dry_run": False,
+    }
+
+    assert agent.execute(request) is sentinel
+    assert calls == [request]
