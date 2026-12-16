@@ -2740,12 +2740,16 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             })
 
         accepted_count = len(ids)
-        emit_progress(
-            request.get("on_progress"),
-            status="verifying",
-            placed=accepted_count,
-            total=order_count,
-        )
+        try:
+            emit_progress(
+                request.get("on_progress"),
+                status="verifying",
+                placed=accepted_count,
+                total=order_count,
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
         uncertain_count = (
             order_count - accepted_count - rejected_count
         )

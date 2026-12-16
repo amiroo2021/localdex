@@ -1765,13 +1765,17 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             )
             batch_records.append(record)
             accepted_qty += accepted_qty_batch
-            emit_progress(
-                request.get("on_progress"),
-                status="submitting",
-                placed=accepted_count,
-                total=requested_order_count,
-                confirmed_volume=str(accepted_qty),
-            )
+            try:
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=accepted_count,
+                    total=requested_order_count,
+                    confirmed_volume=str(accepted_qty),
+                )
+            except Exception:
+                # Progress is observational only.
+                pass
             accepted_notional += accepted_notional_batch
             # If MEXC returned any rejected child reasons, surface the latest one.
             if not exchange_reason:

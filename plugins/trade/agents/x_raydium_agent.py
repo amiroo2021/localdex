@@ -1560,15 +1560,19 @@ def _execute_native_ladder_batches(
     omitted = max(0, order_count - len(children))
 
     def publish(status):
-        emit_progress(
-            progress,
-            status=status,
-            placed=len(accepted_ids),
-            total=order_count,
-            planned=len(children),
-            omitted=omitted,
-            confirmed_volume=_decimal_text(accepted_volume),
-        )
+        try:
+            emit_progress(
+                progress,
+                status=status,
+                placed=len(accepted_ids),
+                total=order_count,
+                planned=len(children),
+                omitted=omitted,
+                confirmed_volume=_decimal_text(accepted_volume),
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
 
     publish("submitting")
 
@@ -1809,15 +1813,19 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         batches: List[Dict[str, Any]] = []
         accepted_volume = Decimal("0")
 
-        emit_progress(
-            progress,
-            status="submitting",
-            placed=0,
-            total=order_count,
-            planned=len(children),
-            omitted=max(0, order_count - len(children)),
-            confirmed_volume="0",
-        )
+        try:
+            emit_progress(
+                progress,
+                status="submitting",
+                placed=0,
+                total=order_count,
+                planned=len(children),
+                omitted=max(0, order_count - len(children)),
+                confirmed_volume="0",
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
 
         for child in children:
             try:
@@ -1855,25 +1863,33 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             if submission.get("exchange_order_id") is not None:
                 child_order_ids.append(int(submission["exchange_order_id"]))
             batches.append({"submitted": 1, "accepted": 1, "ok": True})
+            try:
+                emit_progress(
+                    progress,
+                    status="submitting",
+                    placed=accepted,
+                    total=order_count,
+                    planned=len(children),
+                    omitted=max(0, order_count - len(children)),
+                    confirmed_volume=_decimal_text(accepted_volume),
+                )
+            except Exception:
+                # Progress is observational only.
+                pass
+
+        try:
             emit_progress(
                 progress,
-                status="submitting",
+                status="verifying",
                 placed=accepted,
                 total=order_count,
                 planned=len(children),
                 omitted=max(0, order_count - len(children)),
                 confirmed_volume=_decimal_text(accepted_volume),
             )
-
-        emit_progress(
-            progress,
-            status="verifying",
-            placed=accepted,
-            total=order_count,
-            planned=len(children),
-            omitted=max(0, order_count - len(children)),
-            confirmed_volume=_decimal_text(accepted_volume),
-        )
+        except Exception:
+            # Progress is observational only.
+            pass
 
         try:
             orders = _fetch_open_orders(credentials)

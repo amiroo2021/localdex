@@ -1693,12 +1693,16 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
 
         accepted_total += accepted_count
-        emit_progress(
-            request.get("on_progress"),
-            status="submitting",
-            placed=accepted_total,
-            total=order_count,
-        )
+        try:
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=accepted_total,
+                total=order_count,
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
         child_order_ids.extend(oids)
         submission_records.extend(records)
         batch_summaries.append(

@@ -2899,16 +2899,8 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
         except Exception:
             pass
         if reserved:
-            try:
-                await asyncio.wait_for(
-                    query.edit_message_text(
-                        text="⏳ Submitting ladder…",
-                        reply_markup=None,
-                    ),
-                    timeout=5,
-                )
-            except Exception:
-                pass
+            # Progress delivery must not delay submission.
+            pass
 
             screen = await _run_spot_ladder_progress(
                 query, chat_key, suffix

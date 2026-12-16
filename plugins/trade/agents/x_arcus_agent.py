@@ -1877,13 +1877,17 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
 
         accepted_child_count += accepted_in_batch
         accepted_volume += batch_volume
-        emit_progress(
-            request.get("on_progress"),
-            status="submitting",
-            placed=accepted_child_count,
-            total=order_count,
-            confirmed_volume=str(accepted_volume),
-        )
+        try:
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=accepted_child_count,
+                total=order_count,
+                confirmed_volume=str(accepted_volume),
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
         rejected_count += rejected_in_batch
         uncertain_count += uncertain_in_batch
 

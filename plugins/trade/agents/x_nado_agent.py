@@ -2361,12 +2361,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
 
                     results.append((index, report))
 
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=len(seen_digests),
-                    total=count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=len(seen_digests),
+                        total=count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
 
                 if any(not report.get("ok") for report in reports):
                     stopped = True
@@ -2375,12 +2379,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             results: List[Tuple[int, Dict[str, Any]]] = []
             for idx, (price, size) in enumerate(zip(prices, sizes)):
                 results.append(_one(idx, price, size))
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=sum(bool(c.get("ok") and c.get("digest")) for _, c in results),
-                    total=count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=sum(bool(c.get("ok") and c.get("digest")) for _, c in results),
+                        total=count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 if idx + 1 < count:
                     time.sleep(LADDER_CHILD_PAUSE_SECONDS)
         else:
@@ -2392,12 +2400,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 ]
                 for fut in as_completed(futs):
                     results.append(fut.result())
-                    emit_progress(
-                        request.get("on_progress"),
-                        status="submitting",
-                        placed=sum(bool(c.get("ok") and c.get("digest")) for _, c in results),
-                        total=count,
-                    )
+                    try:
+                        emit_progress(
+                            request.get("on_progress"),
+                            status="submitting",
+                            placed=sum(bool(c.get("ok") and c.get("digest")) for _, c in results),
+                            total=count,
+                        )
+                    except Exception:
+                        # Progress is observational only.
+                        pass
 
         for idx, child in sorted(results, key=lambda x: x[0]):
             price = prices[idx]
@@ -2438,12 +2450,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
 
         verified = False
         if ids:
-            emit_progress(
-                request.get("on_progress"),
-                status="verifying",
-                placed=len(ids),
-                total=count,
-            )
+            try:
+                emit_progress(
+                    request.get("on_progress"),
+                    status="verifying",
+                    placed=len(ids),
+                    total=count,
+                )
+            except Exception:
+                # Progress is observational only.
+                pass
             try:
                 time.sleep(0.25)
                 live = _fetch_open_orders(credentials, product_ids=[int(meta["product_id"])])

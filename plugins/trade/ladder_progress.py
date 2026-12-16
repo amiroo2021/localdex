@@ -56,7 +56,10 @@ def render_progress(frame: dict) -> str:
     return "\n".join(lines)
 
 
-async def observe_telegram_ladder(query, execute, attach, detach):
+async def observe_telegram_ladder(
+    query, execute, attach, detach, *,
+    renderer=render_progress,
+):
     """Observe a synchronous ladder without changing its execution."""
     import asyncio
     from threading import Lock
@@ -69,8 +72,12 @@ async def observe_telegram_ladder(query, execute, attach, detach):
     def observer(frame):
         nonlocal latest
         try:
-            with lock:
+            if not lock.acquire(blocking=False):
+                return
+            try:
                 latest = dict(frame)
+            finally:
+                lock.release()
         except Exception:
             pass
 
@@ -97,7 +104,7 @@ async def observe_telegram_ladder(query, execute, attach, detach):
                 continue
 
             try:
-                text = render_progress(frame)
+                text = renderer(frame)
 
                 if text == last_text:
                     continue
@@ -114,9 +121,15 @@ async def observe_telegram_ladder(query, execute, attach, detach):
             except Exception:
                 pass
 
-    attach(observer)
+    pump_task = None
 
-    pump_task = asyncio.create_task(pump())
+    try:
+        attach(observer)
+        pump_task = asyncio.create_task(pump())
+    except Exception:
+        # Observer setup must not prevent execution.
+        pass
+
     worker = asyncio.create_task(
         asyncio.to_thread(execute)
     )
@@ -132,6 +145,16 @@ async def observe_telegram_ladder(query, execute, attach, detach):
         stopped.set()
 
         try:
-            await pump_task
+            if pump_task is not None:
+                pump_task.cancel()
+                try:
+                    await pump_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
         finally:
-            detach(observer)
+            try:
+                detach(observer)
+            except Exception:
+                pass

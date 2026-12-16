@@ -6395,86 +6395,40 @@ async def _dispatch_aftermath_ladder_in_background(
         await _edit_query_text(query, "⏳ Aftermath ladder already submitting; wait for its result.")
         return
     state.ladder["in_flight"] = True
-    initial_count = _int_count(state.ladder.get("order_count"))
-    initial_volume = str(
-        state.ladder.get("quantized_total_volume")
-        or state.ladder.get("total_volume")
-        or (state.ladder.get("incomplete") or {}).get("requested_volume")
-        or "0"
-    )
-    initial_symbol = str(state.ladder.get("symbol") or state.symbol or "BTC")
-    await _edit_query_text(query, _aftermath_ladder_progress_text({
-        "status": "preparing ladder",
-        "placed": 0,
-        "total": initial_count,
-        "confirmed_volume": "0",
-        "quantized_total_volume": initial_volume,
-        "symbol": initial_symbol,
-        "unsubmitted": initial_count,
-    }), None)
+    from plugins.trade.ladder_progress import observe_telegram_ladder
 
-    loop = asyncio.get_running_loop()
-    wake = asyncio.Event()
-    latest_progress: List[Optional[Dict[str, Any]]] = [None]
-    milestones: Deque[Dict[str, Any]] = deque()
-    stopping = [False]
+    ladder = state.ladder
+    previous = ladder.get("on_progress")
 
-    def _store_progress(info: Dict[str, Any]) -> None:
-        if info.get("milestone"):
-            milestones.append(info)
-        else:
-            latest_progress[0] = info
-        wake.set()
+    def attach(observer):
+        ladder["on_progress"] = observer
 
-    def on_progress(info: Any) -> None:
-        try:
-            loop.call_soon_threadsafe(_store_progress, dict(info or {}))
-        except Exception:
-            pass
-
-    state.ladder["on_progress"] = on_progress
+    def detach(observer):
+        if ladder.get("on_progress") is observer:
+            if previous is None:
+                ladder.pop("on_progress", None)
+            else:
+                ladder["on_progress"] = previous
 
     async def _job() -> None:
-        last = 0.0
-        pump_task: Optional[asyncio.Task[Any]] = None
-
-        async def _pump() -> None:
-            nonlocal last
-            while True:
-                await wake.wait()
-                delay = _CANCEL_PROGRESS_MIN_INTERVAL_S - (time.monotonic() - last)
-                if last and delay > 0:
-                    await asyncio.sleep(delay)
-                if milestones:
-                    info = milestones.popleft()
-                else:
-                    info = latest_progress[0]
-                    latest_progress[0] = None
-                wake.clear()
-                if milestones or latest_progress[0] is not None:
-                    wake.set()
-                if info is None:
-                    if stopping[0]:
-                        return
-                    continue
-                last = time.monotonic()
-                await _edit_query_text(query, _aftermath_ladder_progress_text(info))
-                if stopping[0] and not milestones and latest_progress[0] is None:
-                    return
-
-        pump_task = asyncio.create_task(_pump())
         screen: Optional[Screen] = None
+
         try:
-            screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
+            screen = await observe_telegram_ladder(
+                query,
+                lambda: _WIZARD.handle_callback(chat_key, suffix),
+                attach,
+                detach,
+                renderer=_aftermath_ladder_progress_text,
+            )
         except Exception:
-            logger.exception("trade wizard: background Aftermath ladder failed")
+            logger.exception(
+                "trade wizard: background Aftermath ladder failed"
+            )
         finally:
-            stopping[0] = True
-            wake.set()
-            if pump_task is not None:
-                await pump_task
-            state.ladder.pop("on_progress", None)
+            ladder["in_flight"] = False
             state.ladder["in_flight"] = False
+
         if screen is None:
             await _edit_query_text(query, "❌ Aftermath ladder failed.")
             return
@@ -6709,14 +6663,8 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
                     await _dispatch_aftermath_ladder_in_background(adapter, query, chat_key, suffix)
                     return
                 if suffix == "confirm" and current == "ladder_confirm":
-                    await query.edit_message_text(
-                        text=(
-                            "⏳ Submitting ladder…\n"
-                            "Large books can take 1–3 minutes. "
-                            "Keep this chat open; the result will replace this message."
-                        ),
-                        reply_markup=None,
-                    )
+                    # Progress delivery must not delay submission.
+                    pass
                 elif suffix == "confirm" and current == "cancel_group_confirm":
                     await _dispatch_cancel_group_in_background(adapter, query, chat_key)
                     return

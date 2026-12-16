@@ -4167,13 +4167,17 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 accepted_payloads.append(accepted_payload)
                 accepted_count += 1
                 accepted_volume += child_volume
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=accepted_count,
-                    total=order_count,
-                    confirmed_volume=str(accepted_volume),
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted_count,
+                        total=order_count,
+                        confirmed_volume=str(accepted_volume),
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 if child_response.order and child_response.order.exchange_order_id is not None:
                     child_order_ids.append(str(child_response.order.exchange_order_id))
                 continue

@@ -1378,13 +1378,17 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             if _order_resting(creds, native=native, is_buy=is_buy, qty=size, price=price):
                 accepted += 1
                 submitted_sz += size
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=accepted,
-                    total=count,
-                    confirmed_volume=str(submitted_sz),
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted,
+                        total=count,
+                        confirmed_volume=str(submitted_sz),
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 continue
             status, oid = _submit_limit_resilient(
                 creds, symbol=native, market_id=int(market["marketId"]),
@@ -1393,13 +1397,17 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             if status == "accepted":
                 accepted += 1
                 submitted_sz += size
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=accepted,
-                    total=count,
-                    confirmed_volume=str(submitted_sz),
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted,
+                        total=count,
+                        confirmed_volume=str(submitted_sz),
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 if oid:
                     child_ids.append(oid)
             elif status == "rate_limited_exhausted":

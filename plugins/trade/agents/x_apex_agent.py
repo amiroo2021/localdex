@@ -4538,12 +4538,16 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     child_order_ids.append(oid)  # type: ignore[arg-type]
                 accepted_in_batch += 1
                 accepted_child_count += 1
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=accepted_child_count,
-                    total=order_count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted_child_count,
+                        total=order_count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
             batches.append({
                 "batch_index": batch_index,
                 "submitted": len(children),
@@ -4605,22 +4609,30 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                         child_order_ids.append(int(raw_oid))
                         accepted_in_batch += 1
                         accepted_child_count += 1
-                        emit_progress(
-                            request.get("on_progress"),
-                            status="submitting",
-                            placed=accepted_child_count,
-                            total=order_count,
-                        )
+                        try:
+                            emit_progress(
+                                request.get("on_progress"),
+                                status="submitting",
+                                placed=accepted_child_count,
+                                total=order_count,
+                            )
+                        except Exception:
+                            # Progress is observational only.
+                            pass
                     except (TypeError, ValueError):
                         child_order_ids.append(raw_oid)  # type: ignore[arg-type]
                         accepted_in_batch += 1
                         accepted_child_count += 1
-                        emit_progress(
-                            request.get("on_progress"),
-                            status="submitting",
-                            placed=accepted_child_count,
-                            total=order_count,
-                        )
+                        try:
+                            emit_progress(
+                                request.get("on_progress"),
+                                status="submitting",
+                                placed=accepted_child_count,
+                                total=order_count,
+                            )
+                        except Exception:
+                            # Progress is observational only.
+                            pass
                 batches.append({
                     "batch_index": batch_index,
                     "submitted": len(chunk),

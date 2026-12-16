@@ -2041,7 +2041,11 @@ def _sign_and_submit(
     build_path = _BUILD_ROUTES[route_name]
     submit_path = _SUBMIT_ROUTES[route_name]
     honor_retry_after(submit_path)
-    _aftermath_ladder_emit_progress(progress_callback, status="building")
+    try:
+        _aftermath_ladder_emit_progress(progress_callback, status="building")
+    except Exception:
+        # Progress is observational only.
+        pass
     build_response = _post_json(credentials, build_path, dict(build_payload))
     if not isinstance(build_response, Mapping):
         raise RuntimeError(f"Aftermath {build_path} returned a non-object response")
@@ -2065,7 +2069,11 @@ def _sign_and_submit(
     if sender and credentials.get("address") and sender.lower() != str(credentials.get("address")).lower():
         raise RuntimeError("Aftermath build sender does not match the configured agent address")
     sponsor_sig = build_response.get("sponsorSignature")
-    _aftermath_ladder_emit_progress(progress_callback, status="signing")
+    try:
+        _aftermath_ladder_emit_progress(progress_callback, status="signing")
+    except Exception:
+        # Progress is observational only.
+        pass
     try:
         signer = SuiSigner(credentials["private_key"])
     except SuiSigningError as exc:
@@ -2114,7 +2122,11 @@ def _sign_and_submit(
         "signatures": signatures,
     }
     if transport == "sui_direct":
-        _aftermath_ladder_emit_progress(progress_callback, status="submitting")
+        try:
+            _aftermath_ladder_emit_progress(progress_callback, status="submitting")
+        except Exception:
+            # Progress is observational only.
+            pass
         result = _execute_sui_transaction(tx_bytes, signatures)
         effects = ((result.get("executeTransaction") or {}) if isinstance(result, Mapping) else {}).get("effects") or {}
         submit_response = {
@@ -2136,7 +2148,11 @@ def _sign_and_submit(
             "artifact": public,
             "executed": True,
         }
-    _aftermath_ladder_emit_progress(progress_callback, status="submitting")
+    try:
+        _aftermath_ladder_emit_progress(progress_callback, status="submitting")
+    except Exception:
+        # Progress is observational only.
+        pass
     submit_response = _post_json(credentials, submit_path, submit_payload)
     safe_response = dict(submit_response) if isinstance(submit_response, Mapping) else {"value": submit_response}
     # Never treat an Aftermath order id as a Sui digest.
@@ -3023,7 +3039,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         }
         common.update(progress_context)
         common.update(payload)
-        _aftermath_ladder_emit_progress(progress_callback, **common)
+        try:
+            _aftermath_ladder_emit_progress(progress_callback, **common)
+        except Exception:
+            # Progress is observational only.
+            pass
 
     resume = bool(request.get("resume"))
     restored_states = request.get("child_states")
@@ -3135,10 +3155,18 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         if eligible_indices is not None
         else sum(1 for child in child_states if child.get("state") == "unsubmitted")
     )
-    _emit_progress(status="gas preflight", current_child=1 if count else 0)
+    try:
+        _emit_progress(status="gas preflight", current_child=1 if count else 0)
+    except Exception:
+        # Progress is observational only.
+        pass
     gas_error = _validate_sui_direct_ladder_gas(credentials, pending_unsubmitted)
     if gas_error is not None:
-        _emit_progress(status="gas preflight rejected", error=str(getattr(gas_error, "message", "")))
+        try:
+            _emit_progress(status="gas preflight rejected", error=str(getattr(gas_error, "message", "")))
+        except Exception:
+            # Progress is observational only.
+            pass
         return gas_error
 
     if ladder_id in _LADDER_IN_FLIGHT:
@@ -3175,7 +3203,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     failed_stage = "submit"
                     break
             if batch_no > 1 and batch_pause_seconds > 0:
-                _emit_progress(status="inter-batch waiting", backoff_seconds=batch_pause_seconds)
+                try:
+                    _emit_progress(status="inter-batch waiting", backoff_seconds=batch_pause_seconds)
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 time.sleep(batch_pause_seconds)
             batch_orders = [orders[i] for i in indices]
             batch_expected = [expected_children[i] for i in indices]
@@ -3226,11 +3258,15 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 honor_retry_after(_SUBMIT_ROUTES["createOrders"])
                 retry_attempt = 0
                 submit_result = None
-                _emit_progress(
-                    current_child=child_index + 1,
-                    status="waiting for exchange",
-                    client_order_id=client_order_id,
-                )
+                try:
+                    _emit_progress(
+                        current_child=child_index + 1,
+                        status="waiting for exchange",
+                        client_order_id=client_order_id,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 try:
                     submit_result = _new_order(credentials, child_request)
                 except Exception as exc:  # noqa: BLE001
@@ -3296,7 +3332,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         submit_result = None
                     else:
                         while True:
-                            _emit_progress(current_child=child_index + 1, status="reconciling", client_order_id=client_order_id)
+                            try:
+                                _emit_progress(current_child=child_index + 1, status="reconciling", client_order_id=client_order_id)
+                            except Exception:
+                                # Progress is observational only.
+                                pass
                             accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(
                                 credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids
                             )
@@ -3351,12 +3391,16 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                                 submit_result = None
                                 break
                             backoff = _aftermath_retry_backoff_seconds(error_text, retry_attempt)
-                            _emit_progress(
-                                current_child=child_index + 1,
-                                status="reconciling",
-                                backoff_seconds=backoff,
-                                client_order_id=client_order_id,
-                            )
+                            try:
+                                _emit_progress(
+                                    current_child=child_index + 1,
+                                    status="reconciling",
+                                    backoff_seconds=backoff,
+                                    client_order_id=client_order_id,
+                                )
+                            except Exception:
+                                # Progress is observational only.
+                                pass
                             if backoff > 0:
                                 time.sleep(backoff)
                             retry_attempt += 1
@@ -3447,7 +3491,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 if _looks_like_sui_transaction_digest(candidate):
                     digest = candidate
             last_digest = digest or last_digest
-            _emit_progress(status="verifying")
+            try:
+                _emit_progress(status="verifying")
+            except Exception:
+                # Progress is observational only.
+                pass
             accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(
                 credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids, transaction_digest=digest
             )
@@ -3499,7 +3547,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
                     }
                 )
-                _emit_progress(status="batch verified", milestone=True)
+                try:
+                    _emit_progress(status="batch verified", milestone=True)
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 continue
 
             any_failed = True
@@ -3552,7 +3604,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
                 }
             )
-            _emit_progress(status="partial verification", milestone=True)
+            try:
+                _emit_progress(status="partial verification", milestone=True)
+            except Exception:
+                # Progress is observational only.
+                pass
             break
 
     finally:

@@ -1633,12 +1633,16 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
                     ticket = result.get("ticket")
                 ok.append({"ticket": _normalize_ticket(ticket), "price": str(child["price"]), "lots": str(child["size"])})
                 from plugins.trade.ladder_progress import emit_progress
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=len(ok),
-                    total=order_count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=len(ok),
+                        total=order_count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
             except Exception as exc:  # noqa: BLE001
                 failed.append(
                     {

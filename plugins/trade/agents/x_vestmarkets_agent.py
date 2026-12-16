@@ -3330,12 +3330,16 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 "verified_ok": verified_ok,
             }
         )
-        emit_progress(
-            request.get("on_progress"),
-            status="submitting",
-            placed=len(succeeded),
-            total=len(children),
-        )
+        try:
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=len(succeeded),
+                total=len(children),
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
         diag["http_status"] = 200
         diag["venue_code"] = 0
         diag["venue_message"] = "ok"

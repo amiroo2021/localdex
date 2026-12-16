@@ -2682,12 +2682,16 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                     if coerced is not None:
                         child_order_ids.append(coerced)
                 accepted += 1
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=accepted,
-                    total=order_count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted,
+                        total=order_count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
         if isinstance(failed, list):
             for entry in failed:
                 if not isinstance(entry, dict):

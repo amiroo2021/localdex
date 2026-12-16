@@ -1463,12 +1463,16 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                         "size": size,
                     })
                     batch_accepted += 1
-                    emit_progress(
-                        request.get("on_progress"),
-                        status="submitting",
-                        placed=len(submitted_local),
-                        total=count,
-                    )
+                    try:
+                        emit_progress(
+                            request.get("on_progress"),
+                            status="submitting",
+                            placed=len(submitted_local),
+                            total=count,
+                        )
+                    except Exception:
+                        # Progress is observational only.
+                        pass
                 else:
                     if batch_submitted:
                         batches_local.append({

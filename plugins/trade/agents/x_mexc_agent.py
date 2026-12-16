@@ -1586,12 +1586,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         "attempts": result.get("attempts"),
                     }
                 )
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=len(submitted_children),
-                    total=count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=len(submitted_children),
+                        total=count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
             else:
                 if first_error is None:
                     first_error = str(result.get("error") or "child failed")

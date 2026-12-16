@@ -2521,12 +2521,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         "size": child["size"],
                     }
                 )
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=len(submitted_children),
-                    total=count,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=len(submitted_children),
+                        total=count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
             else:
                 err = str(child.get("error") or "failed")
                 if err in {"below_min_qty", "below_min_notional", "rounded_to_zero"}:

@@ -1721,18 +1721,22 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
             reports.append({"client_order_id": cid, "status": status if status != "cancelled" else "unknown", "order_id": oid})
             if status != "cancelled":
                 from plugins.trade.ladder_progress import emit_progress
-                emit_progress(
-                    on_progress,
-                    status="submitting",
-                    placed=sum(
-                        r.get("status") in {
-                            "accepted", "filled",
-                            "partially_filled",
-                        }
-                        for r in reports
-                    ),
-                    total=requested_count or len(items),
-                )
+                try:
+                    emit_progress(
+                        on_progress,
+                        status="submitting",
+                        placed=sum(
+                            r.get("status") in {
+                                "accepted", "filled",
+                                "partially_filled",
+                            }
+                            for r in reports
+                        ),
+                        total=requested_count or len(items),
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
             if status == "cancelled":
                 break
         except AzverseWriteHalt as exc:
@@ -1768,12 +1772,16 @@ def _place_native_batches(
     if not all(client_ids) or len(set(client_ids)) != len(client_ids):
         raise ValueError("Invalid AZverse ladder client IDs")
 
-    emit_progress(
-        on_progress,
-        status="submitting",
-        placed=0,
-        total=requested_count or len(items),
-    )
+    try:
+        emit_progress(
+            on_progress,
+            status="submitting",
+            placed=0,
+            total=requested_count or len(items),
+        )
+    except Exception:
+        # Progress is observational only.
+        pass
 
     for start in range(0, len(items), _AZVERSE_NATIVE_BATCH_SIZE):
         chunk = items[start:start + _AZVERSE_NATIVE_BATCH_SIZE]
@@ -1914,12 +1922,16 @@ def _place_native_batches(
 
         reports.extend(batch_reports)
 
-        emit_progress(
-            on_progress,
-            status="submitting",
-            placed=len(accepted_ids),
-            total=requested_count or len(items),
-        )
+        try:
+            emit_progress(
+                on_progress,
+                status="submitting",
+                placed=len(accepted_ids),
+                total=requested_count or len(items),
+            )
+        except Exception:
+            # Progress is observational only.
+            pass
 
         # Never replay a batch or continue after an uncertain result.
         if transport_error or any(

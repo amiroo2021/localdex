@@ -2159,12 +2159,16 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
                 accepted_order_ids.extend(order_ids)
                 accepted_actions += len(batch_actions)
                 accepted_volume += sum((sz for _p, sz in batch_children), Decimal("0"))
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=accepted_actions,
-                    total=requested,
-                )
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted_actions,
+                        total=requested,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
                 batch_meta["accepted"] = len(batch_actions)
                 if order_ids:
                     batch_meta["order_ids"] = order_ids

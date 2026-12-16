@@ -1228,12 +1228,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 }
             )
             from plugins.trade.ladder_progress import emit_progress
-            emit_progress(
-                request.get("on_progress"),
-                status="submitting",
-                placed=sum(1 for b in batches if b.get("ok")),
-                total=count,
-            )
+            try:
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=sum(1 for b in batches if b.get("ok")),
+                    total=count,
+                )
+            except Exception:
+                # Progress is observational only.
+                pass
         submitted = sum(1 for b in batches if b.get("ok"))
         verified = submitted == count
         partial = submitted not in {0, count}

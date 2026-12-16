@@ -49,12 +49,20 @@ class WebLadderJobs:
             self._jobs[job_id] = job
 
             def progress(frame):
+                # Intermediate progress is best-effort.
+                # Never wait for a UI-owned lock.
                 try:
                     snapshot = dict(frame)
-                    with self._lock:
+
+                    if not self._lock.acquire(blocking=False):
+                        return
+
+                    try:
                         if not job["finished"]:
                             job["frame"] = snapshot
                             job["updated"] = time.monotonic()
+                    finally:
+                        self._lock.release()
                 except Exception:
                     pass
 
