@@ -3248,7 +3248,10 @@ class TradeWizard:
             if (isinstance(data, dict) and data.get("rate_limited")) or (
                 ladder_obj is not None and getattr(ladder_obj, "rate_limited", None)
             ):
-                lines.append("Note: Bulk rate-limited later batches; resting children were kept.")
+                lines.append(
+                    f"Note: {response.exchange.capitalize()} rate limit encountered; "
+                    "accepted orders were not cancelled."
+                )
             reason = None
             if ladder_obj is not None:
                 reason = getattr(ladder_obj, "exchange_reason", None)

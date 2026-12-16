@@ -523,3 +523,160 @@ def test_invalid_metadata_never_submits(offline_agent):
     assert result.error is not None
     submit.assert_not_called()
     verify.assert_not_called()
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_child_signed_after_rate_limit_wait(monkeypatch, side):
+    clock = [1000.0]
+    events = []
+    sent = []
+
+    monkeypatch.setattr(N.time, "time", lambda: clock[0])
+
+    monkeypatch.setattr(
+        N, "_sender_hex", lambda credentials: "offline-sender"
+    )
+
+    def acquire(**kwargs):
+        events.append("admitted")
+        clock[0] += 90
+
+    monkeypatch.setattr(
+        N.nado_rate_limit.LIMITER,
+        "acquire",
+        acquire,
+    )
+
+    def sign(**kwargs):
+        events.append("signed")
+        assert events == ["admitted", "signed"]
+        return "offline-signature"
+
+    monkeypatch.setattr(N, "_sign_place_order", sign)
+
+    def transport(credentials, **kwargs):
+        events.append("sent")
+
+        order = kwargs["payload"]["place_order"]["order"]
+
+        recv_time_ms = int(order["nonce"]) >> 20
+        now_ms = int(clock[0] * 1000)
+
+        assert recv_time_ms - now_ms == 50000
+
+        expected_amount = N.X18_INT
+        if side == "sell":
+            expected_amount = -expected_amount
+
+        assert int(order["amount"]) == expected_amount
+
+        sent.append(order)
+
+        return {
+            "status": "success",
+            "data": {"digest": "offline-digest"},
+        }
+
+    monkeypatch.setattr(N, "_http_json", transport)
+
+    result = N._place_limit_child(
+        {"account": "offline-test"},
+        private_key="offline-key",
+        contracts={"chain_id": 1},
+        meta=market(),
+        side=side,
+        price=D("100"),
+        size=D("1"),
+    )
+
+    assert result["ok"]
+    assert len(sent) == 1
+    assert events == ["admitted", "signed", "sent"]
+
+
+def test_recv_time_error_not_rate_limit(offline_agent):
+    meta, submit, verify, accepted = offline_agent
+
+    submit.side_effect = [
+        {
+            "ok": True,
+            "digest": "mock-1",
+            "price": D("100"),
+            "size": D("1"),
+        },
+        {
+            "ok": False,
+            "error": (
+                "Request received after 'recv_time'. "
+                "Ensure that your 'recv_time' allows "
+                "adequate time for requests to be received."
+            ),
+        },
+    ]
+
+    verify.side_effect = None
+    verify.return_value = [{"digest": "mock-1"}]
+
+    result = N._ladder(
+        "offline-test",
+        request(order_count=2, total_volume="2"),
+    )
+
+    assert result.ladder.partial
+    assert result.ladder.submitted_order_count == 1
+    assert not result.ladder.rate_limited
+    assert "recv_time" in result.ladder.exchange_reason
+    assert submit.call_count == 2
+
+
+def test_genuine_rate_limit_classification(offline_agent):
+    meta, submit, verify, accepted = offline_agent
+
+    submit.side_effect = [
+        {
+            "ok": True,
+            "digest": "mock-1",
+            "price": D("100"),
+            "size": D("1"),
+        },
+        {
+            "ok": False,
+            "error": "Nado rate limit: HTTP 429",
+            "rate_limited": True,
+        },
+    ]
+
+    verify.side_effect = None
+    verify.return_value = [{"digest": "mock-1"}]
+
+    result = N._ladder(
+        "offline-test",
+        request(order_count=2, total_volume="2"),
+    )
+
+    assert result.ladder.partial
+    assert result.ladder.rate_limited
+    assert result.ladder.submitted_order_count == 1
+    assert submit.call_count == 2
+
+
+def test_fresh_transport_never_retries_write(monkeypatch):
+    acquire = Mock()
+    build = Mock(return_value={"place_order": {}})
+    send = Mock(side_effect=N.NadoRateLimited("HTTP 429"))
+
+    monkeypatch.setattr(
+        N.nado_rate_limit.LIMITER, "acquire", acquire
+    )
+
+    monkeypatch.setattr(N, "_http_json", send)
+
+    with pytest.raises(N.NadoRateLimited):
+        N._gateway_place_order_fresh(
+            {"account": "offline-test"},
+            build,
+        )
+
+    acquire.assert_called_once()
+    build.assert_called_once()
+    send.assert_called_once()

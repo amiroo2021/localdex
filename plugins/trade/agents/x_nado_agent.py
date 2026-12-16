@@ -576,6 +576,26 @@ def _gateway_query(credentials: Mapping[str, str], payload: Mapping[str, Any]) -
     )
 
 
+def _gateway_place_order_fresh(
+    credentials: Mapping[str, str],
+    build_payload: Any,
+) -> Dict[str, Any]:
+    """Reserve execute budget before generating the signed order."""
+    return _with_rate_limit(
+        credentials,
+        lambda: _http_json(
+            credentials,
+            path="/execute",
+            payload=build_payload(),
+            host="gateway",
+        ),
+        kind="execute",
+        key=_wallet_budget_key(credentials),
+        weight=nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT,
+        retry=False,
+    )
+
+
 def _gateway_execute(credentials: Mapping[str, str], payload: Mapping[str, Any]) -> Dict[str, Any]:
     """A state-changing gateway request.
 
@@ -1428,23 +1448,24 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         size_x18 = _ensure_min_notional(size_x18, price_x18, min_notional_x18, step_x18)
         amount_x18 = size_x18 if side == "buy" else -size_x18
         sender = _sender_hex(credentials)
-        expiration = int(time.time()) + _ORDER_TTL_SECONDS
-        nonce = _gen_nonce()
         appendix = _APPENDIX_DEFAULT
-        sig = _sign_place_order(
-            private_key=pk,
-            chain_id=int(contracts["chain_id"]),
-            product_id=pid,
-            sender_hex=sender,
-            price_x18=price_x18,
-            amount_x18=amount_x18,
-            expiration=expiration,
-            nonce=nonce,
-            appendix=appendix,
-        )
-        payload = _gateway_execute(
-            credentials,
-            {
+        nonce = None
+        def build_payload():
+            nonlocal nonce
+            expiration = int(time.time()) + _ORDER_TTL_SECONDS
+            nonce = _gen_nonce()
+            sig = _sign_place_order(
+                private_key=pk,
+                chain_id=int(contracts["chain_id"]),
+                product_id=pid,
+                sender_hex=sender,
+                price_x18=price_x18,
+                amount_x18=amount_x18,
+                expiration=expiration,
+                nonce=nonce,
+                appendix=appendix,
+            )
+            return {
                 "place_order": {
                     "product_id": pid,
                     "order": {
@@ -1457,7 +1478,9 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                     },
                     "signature": sig,
                 }
-            },
+            }
+        payload = _gateway_place_order_fresh(
+            credentials, build_payload
         )
         if str(payload.get("status") or "").lower() != "success":
             return make_failure(
@@ -1767,24 +1790,25 @@ def _place_limit_child(
         }
     amount_x18 = size_x18 if side == "buy" else -size_x18
     sender = _sender_hex(credentials)
-    expiration = int(time.time()) + _ORDER_TTL_SECONDS
-    nonce = _gen_nonce()
     appendix = _APPENDIX_DEFAULT
     try:
-        sig = _sign_place_order(
-            private_key=private_key,
-            chain_id=int(contracts["chain_id"]),
-            product_id=pid,
-            sender_hex=sender,
-            price_x18=price_x18,
-            amount_x18=amount_x18,
-            expiration=expiration,
-            nonce=nonce,
-            appendix=appendix,
-        )
-        payload = _gateway_execute(
-            credentials,
-            {
+        nonce = None
+        def build_payload():
+            nonlocal nonce
+            expiration = int(time.time()) + _ORDER_TTL_SECONDS
+            nonce = _gen_nonce()
+            sig = _sign_place_order(
+                private_key=private_key,
+                chain_id=int(contracts["chain_id"]),
+                product_id=pid,
+                sender_hex=sender,
+                price_x18=price_x18,
+                amount_x18=amount_x18,
+                expiration=expiration,
+                nonce=nonce,
+                appendix=appendix,
+            )
+            return {
                 "place_order": {
                     "product_id": pid,
                     "order": {
@@ -1797,13 +1821,19 @@ def _place_limit_child(
                     },
                     "signature": sig,
                 }
-            },
+            }
+        payload = _gateway_place_order_fresh(
+            credentials, build_payload
         )
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
             "digest": None,
             "error": str(exc),
+            "rate_limited": isinstance(
+                exc,
+                (NadoRateLimited, nado_rate_limit.RateLimitExceeded),
+            ),
             "price": Decimal(price_x18) / X18,
             "size": Decimal(size_x18) / X18,
         }
@@ -1992,7 +2022,9 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 err = str(child.get("error") or "failed")
                 if err in {"below_min_notional", "rounded_to_zero", "below_min_qty"}:
                     omitted_below_minimum += 1
-                if "rate" in err.lower() or "23000" in err:
+                if child.get("rate_limited") or _body_is_rate_limited(
+                    {"error": err}
+                ):
                     rate_limited = True
                 if first_error is None:
                     first_error = err
