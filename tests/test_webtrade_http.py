@@ -220,7 +220,8 @@ def test_authenticated_navigation(server, path, title):
     assert title in body
     assert "Home" in body
     if path == "/backtest":
-        assert "not yet available" in body
+        assert "GoldenFib Backtest" in body
+        assert 'action="/backtest/start"' in body
     else:
         assert "Select exchange" in body
         assert "synthetic" in body

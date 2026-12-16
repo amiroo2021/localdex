@@ -6964,6 +6964,10 @@ def discovery_page(session, path, desk, query):
     )
 
 
+from plugins.backtest.web_jobs import WebBacktestJobs
+from plugins.backtest import web_routes
+
+
 class WebTradeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -6972,6 +6976,7 @@ class WebTradeServer(ThreadingHTTPServer):
     def __init__(self, address, config):
         self.config = config
         self.auth = AuthStore()
+        self.backtest_jobs = WebBacktestJobs()
         self.desks = {}
         self.desk_lock = threading.RLock()
         self.connection_slots = threading.BoundedSemaphore(32)
@@ -6983,6 +6988,12 @@ class WebTradeServer(ThreadingHTTPServer):
                 self.desks[path] = create_desk(path)
 
             return self.desks[path]
+
+    def server_close(self):
+        try:
+            self.backtest_jobs.close()
+        finally:
+            super().server_close()
 
     def get_request(self):
         sock, address = super().get_request()
@@ -7041,8 +7052,13 @@ class WebTradeHandler(BaseHTTPRequestHandler):
         self, status, content="", *,
         content_type="text/html; charset=utf-8",
         cookie=None, location=None,
+        refresh=None, allow_images=False,
+        download_name=None,
     ):
-        body = content.encode("utf-8")
+        body = (
+            content if isinstance(content, bytes)
+            else content.encode("utf-8")
+        )
 
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -7055,8 +7071,23 @@ class WebTradeHandler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             "default-src 'none'; style-src 'self'; "
             "form-action 'self'; frame-ancestors 'none'; "
-            "base-uri 'none'",
+            "base-uri 'none'"
+            + ("; img-src 'self'" if allow_images else ""),
         )
+
+        if refresh is not None:
+            self.send_header("Refresh", str(int(refresh)))
+
+        if download_name is not None:
+            if download_name not in {
+                "report.txt", "buy.jpg", "sell.jpg"
+            }:
+                raise ValueError("Invalid download name")
+
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="' + download_name + '"',
+            )
 
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
@@ -7112,6 +7143,11 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+
+        if web_routes.handle_get(
+            self, page=page, header=header
+        ):
+            return
 
         if path == "/style.css":
             self._respond(
@@ -7178,6 +7214,11 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+
+        if web_routes.handle_post(
+            self, page=page, header=header
+        ):
+            return
 
         if path not in {
             "/login", "/logout", "/futures/resolve",
