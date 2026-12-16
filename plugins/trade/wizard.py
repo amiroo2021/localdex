@@ -495,6 +495,13 @@ class WizardState:
     report: Dict[str, Any] = field(default_factory=dict)
     # Cached list screens so Back/Exit never re-hit the exchange.
     menu_cache: Dict[str, Any] = field(default_factory=dict)
+    leverage_info: Any = None
+    leverage_target: Optional[int] = None
+    leverage_context: Any = None
+    leverage_token: str = ""
+    leverage_notice: str = ""
+    leverage_supported: bool = False
+    leverage_pending: bool = False
 
 
 class TradeWizard:
@@ -572,6 +579,10 @@ class TradeWizard:
         normal Hermes dispatch.
         """
         state = self._state_for(chat_key)
+        if state.state == "awaiting_leverage":
+            if str(text or "").strip().startswith("/"):
+                return None
+            return self._handle_leverage_text(chat_key, text)
         if state.state == "awaiting_symbol":
             return self._handle_awaiting_symbol(chat_key, text)
         if state.state == "awaiting_native_symbol":
@@ -634,6 +645,11 @@ class TradeWizard:
                 state="closed",
             )
 
+        if state.state in {
+            "leverage_menu", "awaiting_leverage",
+            "leverage_confirm",
+        }:
+            return self._handle_leverage_callback(chat_key, suffix)
         if state.state == "select_exchange":
             return self._handle_select_exchange(chat_key, suffix)
         if state.state == "select_account":
@@ -1386,10 +1402,290 @@ class TradeWizard:
             state.order["symbol"] = native_sym
 
     def _continue_after_symbol(self, chat_key: Tuple[Any, ...]) -> Screen:
+        self._refresh_leverage(chat_key)
+        return self._render_side_after_leverage(chat_key)
+
+    def _render_side_after_leverage(self, chat_key):
         state = self._state_for(chat_key)
         if state.flow == "ladder":
             return self._render_ladder_side(chat_key)
         return self._render_new_order_side(chat_key)
+
+    def _refresh_leverage(self, chat_key):
+        from plugins.trade.leverage import read_leverage
+
+        state = self._state_for(chat_key)
+        state.leverage_info = None
+        state.leverage_target = None
+        state.leverage_notice = ""
+        state.leverage_token = ""
+        state.leverage_pending = False
+        state.leverage_context = (
+            state.exchange, state.account, state.symbol, state.flow
+        )
+        state.leverage_supported = (
+            "get_leverage" in self._agent_capabilities(state.exchange)
+        )
+
+        if state.leverage_supported and state.symbol:
+            state.leverage_info = read_leverage(
+                self._desk,
+                state.exchange,
+                state.account,
+                state.symbol,
+            )
+
+    def _leverage_context_valid(self, state):
+        return state.leverage_context == (
+            state.exchange, state.account, state.symbol, state.flow
+        )
+
+    def _leverage_lines(self, state):
+        if not self._leverage_context_valid(state):
+            return ""
+        if not state.leverage_supported:
+            return ""
+
+        info = state.leverage_info
+
+        if info is None:
+            return "Leverage: unavailable\\n\\n"
+
+        lines = [
+            f"Current leverage: {info.current}x",
+            f"Maximum leverage: {info.maximum}x",
+            f"Margin mode: {info.margin_mode.capitalize()}",
+        ]
+
+        if state.leverage_notice:
+            lines.append(state.leverage_notice)
+
+        return "\\n".join(lines) + "\\n\\n"
+
+    def _leverage_buttons(self, state):
+        if not self._leverage_context_valid(state):
+            return []
+        if not state.leverage_supported:
+            return []
+        if state.leverage_info is None or state.leverage_pending:
+            return [[_button_row(
+                "🔄 Refresh Leverage", "lev:refresh"
+            )]]
+        if "set_leverage" not in self._agent_capabilities(state.exchange):
+            return []
+        return [[_button_row(
+            "⚙️ Change Leverage", "lev:open"
+        )]]
+
+    def _render_leverage_menu(self, chat_key):
+        state = self._state_for(chat_key)
+        info = state.leverage_info
+
+        if (
+            info is None
+            or not self._leverage_context_valid(state)
+            or state.leverage_pending
+        ):
+            return self._render_side_after_leverage(chat_key)
+
+        state.state = "leverage_menu"
+        state.leverage_target = None
+        state.leverage_token = ""
+
+        buttons = []
+
+        if info.current < info.maximum:
+            buttons.append([_button_row(
+                f"⚡ Set Maximum ({info.maximum}x)",
+                f"lev:value:{info.maximum}",
+            )])
+
+        values = [
+            v for v in (1, 2, 5, 10, 20, 25, 50, 100)
+            if v <= info.maximum and v != info.current
+        ]
+
+        for i in range(0, len(values), 3):
+            buttons.append([
+                _button_row(f"{v}x", f"lev:value:{v}")
+                for v in values[i:i + 3]
+            ])
+
+        buttons.append([
+            _button_row("✏️ Custom Leverage", "lev:custom")
+        ])
+        buttons.append([
+            _button_row(*BUTTON_BACK),
+            _button_row(*BUTTON_EXIT),
+        ])
+
+        return Screen(
+            text=(
+                f"⚙️ {state.symbol} — Leverage\\n\\n"
+                + self._leverage_lines(state)
+                + "Select new leverage:"
+            ),
+            buttons=buttons,
+            state="leverage_menu",
+        )
+
+    def _render_leverage_input(self, chat_key, error=""):
+        state = self._state_for(chat_key)
+        info = state.leverage_info
+
+        if info is None:
+            return self._render_side_after_leverage(chat_key)
+
+        state.state = "awaiting_leverage"
+
+        return Screen(
+            text=(
+                f"Custom leverage — {state.symbol}\\n\\n"
+                f"Enter a whole number from 1 to {info.maximum}.\\n"
+                + (f"\\n{error}" if error else "")
+            ),
+            buttons=[[
+                _button_row(*BUTTON_BACK),
+                _button_row(*BUTTON_EXIT),
+            ]],
+            state="awaiting_leverage",
+        )
+
+    def _handle_leverage_text(self, chat_key, text):
+        state = self._state_for(chat_key)
+
+        if (
+            state.leverage_info is None
+            or not self._leverage_context_valid(state)
+            or state.leverage_pending
+        ):
+            return self._render_side_after_leverage(chat_key)
+
+        try:
+            target = state.leverage_info.validate_target(text)
+        except ValueError:
+            return self._render_leverage_input(
+                chat_key, "Invalid leverage."
+            )
+
+        return self._render_leverage_confirm(chat_key, target)
+
+    def _render_leverage_confirm(self, chat_key, target):
+        import secrets
+
+        state = self._state_for(chat_key)
+        info = state.leverage_info
+        target = info.validate_target(target)
+
+        if target == info.current:
+            return self._render_side_after_leverage(chat_key)
+
+        state.state = "leverage_confirm"
+        state.leverage_target = target
+        state.leverage_token = secrets.token_hex(8)
+
+        return Screen(
+            text=(
+                "Confirm Leverage Change\\n\\n"
+                f"Exchange: {state.exchange}\\n"
+                f"Account: {state.account}\\n"
+                f"Symbol: {state.symbol}\\n"
+                f"Leverage: {info.current}x → {target}x\\n"
+                f"Margin mode: {info.margin_mode} (unchanged)\\n\\n"
+                "This changes the live exchange setting and may "
+                "affect existing positions, margin and liquidation risk."
+            ),
+            buttons=[
+                [_button_row(
+                    f"Confirm {target}x",
+                    f"lev:confirm:{state.leverage_token}",
+                )],
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
+            ],
+            state="leverage_confirm",
+        )
+
+    def _handle_leverage_callback(self, chat_key, suffix):
+        from plugins.trade.leverage import change_leverage
+
+        state = self._state_for(chat_key)
+
+        if not self._leverage_context_valid(state):
+            return self._render_side_after_leverage(chat_key)
+
+        if suffix == "back":
+            if state.state == "leverage_menu":
+                return self._render_side_after_leverage(chat_key)
+            return self._render_leverage_menu(chat_key)
+
+        if state.state == "leverage_menu":
+            if suffix == "lev:custom":
+                return self._render_leverage_input(chat_key)
+            if suffix.startswith("lev:value:"):
+                try:
+                    target = state.leverage_info.validate_target(
+                        suffix.split(":")[-1]
+                    )
+                except (ValueError, AttributeError):
+                    return self._render_leverage_menu(chat_key)
+                return self._render_leverage_confirm(chat_key, target)
+
+        if (
+            state.state == "leverage_confirm"
+            and state.leverage_token
+            and suffix == f"lev:confirm:{state.leverage_token}"
+            and state.leverage_target is not None
+            and state.leverage_info is not None
+            and not state.leverage_pending
+        ):
+            info = state.leverage_info
+            target = state.leverage_target
+
+            # Consume confirmation before dispatch.
+            state.leverage_token = ""
+            state.leverage_target = None
+            state.leverage_pending = True
+            state.state = "leverage_submitting"
+
+            try:
+                response = change_leverage(
+                    self._desk,
+                    state.exchange,
+                    state.account,
+                    info,
+                    target,
+                )
+                self._invalidate_list_screens(chat_key)
+                verified = (
+                    response.success
+                    and (response.data or {}).get("verified") is True
+                )
+            except Exception:
+                verified = False
+
+            self._refresh_leverage(chat_key)
+            actual = state.leverage_info
+
+            if (
+                verified and actual is not None
+                and actual.current == target
+                and actual.margin_mode == info.margin_mode
+            ):
+                state.leverage_notice = "✅ Leverage updated and verified."
+            else:
+                state.leverage_notice = (
+                    "⚠️ Change not confirmed. Refresh before retrying."
+                )
+                state.leverage_pending = True
+
+            return self._render_side_after_leverage(chat_key)
+
+        # Ignore stale or unexpected callbacks without writing.
+        if state.state == "leverage_confirm":
+            return self._render_leverage_menu(chat_key)
+        if state.state == "awaiting_leverage":
+            return self._render_leverage_input(chat_key)
+        return self._render_leverage_menu(chat_key)
 
     def _symbol_chooser_screen(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
@@ -2001,9 +2297,10 @@ class TradeWizard:
                 f"Account: {account}\n"
                 f"Symbol: {symbol}\n"
                 f"{extra}"
+                f"{self._leverage_lines(state)}"
                 "Select Side:"
             ),
-            buttons=[
+            buttons=self._leverage_buttons(state) + [
                 [_button_row(*BUTTON_NEW_ORDER_BUY), _button_row(*BUTTON_NEW_ORDER_SELL)],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
@@ -2492,6 +2789,18 @@ class TradeWizard:
 
     def _handle_new_order_side(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
         state = self._state_for(chat_key)
+        if suffix == "lev:refresh":
+            self._refresh_leverage(chat_key)
+            return self._render_side_after_leverage(chat_key)
+        if suffix == "lev:open":
+            if (
+                self._leverage_context_valid(state)
+                and state.leverage_info is not None
+                and not state.leverage_pending
+                and "set_leverage" in self._agent_capabilities(state.exchange)
+            ):
+                return self._render_leverage_menu(chat_key)
+            return self._render_side_after_leverage(chat_key)
         if suffix == "back":
             return self._render_new_order(chat_key)
         if suffix == "exit":
@@ -2721,9 +3030,10 @@ class TradeWizard:
                 "Ladder\n\n"
                 f"Symbol: {symbol}\n"
                 f"{extra}"
+                f"{self._leverage_lines(state)}"
                 "Select Side:"
             ),
-            buttons=[
+            buttons=self._leverage_buttons(state) + [
                 [_button_row(*BUTTON_LADDER_BUY), _button_row(*BUTTON_LADDER_SELL)],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
@@ -2732,6 +3042,18 @@ class TradeWizard:
 
     def _handle_ladder_side(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
         state = self._state_for(chat_key)
+        if suffix == "lev:refresh":
+            self._refresh_leverage(chat_key)
+            return self._render_side_after_leverage(chat_key)
+        if suffix == "lev:open":
+            if (
+                self._leverage_context_valid(state)
+                and state.leverage_info is not None
+                and not state.leverage_pending
+                and "set_leverage" in self._agent_capabilities(state.exchange)
+            ):
+                return self._render_leverage_menu(chat_key)
+            return self._render_side_after_leverage(chat_key)
         if suffix == "back":
             return self._render_ladder_symbol(chat_key)
         if suffix == "exit":

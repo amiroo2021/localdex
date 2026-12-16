@@ -236,6 +236,7 @@ def capabilities() -> List[str]:
         "get_tickers",
         # Phase 2 promotion: position-management writes (implemented; advertised).
         "set_tp", "set_sl", "close_position",
+        "get_leverage", "set_leverage",
     ]
 
 
@@ -279,6 +280,10 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             message="Missing 'account'.",
         )
 
+    if operation == "get_leverage":
+        return _execute_get_leverage(account, request)
+    if operation == "set_leverage":
+        return _execute_set_leverage(account, request)
     if operation == "balance":
         return _execute_balance(account)
     if operation == "positions_orders":
@@ -4600,4 +4605,235 @@ def _execute_balance(account: str) -> CanonicalResponse:
         exchange=name,
         account=account,
         balance=balance,
+    )
+
+
+# Instrument-specific leverage management.
+
+def _read_instrument_leverage(account, symbol):
+    from plugins.trade.leverage import LeverageInfo, positive_integer
+
+    alias = _normalize_account_alias(account)
+    wallet, _secret = _lookup_credentials(alias)
+
+    if not wallet:
+        raise ValueError("Account is not configured")
+
+    symbol = str(symbol or "").strip()
+    if not symbol:
+        raise ValueError("Missing instrument")
+
+    candidates = _fetch_perp_market_candidates()
+    candidate, _error = _resolve_instrument_candidate(
+        symbol, candidates
+    )
+
+    if candidate is None:
+        raise ValueError("Instrument unavailable")
+
+    native = str(candidate.get("route_symbol") or "")
+
+    # Require the already resolved native instrument.
+    # Never silently redirect a leverage change to an alias.
+    if native != symbol:
+        raise ValueError("Exact native instrument required")
+
+    dex = str(candidate.get("dex") or "")
+
+    meta = _post_info({
+        "type": "meta",
+        "dex": dex,
+    })
+
+    matches = [
+        row for row in meta.get("universe", [])
+        if isinstance(row, dict)
+        and row.get("name") == native
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Instrument metadata unavailable")
+
+    maximum = positive_integer(matches[0]["maxLeverage"])
+
+    active = _post_info({
+        "type": "activeAssetData",
+        "user": wallet,
+        "coin": native,
+    })
+
+    if (
+        not isinstance(active, dict)
+        or active.get("coin") != native
+    ):
+        raise ValueError("Leverage response identity unavailable")
+
+    if (
+        active.get("user") is not None
+        and str(active["user"]).lower() != wallet.lower()
+    ):
+        raise ValueError("Leverage account mismatch")
+
+    leverage = active["leverage"]
+
+    return LeverageInfo(
+        symbol=native,
+        current=positive_integer(leverage["value"]),
+        maximum=maximum,
+        margin_mode=leverage["type"],
+    )
+
+
+def _execute_get_leverage(account, request):
+    try:
+        info = _read_instrument_leverage(
+            account, request.get("symbol")
+        )
+        return make_success(
+            operation="get_leverage",
+            exchange=name,
+            account=account,
+            data={"leverage": info.to_dict()},
+        )
+    except Exception:
+        return make_failure(
+            operation="get_leverage",
+            exchange=name,
+            account=account,
+            code="LEVERAGE_UNAVAILABLE",
+            message="Unable to retrieve instrument leverage.",
+        )
+
+
+def _execute_set_leverage(account, request):
+    from plugins.trade.leverage import positive_integer
+
+    operation = "set_leverage"
+
+    def failure(code, message, data=None):
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code=code,
+            message=message,
+            data=data,
+        )
+
+    if request.get("dry_run", False) is not False:
+        return failure(
+            "INVALID_REQUEST",
+            "Dry-run leverage writes are not supported.",
+        )
+
+    if request.get("confirmed") is not True:
+        return failure(
+            "CONFIRMATION_REQUIRED",
+            "Explicit leverage confirmation required.",
+        )
+
+    try:
+        before = _read_instrument_leverage(
+            account, request.get("symbol")
+        )
+        target = before.validate_target(request.get("leverage"))
+
+        # Reject stale confirmations.
+        if (
+            positive_integer(request.get("expected_current")) != before.current
+            or request.get("expected_margin_mode")
+                != before.margin_mode
+        ):
+            return failure(
+                "LEVERAGE_CHANGED",
+                "Leverage or margin mode changed. Refresh and confirm again.",
+                {"leverage": before.to_dict()},
+            )
+
+        if target == before.current:
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={
+                    "leverage": before.to_dict(),
+                    "verified": True,
+                    "changed": False,
+                },
+            )
+
+        client, wallet, _secret = _build_exchange_client(account)
+
+        if client is None or not wallet:
+            return failure(
+                "ACCOUNT_NOT_CONFIGURED",
+                "Trading account unavailable.",
+            )
+
+    except Exception:
+        return failure(
+            "INVALID_LEVERAGE_REQUEST",
+            "Unable to validate requested leverage.",
+        )
+
+    # Exactly one write attempt. Never automatically resubmit.
+    try:
+        result = client.update_leverage(
+            target,
+            before.symbol,
+            is_cross=(before.margin_mode == "cross"),
+        )
+    except Exception:
+        return failure(
+            "LEVERAGE_VERIFICATION_PENDING",
+            "Submission outcome uncertain. Refresh leverage before retrying.",
+        )
+
+    if not isinstance(result, dict):
+        return failure(
+            "LEVERAGE_VERIFICATION_PENDING",
+            "Unexpected exchange response. Refresh leverage before retrying.",
+        )
+
+    if result.get("status") == "err":
+        return failure(
+            "LEVERAGE_REJECTED",
+            "Exchange rejected the leverage change.",
+        )
+
+    if result.get("status") != "ok":
+        return failure(
+            "LEVERAGE_VERIFICATION_PENDING",
+            "Unrecognized exchange response. Refresh leverage before retrying.",
+        )
+
+    # Acknowledgement alone is not proof of the updated setting.
+    for delay in (0, 0.3, 0.8):
+        if delay:
+            time.sleep(delay)
+        try:
+            after = _read_instrument_leverage(
+                account, before.symbol
+            )
+        except Exception:
+            continue
+
+        if (
+            after.current == target
+            and after.margin_mode == before.margin_mode
+        ):
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={
+                    "leverage": after.to_dict(),
+                    "verified": True,
+                    "changed": True,
+                },
+            )
+
+    return failure(
+        "LEVERAGE_VERIFICATION_PENDING",
+        "Exchange acknowledged the change, but read-back is pending. Refresh leverage.",
     )

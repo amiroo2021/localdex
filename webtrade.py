@@ -1209,6 +1209,315 @@ def resolve_futures_instrument(
     return 200, response
 
 
+
+def futures_leverage_panel(
+    session, desk, selection, symbol, flow
+):
+    from plugins.trade.leverage import read_leverage
+
+    try:
+        caps = set(
+            desk.capabilities(selection["exchange"]) or []
+        )
+    except Exception:
+        return ""
+
+    if "get_leverage" not in caps:
+        return ""
+
+    info = read_leverage(
+        desk,
+        selection["exchange"],
+        selection["account"],
+        symbol,
+        selection.get("chain", ""),
+    )
+
+    hidden = order_hidden_fields({
+        **selection,
+        "csrf": session.csrf,
+        "symbol": symbol,
+        "flow": flow,
+    })
+
+    if info is None:
+        return (
+            '<h3>Leverage</h3>'
+            '<p class="notice">Leverage unavailable.</p>'
+            '<form method="post" '
+            'action="/futures/leverage-refresh">'
+            + hidden
+            + '<button type="submit">Refresh Leverage</button>'
+            '</form>'
+        )
+
+    content = (
+        '<h3>Leverage</h3>'
+        '<div class="tile">'
+        + read_fields([
+            ("Current leverage", f"{info.current}x"),
+            ("Maximum leverage", f"{info.maximum}x"),
+            ("Margin mode", info.margin_mode.capitalize()),
+        ])
+        + '</div>'
+    )
+
+    if "set_leverage" not in caps:
+        return content
+
+    if info.current < info.maximum:
+        content += (
+            '<form method="post" '
+            'action="/futures/leverage-preview">'
+            + hidden
+            + order_hidden_fields({
+                "leverage": info.maximum,
+            })
+            + '<button type="submit">Set Maximum ('
+            + str(info.maximum)
+            + 'x)</button></form>'
+        )
+
+    content += (
+        '<form method="post" '
+        'action="/futures/leverage-preview">'
+        + hidden
+        + '<label for="leverage">Change Leverage</label>'
+        '<input id="leverage" name="leverage" '
+        'type="number" min="1" max="'
+        + str(info.maximum)
+        + '" step="1" value="'
+        + str(info.current)
+        + '" required>'
+        '<button type="submit">Review Leverage Change</button>'
+        '</form>'
+    )
+
+    return content
+
+
+def prepare_futures_leverage(desk, form):
+    from plugins.trade.leverage import read_leverage
+
+    selection = {
+        key: form[key]
+        for key in ("exchange", "account", "chain")
+    }
+
+    flow = form["flow"]
+    symbol = form["symbol"]
+
+    if flow not in {"new_order", "ladder"}:
+        raise ValueError("Invalid flow")
+
+    status, response = resolve_futures_instrument(
+        desk, selection, symbol, flow=flow
+    )
+
+    if status != 200 or response is None or not response.success:
+        raise ValueError("Instrument unavailable")
+
+    resolved = instrument_info(response)
+
+    if (
+        resolved.get("symbol") != symbol
+        or resolved.get("candidates")
+    ):
+        raise ValueError("Exact instrument required")
+
+    caps = set(
+        desk.capabilities(selection["exchange"]) or []
+    )
+
+    if not {"get_leverage", "set_leverage"}.issubset(caps):
+        raise ValueError("Leverage changes unavailable")
+
+    info = read_leverage(
+        desk,
+        selection["exchange"],
+        selection["account"],
+        symbol,
+        selection["chain"],
+    )
+
+    if info is None:
+        raise ValueError("Leverage unavailable")
+
+    target = info.validate_target(form["leverage"])
+
+    return {
+        "operation": "set_leverage",
+        **selection,
+        "symbol": symbol,
+        "flow": flow,
+        "leverage": target,
+        "_web_leverage_info": info.to_dict(),
+    }
+
+
+def futures_leverage_return_form(session, stored):
+    route = (
+        "/futures/ladder-resolve"
+        if stored["flow"] == "ladder"
+        else "/futures/resolve"
+    )
+
+    return (
+        '<form method="post" action="' + route + '">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "exchange": stored["exchange"],
+            "account": stored["account"],
+            "chain": stored["chain"],
+            "symbol": stored["symbol"],
+        })
+        + '<button type="submit">Return to Trading</button>'
+        '</form>'
+    )
+
+
+def futures_leverage_preview_page(
+    session, stored, confirmation
+):
+    info = stored["_web_leverage_info"]
+
+    return page(
+        '<section class="panel">'
+        + header(session)
+        + '<h2>Confirm Leverage Change</h2>'
+        + read_fields([
+            ("Exchange", stored["exchange"]),
+            ("Account", stored["account"]),
+            ("Instrument", stored["symbol"]),
+            ("Current leverage", f"{info['current']}x"),
+            ("New leverage", f"{stored['leverage']}x"),
+            ("Maximum leverage", f"{info['maximum']}x"),
+            ("Margin mode", info["margin_mode"]),
+        ])
+        + '<p class="notice">'
+        'This changes the live exchange setting and may affect '
+        'existing positions, margin and liquidation risk. '
+        'Margin mode will remain unchanged.'
+        '</p>'
+        '<form method="post" '
+        'action="/futures/leverage-confirm">'
+        + order_hidden_fields({
+            "csrf": session.csrf,
+            "confirmation": confirmation,
+        })
+        + '<button type="submit">Confirm Leverage Change</button>'
+        '</form>'
+        + futures_leverage_return_form(session, stored)
+        + '</section>'
+    )
+
+
+def execute_confirmed_futures_leverage(desk, stored):
+    from plugins.trade.leverage import (
+        LeverageInfo, change_leverage, read_leverage,
+    )
+
+    if stored.get("operation") != "set_leverage":
+        return "wrong_type", None
+
+    try:
+        before = LeverageInfo(**stored["_web_leverage_info"])
+
+        if before.symbol != stored["symbol"]:
+            return "unavailable", None
+
+        target = before.validate_target(stored["leverage"])
+
+        fresh = prepare_futures_leverage(desk, {
+            **stored,
+            "leverage": target,
+        })
+
+        if fresh != stored:
+            return "changed", None
+
+    except Exception:
+        return "unavailable", None
+
+    if target == before.current:
+        return "unchanged", before
+
+    try:
+        response = change_leverage(
+            desk,
+            stored["exchange"],
+            stored["account"],
+            before,
+            target,
+            stored["chain"],
+        )
+
+        acknowledged = (
+            response.success is True
+            and (response.data or {}).get("verified") is True
+        )
+
+    except Exception:
+        acknowledged = False
+
+    # Always read back, including after an uncertain response.
+    # Never automatically repeat the write.
+    after = read_leverage(
+        desk,
+        stored["exchange"],
+        stored["account"],
+        stored["symbol"],
+        stored["chain"],
+    )
+
+    if (
+        acknowledged
+        and after is not None
+        and after.current == target
+        and after.margin_mode == before.margin_mode
+    ):
+        return "verified", after
+
+    return "uncertain", after
+
+
+def futures_leverage_result_page(
+    session, stored, outcome, actual
+):
+    messages = {
+        "verified": "Leverage updated and verified",
+        "unchanged": "Leverage already at requested value",
+        "changed": "Leverage changed since review. Review again.",
+        "unavailable": "Leverage change unavailable",
+        "uncertain": (
+            "Change not confirmed. Refresh leverage "
+            "before attempting another change."
+        ),
+    }
+
+    content = (
+        '<section class="panel">'
+        + header(session)
+        + '<h2>'
+        + esc(messages.get(outcome, "Leverage unavailable"))
+        + '</h2>'
+    )
+
+    if actual is not None:
+        content += read_fields([
+            ("Instrument", actual.symbol),
+            ("Current leverage", f"{actual.current}x"),
+            ("Maximum leverage", f"{actual.maximum}x"),
+            ("Margin mode", actual.margin_mode),
+        ])
+
+    return page(
+        content
+        + futures_leverage_return_form(session, stored)
+        + '</section>'
+    )
+
+
 def instrument_resolution_page(
     session, desk, selection, symbol, flow="new_order"
 ):
@@ -1311,6 +1620,10 @@ def instrument_resolution_page(
                 ("Ask", info.get("ask")),
             ])
             + '</div>'
+            + futures_leverage_panel(
+                session, desk, selection,
+                info["symbol"], flow
+            )
             + (
                 ladder_entry_form(
                     session, desk, selection, info
@@ -7222,6 +7535,9 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
         if path not in {
             "/login", "/logout", "/futures/resolve",
+            "/futures/leverage-preview",
+            "/futures/leverage-confirm",
+            "/futures/leverage-refresh",
             "/spot/resolve",
             "/spot/ladder-resolve",
             "/spot/ladder-preview",
@@ -8266,6 +8582,136 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 200, order_preview_page(
                     session, request, confirmation
                 )
+            )
+            return
+
+        if path in {
+            "/futures/leverage-preview",
+            "/futures/leverage-confirm",
+            "/futures/leverage-refresh",
+        }:
+            auth = self.server.auth
+            session = auth.get(token)
+
+            if (
+                session is None
+                or not session.authenticated
+                or not hmac.compare_digest(
+                    csrf.encode("utf-8"),
+                    session.csrf.encode("utf-8"),
+                )
+            ):
+                self._respond(
+                    403, page("<h2>Access denied</h2>")
+                )
+                return
+
+            if path == "/futures/leverage-confirm":
+                if set(form) != {"csrf", "confirmation"}:
+                    self._respond(
+                        400, page("<h2>Invalid confirmation</h2>")
+                    )
+                    return
+
+                status, session, stored = consume_order_preview(
+                    auth, token, csrf, form["confirmation"]
+                )
+
+                if status != 200:
+                    self._respond(
+                        status,
+                        page("<h2>Confirmation unavailable</h2>")
+                    )
+                    return
+
+                if stored.get("operation") != "set_leverage":
+                    self._respond(
+                        409, page("<h2>Wrong confirmation type</h2>")
+                    )
+                    return
+
+                outcome, actual = execute_confirmed_futures_leverage(
+                    self.server.desk("/futures"), stored
+                )
+
+                self._respond(
+                    200 if outcome in {"verified", "unchanged"}
+                    else 409,
+                    futures_leverage_result_page(
+                        session, stored, outcome, actual
+                    ),
+                )
+                return
+
+            expected = {
+                "csrf", "exchange", "account",
+                "chain", "symbol", "flow",
+            }
+
+            if path == "/futures/leverage-preview":
+                expected.add("leverage")
+
+            if (
+                set(form) != expected
+                or form["flow"] not in {"new_order", "ladder"}
+            ):
+                self._respond(
+                    400, page("<h2>Invalid request</h2>")
+                )
+                return
+
+            with auth.lock:
+                auth.order_previews.pop(token, None)
+
+            desk = self.server.desk("/futures")
+
+            if path == "/futures/leverage-refresh":
+                selection = {
+                    key: form[key]
+                    for key in ("exchange", "account", "chain")
+                }
+
+                status, content = instrument_resolution_page(
+                    session, desk, selection,
+                    form["symbol"], flow=form["flow"]
+                )
+
+                self._respond(status, content)
+                return
+
+            try:
+                stored = prepare_futures_leverage(desk, form)
+            except ValueError:
+                self._respond(
+                    422, page("<h2>Invalid leverage request</h2>")
+                )
+                return
+            except Exception:
+                self._respond(
+                    502, page("<h2>Leverage unavailable</h2>")
+                )
+                return
+
+            with auth.lock:
+                if auth.get(token) is not session:
+                    self._respond(
+                        403, page("<h2>Session expired</h2>")
+                    )
+                    return
+
+                confirmation = secrets.token_urlsafe(32)
+
+                auth.order_previews[token] = (
+                    confirmation,
+                    auth.clock() + ORDER_PREVIEW_TTL,
+                    dict(stored),
+                )
+
+            self._respond(
+                200,
+                futures_leverage_preview_page(
+                    session, stored, confirmation
+                ),
             )
             return
 
