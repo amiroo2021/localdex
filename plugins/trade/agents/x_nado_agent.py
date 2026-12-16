@@ -108,6 +108,58 @@ _USER_AGENT = "kam-nado-agent/1.0 (+https://github.com/amiroo2021/kam)"
 
 
 
+
+# Persistent read-only HTTPS connections.
+import threading as _nado_pool_threading
+import requests as _nado_pool_requests
+import io as _nado_pool_io
+
+_nado_pool_local = _nado_pool_threading.local()
+
+
+def _nado_read_urlopen(req, timeout):
+    session = getattr(_nado_pool_local, "session", None)
+
+    if session is None:
+        session = _nado_pool_requests.Session()
+
+        adapter = _nado_pool_requests.adapters.HTTPAdapter(
+            pool_connections=4,
+            pool_maxsize=4,
+            max_retries=0,
+        )
+
+        session.mount("https://", adapter)
+        _nado_pool_local.session = session
+
+    session.cookies.clear()
+
+    with session.request(
+        method=req.get_method(),
+        url=req.full_url,
+        data=req.data,
+        headers=dict(req.header_items()),
+        timeout=timeout,
+        stream=True,
+        allow_redirects=False,
+    ) as response:
+        raw = response.raw.read(decode_content=False)
+        headers = response.headers.copy()
+
+        if not 200 <= response.status_code < 300:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                response.status_code,
+                response.reason,
+                headers,
+                _nado_pool_io.BytesIO(raw),
+            )
+
+        result = _nado_pool_io.BytesIO(raw)
+        result.headers = headers
+        return result
+
+
 def _load_dotenv_values(path: Path) -> Dict[str, str]:
     if not path.is_file():
         return {}
@@ -464,7 +516,7 @@ def _http_json(
         weight = _request_weight(payload, classification)
 
     try:
-        with urllib.request.urlopen(req, timeout=API_TIMEOUT_SECONDS) as resp:
+        with (urllib.request.urlopen if is_write else _nado_read_urlopen)(req, timeout=API_TIMEOUT_SECONDS) as resp:
             raw = _decode_body(resp.read(), resp.headers.get("Content-Encoding", ""))
             parsed = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -657,9 +709,18 @@ def _with_rate_limit(
     max_attempts = nado_rate_limit.MAX_READ_ATTEMPTS if retry else 1
     while True:
         attempts += 1
+        wait_started = time.monotonic()
         limiter.acquire(kind=kind, key=key, weight=weight, host=host)
+        waited = time.monotonic() - wait_started
+        if waited >= 0.25:
+            logger.warning(
+                "nado latency limiter host=%s kind=%s weight=%s seconds=%.3f",
+                host, kind, weight, waited,
+            )
+        request_started = time.monotonic()
         try:
-            return call()
+            result = call()
+            return result
         except NadoRateLimited as exc:
             # The venue's own Retry-After always wins over the computed
             # backoff, and it applies to the whole host.
@@ -674,6 +735,13 @@ def _with_rate_limit(
             )
             limiter.note_retry_after(host, delay)
             time.sleep(max(0.0, float(delay)))
+        finally:
+            elapsed = time.monotonic() - request_started
+            if elapsed >= 0.5:
+                logger.warning(
+                    "nado latency request_cycle host=%s kind=%s weight=%s seconds=%.3f",
+                    host, kind, weight, elapsed,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1196,6 +1264,45 @@ def _fetch_open_orders(
     ids = sorted({int(p) for p in product_ids if int(p) >= 0})
     if not ids:
         return []
+
+    # A single-product cancellation does not require
+    # multi-product order discovery.
+    if len(ids) == 1:
+        one = _gateway_query(
+            credentials,
+            {
+                "type": "subaccount_orders",
+                "sender": sender,
+                "product_id": ids[0],
+            },
+        )
+
+        if str(one.get("status") or "").lower() != "success":
+            raise RuntimeError(
+                "Nado single-product order query failed"
+            )
+
+        data = one.get("data")
+
+        if not isinstance(data, Mapping):
+            raise RuntimeError(
+                "Nado single-product order data unavailable"
+            )
+
+        orders = data.get("orders")
+
+        if not isinstance(orders, list):
+            raise RuntimeError(
+                "Nado single-product orders unavailable"
+            )
+
+        if any(not isinstance(row, Mapping) for row in orders):
+            raise RuntimeError(
+                "Malformed Nado single-product order"
+            )
+
+        return [dict(row) for row in orders]
+
     # multi-product query
     payload = _gateway_query(
         credentials,
@@ -1210,12 +1317,19 @@ def _fetch_open_orders(
                 {"type": "subaccount_orders", "sender": sender, "product_id": int(pid)},
             )
             if str(one.get("status") or "").lower() != "success":
-                continue
+                raise RuntimeError(
+                    "Nado open-order fallback query failed "
+                    "for product %s" % pid
+                )
             for o in (one.get("data") or {}).get("orders") or []:
                 if isinstance(o, Mapping):
                     rows.append(dict(o))
         return rows
     data = payload.get("data")
+    if not isinstance(data, (Mapping, list)):
+        raise RuntimeError(
+            "Nado open-order response missing valid data"
+        )
     rows: List[Dict[str, Any]] = []
     if isinstance(data, Mapping):
         # multi-product: data.product_orders = [{product_id, orders:[...]}]
@@ -1294,6 +1408,26 @@ def _group_open_orders(
     return total, groups
 
 
+
+def _nado_timed_operation(function):
+    from functools import wraps
+
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        started = time.monotonic()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            logger.warning(
+                "nado operation=%s seconds=%.3f",
+                function.__name__,
+                time.monotonic() - started,
+            )
+
+    return wrapped
+
+
+@_nado_timed_operation
 def _positions_orders(account: str) -> CanonicalResponse:
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -1327,7 +1461,7 @@ def _positions_orders(account: str) -> CanonicalResponse:
         positions = _normalize_positions(credentials, data or {}, products=products)
         positions = _enrich_positions_with_protections(credentials, positions)
         # product ids: open perps + liquid majors for resting orders without position
-        _, by_pid = _ensure_symbols(credentials)
+        by_symbol, by_pid = _ensure_symbols(credentials)
         pids = set()
         for row in (data or {}).get("perp_balances") or []:
             if isinstance(row, Mapping) and "product_id" in row:
@@ -1335,7 +1469,6 @@ def _positions_orders(account: str) -> CanonicalResponse:
                     pids.add(int(row.get("product_id")))
                 except Exception:  # noqa: BLE001
                     pass
-        by_symbol, _ = _ensure_symbols(credentials)
         for key in ("BTC-PERP", "ETH-PERP", "SOL-PERP", "HYPE-PERP"):
             if key in by_symbol:
                 pids.add(int(by_symbol[key]["product_id"]))
@@ -2558,6 +2691,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         )
 
 
+@_nado_timed_operation
 def _cancel_order_group(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -2991,7 +3125,7 @@ def _trigger_http(
         kind = "query"
         key = "trigger"
     try:
-        with urllib.request.urlopen(req, timeout=API_TIMEOUT_SECONDS) as resp:
+        with (urllib.request.urlopen if is_write else _nado_read_urlopen)(req, timeout=API_TIMEOUT_SECONDS) as resp:
             raw = _decode_body(resp.read(), resp.headers.get("Content-Encoding", ""))
             parsed = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -3814,6 +3948,63 @@ def _set_protection(account: str, request: Mapping[str, Any], *, kind: str) -> C
         )
 
 
+
+def _read_close_position_state(credentials, product_id):
+    """Read fresh position size without market-price retrieval."""
+    info = _gateway_query(
+        credentials,
+        {
+            "type": "subaccount_info",
+            "subaccount": _sender_hex(credentials),
+        },
+    )
+    if str(info.get("status") or "").lower() != "success":
+        raise RuntimeError("Nado close verification query failed")
+
+    data = info.get("data")
+    if not isinstance(data, Mapping):
+        raise RuntimeError("Nado close verification missing data")
+
+    balances = data.get("perp_balances")
+    if not isinstance(balances, list):
+        raise RuntimeError("Nado close verification missing balances")
+
+    matches = []
+
+    for row in balances:
+        if not isinstance(row, Mapping):
+            raise RuntimeError("Invalid Nado position row")
+
+        pid = int(row["product_id"])
+        if pid != int(product_id):
+            continue
+
+        balance = row.get("balance")
+        if not isinstance(balance, Mapping):
+            raise RuntimeError("Invalid Nado position balance")
+
+        amount = Decimal(str(balance["amount"])) / X18
+        if not amount.is_finite():
+            raise RuntimeError("Invalid Nado position amount")
+
+        matches.append(amount)
+
+    if len(matches) > 1:
+        raise RuntimeError("Ambiguous Nado position balances")
+
+    amount = matches[0] if matches else Decimal("0")
+
+    if amount == 0:
+        return True, None, "0"
+
+    return (
+        False,
+        "long" if amount > 0 else "short",
+        _format_decimal(abs(amount)),
+    )
+
+
+@_nado_timed_operation
 def _close_position(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -3872,12 +4063,15 @@ def _close_position(account: str, request: Mapping[str, Any]) -> CanonicalRespon
             )
         time.sleep(0.7)
         try:
-            _find_open_position(credentials, str(request.get("symbol") or ""))
+            flat, still_side, still_size = _read_close_position_state(
+                credentials, int(meta["product_id"])
+            )
+        except Exception:
             flat = False
-            still_side, still_size = pos.side, pos.size
-        except ValueError:
-            flat = True
-            still_side, still_size = None, "0"
+            still_side, still_size = None, None
+            logger.warning(
+                "nado close submitted; verification unavailable"
+            )
         return make_success(
             operation="close_position",
             exchange=name,
