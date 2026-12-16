@@ -1,4 +1,5 @@
 import http.client
+import os
 import time
 
 import pytest
@@ -137,6 +138,10 @@ def test_invalid_queries(server):
         assert status == 400
 
 
+@pytest.mark.skipif(
+    os.environ.get("LOCALDEX_AUTHENTIC_BACKTEST_TEST") != "1",
+    reason="Requires explicitly provisioned authentic historical caches",
+)
 def test_authentic_cached_backtest(server):
     cookie = authenticate(server)
     csrf = get_csrf(server, cookie)

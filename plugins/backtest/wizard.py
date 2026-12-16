@@ -424,6 +424,12 @@ class BacktestWizard:
 
         if st.data_source == "dukascopy":
             aggressor_source = "candle"
+        elif aggressor_source == "aggtrade":
+            # Match WebTrade's REST settlement boundary.
+            latest = now.replace(
+                second=0, microsecond=0
+            ) - timedelta(minutes=1)
+            end = min(end, latest)
 
         request = BacktestRequest(
             provider=st.data_source,
