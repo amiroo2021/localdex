@@ -78,9 +78,14 @@ PROFIT_LIST_PATH = "/az/future/trade/v1/entrust/profit-list"
 SYMBOLS_PATH = "/az/future/market/v3/public/symbol/list"
 TICKER_PATH = "/az/future/market/v1/public/q/ticker"
 MARK_PATH = "/az/future/market/v1/public/q/symbol-mark-price"
+ORDER_CREATE_BATCH_PATH = "/az/future/trade/v2/order/create-batch"
+_AZVERSE_NATIVE_BATCH_SIZE = 20
+_AZVERSE_NATIVE_BATCH_PAUSE_S = 5.0
+
 _ALLOWED_POST_PATHS = frozenset(
     {
         ORDER_CREATE_PATH,
+        ORDER_CREATE_BATCH_PATH,
         ORDER_CANCEL_PATH,
         PROFIT_CREATE_PATH,
         PROFIT_UPDATE_PATH,
@@ -1746,6 +1751,194 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
     return reports
 
 
+
+def _place_native_batches(
+    credentials, items, native,
+    on_progress=None, requested_count=None,
+):
+    """Submit each native batch once and verify exact child identities."""
+    from plugins.trade.ladder_progress import emit_progress
+
+    reports = []
+    batch_count = 0
+    accepted_ids = set()
+    accepted_states = {"accepted", "filled", "partially_filled"}
+
+    client_ids = [str(item.get("clientOrderId") or "") for item in items]
+    if not all(client_ids) or len(set(client_ids)) != len(client_ids):
+        raise ValueError("Invalid AZverse ladder client IDs")
+
+    emit_progress(
+        on_progress,
+        status="submitting",
+        placed=0,
+        total=requested_count or len(items),
+    )
+
+    for start in range(0, len(items), _AZVERSE_NATIVE_BATCH_SIZE):
+        chunk = items[start:start + _AZVERSE_NATIVE_BATCH_SIZE]
+        batch_count += 1
+        raw = None
+        transport_error = None
+
+        try:
+            raw = _signed_request(
+                credentials,
+                "POST",
+                ORDER_CREATE_BATCH_PATH,
+                body={
+                    "list": json.dumps(
+                        chunk,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                },
+            )
+        except AzverseRateLimitError as exc:
+            if exc.locked:
+                _LIMITER.halt_writes()
+            transport_error = "rate_limited"
+        except Exception as exc:
+            transport_error = _redact(exc, credentials)
+
+        rows = []
+
+        if isinstance(raw, list):
+            rows = raw
+        elif isinstance(raw, Mapping):
+            for key in (
+                "createOrdersResponse",
+                "list",
+                "items",
+                "result",
+                "orders",
+            ):
+                if isinstance(raw.get(key), list):
+                    rows = raw[key]
+                    break
+
+        indexed = {}
+        expected = {item["clientOrderId"] for item in chunk}
+
+        for row in rows:
+            if isinstance(row, Mapping):
+                cid = _client_id_of(row)
+                if cid in expected:
+                    indexed.setdefault(cid, []).append(row)
+
+        # Verify venue state rather than treating a successful
+        # response envelope as proof of child acceptance.
+        try:
+            open_rows = _fetch_open_orders(credentials)
+        except Exception:
+            open_rows = []
+
+        history = _fetch_symbol_history(credentials, native)
+        venue_rows = list(open_rows) + list(history)
+
+        batch_reports = []
+
+        for item in chunk:
+            cid = item["clientOrderId"]
+            report = {
+                "client_order_id": cid,
+                "status": "unknown",
+                "batch_index": batch_count,
+            }
+
+            if transport_error:
+                report["error"] = transport_error
+
+            matches = indexed.get(cid, [])
+            response_oid = None
+
+            if len(matches) == 1:
+                response_oid = _order_id_from_payload(matches[0])
+
+            candidates = [
+                row for row in venue_rows
+                if _client_id_of(row) == cid
+            ]
+
+            already_visible = any(
+                str(_order_id_from_payload(row)) == str(response_oid)
+                and _order_match_key(row) == _order_match_key(item)
+                and _classify_order_state(row.get("state"))
+                    in accepted_states
+                for row in candidates
+            )
+
+            if response_oid and not already_visible:
+                try:
+                    detail = _get_order_by_id(
+                        credentials, response_oid
+                    )
+                except Exception:
+                    detail = None
+
+                if detail is not None and _client_id_of(detail) == cid:
+                    candidates.append(detail)
+
+            identities = {}
+
+            for row in candidates:
+                oid = _order_id_from_payload(row)
+
+                if not oid:
+                    continue
+
+                if response_oid and str(oid) != str(response_oid):
+                    continue
+
+                if _order_match_key(row) != _order_match_key(item):
+                    continue
+
+                state = _classify_order_state(row.get("state"))
+                identities.setdefault(str(oid), set()).add(state)
+
+            if len(identities) == 1:
+                oid, states = next(iter(identities.items()))
+
+                if len(states) == 1 and oid not in accepted_ids:
+                    status = next(iter(states))
+
+                    if status in accepted_states:
+                        report.update(status=status, order_id=oid)
+                        accepted_ids.add(oid)
+                    elif status == "rejected":
+                        report.update(status="rejected", order_id=oid)
+
+            batch_reports.append(report)
+
+        reports.extend(batch_reports)
+
+        emit_progress(
+            on_progress,
+            status="submitting",
+            placed=len(accepted_ids),
+            total=requested_count or len(items),
+        )
+
+        # Never replay a batch or continue after an uncertain result.
+        if transport_error or any(
+            report["status"] not in accepted_states
+            for report in batch_reports
+        ):
+            break
+
+        if start + len(chunk) < len(items):
+            time.sleep(_AZVERSE_NATIVE_BATCH_PAUSE_S)
+
+    for item in items[len(reports):]:
+        reports.append({
+            "client_order_id": item["clientOrderId"],
+            "status": "unsubmitted",
+            "error": "not_submitted",
+        })
+
+    return reports, batch_count
+
+
 def _preflight_ladder(
     credentials: Mapping[str, str],
     *,
@@ -1851,6 +2044,19 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             batches=None,
         )
         return make_success(operation, name, credentials["account"], ladder=result, data={"dry_run": True, "children": children, "native_symbol": native})
+    submission_mode = str(
+        request.get("submission_mode")
+        or os.environ.get("AZVERSE_LADDER_SUBMISSION_MODE")
+        or "sequential"
+    ).strip().lower()
+
+    if submission_mode not in {"batch", "sequential"}:
+        return make_failure(
+            operation, name, account,
+            "INVALID_SUBMISSION_MODE",
+            "Submission mode must be batch or sequential.",
+        )
+
     fingerprint = _ladder_fingerprint({**dict(request), "account": credentials["account"]})
     if not _claim_ladder(fingerprint):
         return make_failure(operation, name, credentials["account"], "DUPLICATE_LADDER", "A matching AZverse ladder is already in flight. Do not retry.")
@@ -1888,7 +2094,15 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 "children": prepared,
             }
         )
-        if callable(request.get("on_progress")):
+        native_batch_count = None
+
+        if submission_mode == "batch":
+            child_reports, native_batch_count = _place_native_batches(
+                credentials, prepared, native,
+                on_progress=request.get("on_progress"),
+                requested_count=order_count,
+            )
+        elif callable(request.get("on_progress")):
             child_reports = _place_sequential(
                 credentials, prepared, native,
                 on_progress=request["on_progress"],
@@ -1923,7 +2137,11 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             submitted_order_count=accepted,
             requested_volume=_format_decimal(total_volume),
             submitted_volume=_format_decimal(accepted_volume),
-            batch_count=accepted + unknown_n + rejected,
+            batch_count=(
+                native_batch_count
+                if native_batch_count is not None
+                else accepted + unknown_n + rejected
+            ),
             verified=verified,
             partial=partial_n,
             status=status,
@@ -1945,7 +2163,7 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             "accepted_volume": _format_decimal(accepted_volume),
             "native_symbol": native,
             "exec_id": exec_id,
-            "execution": "sequential",
+            "execution": submission_mode,
             "max_entrusts_note": "maxEntrusts applies to TP/SL/plan orders, not LIMIT ladder children.",
         }
         if verified:

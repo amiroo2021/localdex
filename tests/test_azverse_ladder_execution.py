@@ -513,3 +513,217 @@ def test_journal_failure_blocks_submission(
     assert not result.success
     assert not workflow["submitted"]
     assert not az._LADDER_IN_FLIGHT
+
+
+@pytest.mark.parametrize("count", [2, 20, 21, 100, 200])
+def test_native_batch_transport(monkeypatch, clock, count):
+    import json
+
+    children = prepare(count=count)
+    calls = []
+    rows = []
+    frames = []
+
+    def submit(credentials, method, path, **kwargs):
+        assert method == "POST"
+        assert path == az.ORDER_CREATE_BATCH_PATH
+
+        chunk = json.loads(kwargs["body"]["list"])
+        assert 1 <= len(chunk) <= 20
+
+        calls.append(chunk)
+        response = []
+
+        for child in chunk:
+            oid = str(len(rows) + 1)
+
+            row = {
+                **child,
+                "orderId": oid,
+                "state": "NEW",
+            }
+
+            rows.append(row)
+
+            response.append({
+                "clientOrderId": child["clientOrderId"],
+                "orderId": oid,
+                "createState": "SUCCESS",
+            })
+
+        return {"createOrdersResponse": response[::-1]}
+
+    monkeypatch.setattr(az, "_signed_request", submit)
+    monkeypatch.setattr(
+        az, "_fetch_open_orders", lambda credentials: list(rows)
+    )
+    monkeypatch.setattr(
+        az, "_fetch_symbol_history", lambda *args: []
+    )
+    monkeypatch.setattr(
+        az, "_get_order_by_id", lambda *args: None
+    )
+
+    reports, batches = az._place_native_batches(
+        CREDENTIALS,
+        children,
+        "sol_usdt",
+        on_progress=frames.append,
+    )
+
+    assert batches == (count + 19) // 20
+    assert len(calls) == batches
+    assert len(reports) == count
+    assert all(r["status"] == "accepted" for r in reports)
+    assert len({r["order_id"] for r in reports}) == count
+    assert [c for chunk in calls for c in chunk] == children
+    assert frames[-1]["placed"] == count
+
+
+def test_native_batch_timeout_no_replay(monkeypatch, clock):
+    children = prepare(count=50)
+    submit = Mock(side_effect=TimeoutError("Synthetic timeout"))
+
+    monkeypatch.setattr(az, "_signed_request", submit)
+    monkeypatch.setattr(
+        az, "_fetch_open_orders", lambda *args: []
+    )
+    monkeypatch.setattr(
+        az, "_fetch_symbol_history", lambda *args: []
+    )
+
+    reports, batches = az._place_native_batches(
+        CREDENTIALS, children, "sol_usdt"
+    )
+
+    assert batches == 1
+    assert submit.call_count == 1
+    assert [r["status"] for r in reports] == (
+        ["unknown"] * 20 + ["unsubmitted"] * 30
+    )
+
+
+def test_native_batch_envelope_not_acceptance(monkeypatch, clock):
+    children = prepare(count=50)
+
+    submit = Mock(return_value=True)
+
+    monkeypatch.setattr(az, "_signed_request", submit)
+    monkeypatch.setattr(
+        az, "_fetch_open_orders", lambda *args: []
+    )
+    monkeypatch.setattr(
+        az, "_fetch_symbol_history", lambda *args: []
+    )
+
+    reports, batches = az._place_native_batches(
+        CREDENTIALS, children, "sol_usdt"
+    )
+
+    assert batches == 1
+    assert submit.call_count == 1
+    assert reports[0]["status"] == "unknown"
+    assert reports[-1]["status"] == "unsubmitted"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_native_batch_complete_workflow(
+    workflow, monkeypatch, tmp_path, failure
+):
+    import json
+
+    calls = []
+    rows = []
+    frames = []
+
+    def submit(credentials, method, path, **kwargs):
+        assert method == "POST"
+        assert path == az.ORDER_CREATE_BATCH_PATH
+
+        chunk = json.loads(kwargs["body"]["list"])
+        calls.append(chunk)
+
+        journals = list(
+            (tmp_path / "journals" / "azverse").glob("*.json")
+        )
+
+        assert len(journals) == 1
+
+        journal = json.loads(journals[0].read_text())
+        start = (len(calls) - 1) * 20
+
+        assert chunk == journal["children"][
+            start:start + len(chunk)
+        ]
+
+        if failure and len(calls) == 2:
+            raise TimeoutError("Synthetic batch timeout")
+
+        response = []
+
+        for child in chunk:
+            oid = str(len(rows) + 1)
+
+            rows.append({
+                **child,
+                "orderId": oid,
+                "state": "NEW",
+            })
+
+            response.append({
+                "clientOrderId": child["clientOrderId"],
+                "orderId": oid,
+                "createState": "SUCCESS",
+            })
+
+        return {"createOrdersResponse": response[::-1]}
+
+    monkeypatch.setattr(az, "_signed_request", submit)
+
+    monkeypatch.setattr(
+        az, "_fetch_open_orders", lambda *args: list(rows)
+    )
+
+    monkeypatch.setattr(
+        az, "_fetch_symbol_history", lambda *args: []
+    )
+
+    detail = Mock(return_value=None)
+
+    monkeypatch.setattr(az, "_get_order_by_id", detail)
+
+    request = ladder_request(count=50, volume="1000")
+
+    request.update(
+        submission_mode="batch",
+        on_progress=frames.append,
+    )
+
+    result = az._handle_ladder("test", request)
+    ladder = result.ladder
+
+    assert ladder is not None, result
+
+    if failure:
+        assert not result.success
+        assert ladder.accepted_child_count == 20
+        assert ladder.uncertain_child_count == 20
+        assert ladder.not_attempted_child_count == 10
+        assert ladder.batch_count == 2
+        assert len(calls) == 2
+        assert not ladder.verified
+    else:
+        assert result.success, result
+        assert ladder.verified
+        assert ladder.accepted_child_count == 50
+        assert ladder.batch_count == 3
+        assert len(calls) == 3
+        assert D(ladder.submitted_volume) == D("1000")
+
+    assert frames[-1]["placed"] == (
+        20 if failure else 50
+    )
+
+    detail.assert_not_called()
+
+    assert not az._LADDER_IN_FLIGHT
