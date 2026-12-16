@@ -41,6 +41,11 @@ def setup_batch(monkeypatch):
     signer = Mock(return_value="offline-signature")
     monkeypatch.setattr(N, "_sign_place_order", signer)
 
+    monkeypatch.setattr(N.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        N, "_fetch_open_orders", lambda *a, **k: []
+    )
+
     transport = Mock()
     monkeypatch.setattr(N, "_http_json", transport)
 
@@ -395,3 +400,66 @@ def test_failed_envelope_not_accepted(setup_batch):
         r["outcome"] == "unknown" for r in result
     )
     assert transport.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "scenario,expected",
+    [
+        ("exact", 2),
+        ("wrong_nonce", 0),
+        ("wrong_price", 0),
+        ("wrong_amount", 0),
+        ("duplicate", 0),
+        ("partial", 1),
+    ],
+)
+def test_native_batch_reconciliation(
+    monkeypatch, setup_batch, scenario, expected
+):
+    submit, transport, _, _ = setup_batch
+
+    transport.return_value = {
+        "status": "success",
+        "data": {"unexpected_format": True},
+    }
+
+    def fetch(*args, **kwargs):
+        payload = transport.call_args.kwargs["payload"]
+
+        orders = payload["place_orders"]["orders"]
+
+        rows = []
+
+        for i, item in enumerate(orders):
+            row = dict(item["order"])
+            row["digest"] = f"recovered-{i}"
+
+            if scenario == "wrong_nonce":
+                row["nonce"] = str(int(row["nonce"]) + 10000)
+
+            if scenario == "wrong_price":
+                row["priceX18"] = str(int(row["priceX18"]) + 1)
+
+            if scenario == "wrong_amount":
+                row["amount"] = str(int(row["amount"]) + 1)
+
+            rows.append(row)
+
+        if scenario == "duplicate":
+            rows += [dict(r) for r in rows]
+
+        if scenario == "partial":
+            rows = rows[:1]
+
+        return rows
+
+    monkeypatch.setattr(N, "_fetch_open_orders", fetch)
+
+    result = submit()
+
+    assert sum(r["ok"] for r in result) == expected
+    assert transport.call_count == 1
+
+    assert sum(
+        r["outcome"] == "unknown" for r in result
+    ) == 2 - expected

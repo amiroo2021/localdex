@@ -1891,6 +1891,7 @@ def _place_limit_batch(
         prepared.append((px, qty))
 
     sent = False
+    submitted_orders = []
 
     def build_and_send():
         nonlocal sent
@@ -1934,6 +1935,9 @@ def _place_limit_batch(
                 "signature": signature,
             })
 
+        submitted_orders.extend(
+            item["order"] for item in orders
+        )
         sent = True
         return _http_json(
             credentials,
@@ -1986,6 +1990,121 @@ def _place_limit_batch(
             )
         return reports
 
+    def reconcile(reports):
+        """Recover only exact submitted order identities."""
+        if not submitted_orders:
+            return reports
+
+        if not any(
+            r["outcome"] == "unknown" for r in reports
+        ):
+            return reports
+
+        for delay in (0.25, 0.75, 1.5):
+            time.sleep(delay)
+
+            try:
+                live = _fetch_open_orders(
+                    credentials,
+                    product_ids=[int(meta["product_id"])],
+                )
+            except Exception:
+                continue
+
+            candidates = {}
+
+            for row in live:
+                if not isinstance(row, Mapping):
+                    continue
+
+                order = row.get("order")
+                if not isinstance(order, Mapping):
+                    order = row
+
+                try:
+                    identity = (
+                        int(order["nonce"]),
+                        int(order["priceX18"]),
+                        int(order["amount"]),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+                digest = row.get("digest") or order.get("digest")
+
+                if not isinstance(digest, str) or not digest.strip():
+                    continue
+
+                candidates.setdefault(identity, []).append(
+                    digest.strip()
+                )
+
+            proposed = {}
+
+            for i, report in enumerate(reports):
+                if report["outcome"] != "unknown":
+                    continue
+
+                expected = submitted_orders[i]
+
+                identity = (
+                    int(expected["nonce"]),
+                    int(expected["priceX18"]),
+                    int(expected["amount"]),
+                )
+
+                matches = candidates.get(identity, [])
+
+                if len(matches) == 1:
+                    proposed[i] = matches[0]
+
+            existing = {
+                r["digest"] for r in reports
+                if r.get("ok") and r.get("digest")
+            }
+
+            for i, digest in proposed.items():
+                if digest in existing:
+                    continue
+
+                if list(proposed.values()).count(digest) != 1:
+                    continue
+
+                reports[i] = outcome(
+                    i, "accepted", digest=digest
+                )
+
+                existing.add(digest)
+
+            if not any(
+                r["outcome"] == "unknown" for r in reports
+            ):
+                break
+
+        return reports
+
+    def response_shape(value, depth=0):
+        """Describe structure without logging private values."""
+        if depth >= 3:
+            return type(value).__name__
+
+        if isinstance(value, Mapping):
+            return {
+                str(k)[:60]: response_shape(v, depth + 1)
+                for k, v in list(value.items())[:15]
+            }
+
+        if isinstance(value, list):
+            return {
+                "length": len(value),
+                "first_item": (
+                    response_shape(value[0], depth + 1)
+                    if value else None
+                ),
+            }
+
+        return type(value).__name__
+
     data = response.get("data") if isinstance(response, Mapping) else None
     rows = data.get("place_orders") if isinstance(data, Mapping) else None
 
@@ -2001,16 +2120,21 @@ def _place_limit_batch(
             response.get("error")
             if isinstance(response, Mapping) else None
         )
-        return [
+        detail = (
+            str(reason or "Incomplete native batch response")
+            + "; response shape: "
+            + str(response_shape(response))
+        )
+
+        reports = [
             outcome(
                 i, "unknown",
-                error=_redact(
-                    str(reason or "Incomplete native batch response"),
-                    credentials,
-                ),
+                error=_redact(detail, credentials)[:500],
             )
             for i in range(len(prepared))
         ]
+
+        return reconcile(reports)
 
     digests = [
         str(row.get("digest") or "").strip()
@@ -2035,7 +2159,7 @@ def _place_limit_batch(
                 error="Missing or ambiguous child acknowledgment",
             ))
 
-    return reports
+    return reconcile(reports)
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
