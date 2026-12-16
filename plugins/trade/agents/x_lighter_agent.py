@@ -8891,6 +8891,26 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             message="Missing account.",
         )
     try:
+        requested_chain = str(
+            request.get("chain") or ""
+        ).strip().upper()
+
+        if requested_chain:
+            credentials = _lookup_credentials(account)
+
+            configured_chain = str(
+                (credentials or {}).get("chain") or ""
+            ).strip().upper()
+
+            if not credentials or configured_chain != requested_chain:
+                return make_failure(
+                    operation=operation,
+                    exchange=name,
+                    account=account,
+                    code="ACCOUNT_CHAIN_MISMATCH",
+                    message="Requested chain does not match configured account.",
+                )
+
         if operation == "balance":
             return _balance(request)
         if operation == "positions_orders":

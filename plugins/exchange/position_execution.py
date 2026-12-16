@@ -76,11 +76,9 @@ def validate_group(snapshot, group):
     seen = set()
 
     for account, row in group.members:
-        if account.chain:
-            raise ValueError(
-                "Chain-specific position management "
-                "requires the account-level wizard."
-            )
+        aliases = [a for a in snapshot.accounts if a.alias.casefold() == account.alias.casefold()]
+        if len(aliases) != 1 or aliases[0] != account:
+            raise ValueError("Ambiguous account identity.")
 
         if account in seen:
             raise ValueError(
@@ -131,6 +129,7 @@ def build_protection_targets(exchange, group):
             ProtectionTarget(
                 exchange=exchange,
                 account=account.alias,
+                chain=account.chain,
                 account_label=account_name(account),
                 native_symbol=normalize_native_symbol(
                     field_value(row, "exchange_instrument"),

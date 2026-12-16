@@ -457,6 +457,7 @@ class ProtectionTarget:
     #: symbol internally accept either; venues that do not need the exact
     #: one they published.  ``None`` means "use native_symbol".
     write_symbol: Optional[str] = None
+    chain: str = ""
 
     @property
     def identity(self) -> str:

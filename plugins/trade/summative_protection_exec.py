@@ -157,7 +157,7 @@ def _decimal(value: Any) -> Optional[Decimal]:
         return None
 
 def read_positions(
-    desk: Any, exchange: str, account: str, *, timeout_s: float = 20.0
+    desk: Any, exchange: str, account: str, *, timeout_s: float = 20.0, chain: str = ""
 ) -> Tuple[List[ProtectionTarget], Optional[str]]:
     """Read the live positions of one account.
 
@@ -166,6 +166,8 @@ def read_positions(
     positions".
     """
     request = {"operation": "positions_orders", "exchange": exchange, "account": account}
+    if chain:
+        request["chain"] = chain
     try:
         # Serialized venues (MT5) must not have a read in flight while a
         # write for the same venue is running: the bridge answers a second
@@ -180,6 +182,11 @@ def read_positions(
         code = getattr(error, "code", None) if error is not None else None
         return [], f"position read failed: {message or code or 'unavailable'}"
 
+    data = getattr(response, "data", None) or {}
+    if isinstance(data, dict) and data.get("positions_partial"):
+        return [], "position read incomplete"
+    if getattr(response, "positions", None) is None:
+        return [], "position data unavailable"
     targets: List[ProtectionTarget] = []
     for position in list(getattr(response, "positions", None) or []):
         # The native symbol and the side MUST be derived exactly the way the
@@ -217,6 +224,7 @@ def read_positions(
             exchange=exchange,
             account=account,
             account_label=account,
+            chain=chain,
             native_symbol=native_symbol,
             write_symbol=write_symbol,
             side=side,
@@ -242,7 +250,8 @@ def index_by_identity(targets: Sequence[ProtectionTarget]) -> Dict[str, Protecti
 
 
 def fetch_ticks(
-    desk: Any, exchange: str, account: str, symbol: str
+    desk: Any, exchange: str, account: str, symbol: str,
+    *, chain: str = ""
 ) -> Optional[Decimal]:
     """Fetch the venue's tick size for one instrument.
 
@@ -257,6 +266,8 @@ def fetch_ticks(
         "account": account,
         "symbol": symbol,
     }
+    if chain:
+        request["chain"] = chain
     try:
         response = desk.execute(request)
     except Exception:  # noqa: BLE001
@@ -287,7 +298,8 @@ def fetch_ticks_for_plan(
         if lane in ticks:
             continue
         ticks[lane] = fetch_ticks(
-            desk, target.exchange, target.account, target.native_symbol
+            desk, target.exchange, target.account, target.native_symbol,
+            **({"chain": target.chain} if target.chain else {})
         )
     return ticks
 
@@ -332,6 +344,8 @@ def build_request(
         "symbol": target.symbol_for_write,
         "side": target.side,
     }
+    if target.chain:
+        request["chain"] = target.chain
     if is_removal(plan.operation):
         request["price"] = "0"
     else:
@@ -581,11 +595,22 @@ def run_protection_job(
         return result
 
     # --- 1. fresh read ----------------------------------------------------
+    account_chains = {}
+    for target in plan.targets:
+        key = (target.exchange, target.account)
+        if key in account_chains and account_chains[key] != target.chain:
+            result.errors.append("Ambiguous account chain; nothing written")
+            return result
+        account_chains[key] = target.chain
     accounts = plan.accounts()
     fresh: Dict[str, List[ProtectionTarget]] = {}
     read_errors: Dict[str, str] = {}
     for exchange, account, _label in accounts:
-        targets, error = read_positions(desk, exchange, account)
+        chain = account_chains[(exchange, account)]
+        targets, error = read_positions(
+            desk, exchange, account,
+            **({"chain": chain} if chain else {})
+        )
         if error:
             read_errors[f"{exchange}/{account}"] = error
             continue
@@ -1007,7 +1032,10 @@ def _verify_targets(
         # Each venue has its own tick size, so the expected price is the one
         # this target was actually written with.
         expected = None if removal else effective_price(plan, target)
-        after, error = read_positions(desk, target.exchange, target.account)
+        after, error = read_positions(
+            desk, target.exchange, target.account,
+            **({"chain": target.chain} if target.chain else {})
+        )
         done += 1
         if progress:
             progress({"phase": "verify", "done": done, "total": total,

@@ -147,3 +147,71 @@ def test_price_prompt():
 
     assert "Enter Set TP price:" in text
     assert state.screen == "position_price"
+
+
+def test_lighter_chain_position_menu(monkeypatch):
+    from plugins.exchange import wizard as module
+    from plugins.trade.agents import x_lighter_agent as agent
+
+    state = make_state()
+
+    accounts = [
+        Account("amiroo", "amiroo", "ARBITRUM"),
+        Account("bitget", "bitget", "ROBINHOOD"),
+        Account("robin", "robin", "ROBINHOOD"),
+    ]
+
+    template = state.selected_position.members[0][1]
+
+    group = PositionGroup(
+        "HYPE", "HYPE", "sell",
+        [(account, template) for account in accounts],
+    )
+
+    state.exchange = "lighter"
+    state.accounts = accounts
+    state.selected_position = group
+    state.snapshot = ExchangeSnapshot(
+        "lighter", accounts, [group], [], [], [],
+    )
+
+    monkeypatch.setattr(
+        module,
+        "get_futures_desk",
+        lambda: SimpleNamespace(
+            capabilities=lambda exchange: agent.capabilities()
+        ),
+    )
+
+    wizard = ExchangeWizard()
+
+    text, markup = wizard.position_detail(state, 0)
+
+    labels = [
+        button.text
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+
+    assert "Set TP" in labels
+    assert "Set SL" in labels
+    assert "Close Positions" in labels
+
+    # Ambiguous aliases must not expose write actions.
+
+    state.snapshot.accounts.append(
+        Account("amiroo", "amiroo", "ROBINHOOD")
+    )
+
+    text, markup = wizard.position_detail(state, 0)
+
+    labels = [
+        button.text
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+
+    assert "Ambiguous account identity" in text
+    assert "Set TP" not in labels
+    assert "Set SL" not in labels
+    assert "Close Positions" not in labels

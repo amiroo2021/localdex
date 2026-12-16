@@ -1759,6 +1759,12 @@ def test_lighter_multi_chain_cancellation(monkeypatch):
 
 def test_lighter_actual_cancellation_registration(monkeypatch):
     from plugins.trade.agents import x_lighter_agent as agent
+    monkeypatch.setattr(
+        agent,
+        "_lookup_credentials",
+        lambda account: {"chain": "ROBINHOOD"},
+    )
+    from plugins.trade.agents import x_lighter_agent as agent
 
     capabilities = agent.capabilities()
 

@@ -384,8 +384,14 @@ class ExchangeWizard:
                     state.exchange
                 )
             )
+        except ValueError as exc:
+            capabilities = set()
+            unavailable_reason = str(exc)
         except Exception:
             capabilities = set()
+            unavailable_reason = "Position management validation unavailable."
+        else:
+            unavailable_reason = ""
 
         protection_buttons = []
 
@@ -418,12 +424,29 @@ class ExchangeWizard:
             )
         ])
 
-        return (
-            render_position_detail(
-                state.snapshot, group
-            ),
-            InlineKeyboardMarkup(rows),
+        detail = render_position_detail(
+            state.snapshot, group
         )
+
+        if unavailable_reason:
+            detail += "\\n\\n⚠️ " + unavailable_reason
+        else:
+            unavailable = [
+                label for operation, label in (
+                    ("set_tp", "Set TP"),
+                    ("set_sl", "Set SL"),
+                    ("close_position", "Close Positions"),
+                )
+                if operation not in capabilities
+            ]
+
+            if unavailable:
+                detail += (
+                    "\\n\\nUnavailable on this exchange: "
+                    + ", ".join(unavailable)
+                )
+
+        return detail, InlineKeyboardMarkup(rows)
 
     def position_confirm_screen(self, state):
         group = state.selected_position
