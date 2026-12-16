@@ -753,11 +753,18 @@ class TradeWizard:
                 state="select_exchange",
             )
 
-        rows: List[List[Dict[str, str]]] = []
-        for ex in exchanges:
-            rows.append([_button_row(ex, f"exchange:{ex}")])
-        rows.append([_button_row(*BUTTON_SUMMATIVE_REPORT)])
-        rows.append([_button_row(*BUTTON_EXIT)])
+        ordered = sorted(exchanges, key=str.casefold)
+        rows: List[List[Dict[str, str]]] = [
+            [
+                _button_row(ex, f"exchange:{ex}")
+                for ex in ordered[i:i + 3]
+            ]
+            for i in range(0, len(ordered), 3)
+        ]
+        rows.append([
+            _button_row(*BUTTON_SUMMATIVE_REPORT),
+            _button_row(*BUTTON_EXIT),
+        ])
         return Screen(
             text=(
                 "Trade\n\n"
