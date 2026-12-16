@@ -47,6 +47,8 @@ from plugins.backtest.telegram_router import BacktestTelegram
 
 BACKTEST = BacktestTelegram()
 
+from plugins.exchange.wizard import EXCHANGE
+
 ACTIVE_WIZARDS = {}
 
 RESTART_EXIT_CODE = 75
@@ -148,6 +150,7 @@ def telegram_commands():
         BotCommand("trade", "Perpetual trading"),
         BotCommand("tradespot", "Spot trading"),
         BotCommand("backtest", "GoldenFib historical backtest"),
+        BotCommand("exchange", "Exchange account management"),
         BotCommand("restart", "Restart trading service"),
     ]
 
@@ -291,6 +294,7 @@ def activate_wizard(message, mode):
     perpetual_wizard._WIZARD.reset(key)
     spot_wizard._WIZARD.reset(key)
     BACKTEST.reset(key)
+    EXCHANGE.reset(key)
     ACTIVE_WIZARDS[key] = mode
     return key
 
@@ -333,6 +337,14 @@ async def backtest(update, context):
     await BACKTEST.open(update, context, key)
 
 
+async def exchange(update, context):
+    if not authorized(update):
+        return
+
+    key = activate_wizard(update.message, "exchange")
+    await EXCHANGE.open(update, context, key)
+
+
 async def callback(update, context):
     query = update.callback_query
 
@@ -364,6 +376,8 @@ async def callback(update, context):
         await handle_trade_callback(adapter, query, query.data)
     elif mode == "backtest":
         await BACKTEST.callback(update, context, key)
+    elif mode == "exchange":
+        await EXCHANGE.callback(update, context, key)
 
 
 async def text(update, context):
@@ -380,6 +394,8 @@ async def text(update, context):
         await handle_trade_text(adapter, update.message)
     elif mode == "backtest":
         await BACKTEST.text(update, context, key)
+    elif mode == "exchange":
+        await EXCHANGE.text(update, context, key)
 
 
 
@@ -421,9 +437,12 @@ def main():
     app.add_handler(
         CommandHandler("backtest", tracked_operation(backtest))
     )
+    app.add_handler(
+        CommandHandler("exchange", tracked_operation(exchange))
+    )
     app.add_handler(CommandHandler("restart", restart))
     app.add_handler(
-        CallbackQueryHandler(tracked_operation(callback), pattern=r"^(trade|tradespot|backtest):")
+        CallbackQueryHandler(tracked_operation(callback), pattern=r"^(trade|tradespot|backtest|exchange):")
     )
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, tracked_operation(text))

@@ -1,0 +1,770 @@
+from decimal import Decimal
+from types import SimpleNamespace
+
+from plugins.exchange.service import (
+    discover_accounts,
+    discover_exchanges,
+    collect_balances,
+    render_balances,
+)
+
+
+class Desk:
+    def __init__(self):
+        self.requests = []
+
+    def list_exchanges(self):
+        return ["rise", "bulk", "arcus"]
+
+    def list_accounts(self, exchange):
+        assert exchange == "bulk"
+        return [
+            "phantom",
+            "amiroo",
+            "bullet",
+            "amiroo",
+            {"account": "fibo", "chain": "test"},
+        ]
+
+    def execute(self, request):
+        self.requests.append(request)
+
+        account = request["account"]
+
+        if account == "phantom":
+            return SimpleNamespace(
+                success=False,
+                balance=None,
+            )
+
+        value, unit = {
+            "amiroo": ("100", "USDC"),
+            "bullet": ("200", "USDC"),
+            "fibo": ("50", "USDT"),
+        }[account]
+
+        return SimpleNamespace(
+            success=True,
+            balance=SimpleNamespace(
+                value=value,
+                unit=unit,
+            ),
+        )
+
+
+def test_discovery():
+    desk = Desk()
+
+    assert discover_exchanges(desk) == [
+        "arcus", "bulk", "rise"
+    ]
+
+    accounts = discover_accounts(desk, "bulk")
+
+    assert [a.alias for a in accounts] == [
+        "amiroo", "bullet", "fibo", "phantom"
+    ]
+
+
+def test_balance_aggregation():
+    desk = Desk()
+    accounts = discover_accounts(desk, "bulk")
+
+    totals, rows, failures = collect_balances(
+        desk, "bulk", accounts
+    )
+
+    assert totals == {
+        "USDC": Decimal("300"),
+        "USDT": Decimal("50"),
+    }
+
+    assert len(rows) == 3
+    assert [a.alias for a in failures] == ["phantom"]
+
+    assert len(desk.requests) == 4
+
+    assert all(
+        r["exchange"] == "bulk"
+        and r["operation"] == "balance"
+        for r in desk.requests
+    )
+
+    assert desk.requests[2]["chain"] == "test"
+
+    result = render_balances(
+        "bulk", accounts, totals, rows, failures
+    )
+
+    assert "3/4" in result
+    assert "300.00 USDC" in result
+    assert "50.00 USDT" in result
+    assert "Partial" in result
+
+
+from plugins.trade.canonical import (
+    CanonicalPosition,
+    CanonicalOrderGroup,
+    CanonicalResponse,
+)
+
+from plugins.exchange.service import (
+    Account,
+    collect_positions_orders,
+    render_positions_orders,
+)
+
+
+class PositionDesk:
+    def execute(self, request):
+        alias = request["account"]
+
+        assert request["exchange"] == "bulk"
+        assert request["operation"] == "positions_orders"
+
+        if alias == "phantom":
+            return CanonicalResponse(
+                success=False,
+                operation="positions_orders",
+                exchange="bulk",
+                account=alias,
+            )
+
+        first = alias == "amiroo"
+
+        return CanonicalResponse(
+            success=True,
+            operation="positions_orders",
+            exchange="bulk",
+            account=alias,
+            positions=[
+                CanonicalPosition(
+                    symbol="BTC",
+                    side="long",
+                    size="1" if first else "2",
+                    entry_price="60000" if first else "63000",
+                    pnl="10",
+                ),
+            ],
+            order_groups=[
+                CanonicalOrderGroup(
+                    symbol="HYPE",
+                    side="sell",
+                    order_count=112 if first else 75,
+                    total_size="1000" if first else "1295.96",
+                    vwap="65" if first else "68",
+                    min_price="64.5" if first else "67",
+                    max_price="66" if first else "68.4",
+                ),
+                CanonicalOrderGroup(
+                    symbol="HYPE",
+                    side="buy",
+                    order_count=1,
+                    total_size="10",
+                    vwap="60",
+                    min_price="60",
+                    max_price="60",
+                ),
+            ],
+        )
+
+
+def test_positions_orders_aggregation():
+    accounts = [
+        Account("amiroo", "amiroo"),
+        Account("dramiroo", "dramiroo"),
+        Account("phantom", "phantom"),
+    ]
+
+    snapshot = collect_positions_orders(
+        PositionDesk(), "bulk", accounts
+    )
+
+    assert len(snapshot.positions) == 1
+
+    assert snapshot.positions[0].statistics == (
+        Decimal("3"), Decimal("62000")
+    )
+
+    assert len(snapshot.orders) == 2
+
+    sell = next(
+        g for g in snapshot.orders if g.side == "sell"
+    )
+
+    assert sell.count == 187
+    assert len(sell.accounts) == 2
+    assert sell.statistics[0] == Decimal("2295.96")
+    assert sell.price_range == (
+        Decimal("64.5"), Decimal("68.4")
+    )
+
+    assert snapshot.position_failures == [accounts[2]]
+    assert snapshot.order_failures == [accounts[2]]
+
+    text = render_positions_orders(snapshot)
+
+    assert "187 orders in 2/3 accounts" in text
+    assert "Positions incomplete" in text
+    assert "Orders incomplete" in text
+
+
+from plugins.exchange.service import (
+    render_cancel_confirmation,
+    cancellation_fingerprint,
+)
+
+
+def test_cancellation_confirmation():
+    accounts = [
+        Account("amiroo", "amiroo"),
+        Account("dramiroo", "dramiroo"),
+        Account("phantom", "phantom"),
+    ]
+
+    snapshot = collect_positions_orders(
+        PositionDesk(), "bulk", accounts
+    )
+
+    group = next(
+        g for g in snapshot.orders if g.side == "sell"
+    )
+
+    text = render_cancel_confirmation(snapshot, group)
+
+    assert "Confirm Cancellation" in text
+    assert "Exchange: bulk" in text
+    assert "Account: amiroo, dramiroo" in text
+    assert "Orders: 187" in text
+    assert "Total size: 2,295.96" in text
+    assert "Range: 64.5-68.4" in text
+    assert "phantom" not in text
+
+    original = cancellation_fingerprint(group)
+
+    from dataclasses import replace
+
+    account, row = group.members[0]
+
+    group.members[0] = (
+        account,
+        replace(row, order_count=row.order_count + 1),
+    )
+
+    assert cancellation_fingerprint(group) != original
+
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+from plugins.exchange.service import (
+    cancellation_scope_safe,
+    execute_group_cancellation,
+)
+
+
+class CancellationDesk(PositionDesk):
+    def __init__(self):
+        self.writes = []
+        self.changed = False
+        self.fail_write = False
+
+    def list_accounts(self, exchange):
+        return ["amiroo", "dramiroo"]
+
+    def capabilities(self, exchange):
+        return ["positions_orders", "cancel_order_group"]
+
+    def execute(self, request):
+        if request["operation"] == "cancel_order_group":
+            self.writes.append(dict(request))
+
+            count = (
+                112 if request["account"] == "amiroo"
+                else 75
+            )
+
+            return SimpleNamespace(
+                success=not self.fail_write,
+                cancel_group=SimpleNamespace(
+                    requested_cancel_count=count,
+                    targeted_order_count=count,
+                    cancelled_order_count=(
+                        0 if self.fail_write else count
+                    ),
+                    remaining_target_count=(
+                        count if self.fail_write else 0
+                    ),
+                    verified=not self.fail_write,
+                ),
+            )
+
+        response = super().execute(request)
+
+        groups = [
+            replace(row, display_type="LIMIT")
+            for row in response.order_groups
+        ]
+
+        if self.changed:
+            groups[0] = replace(
+                groups[0],
+                order_count=groups[0].order_count + 1,
+            )
+
+        return replace(response, order_groups=groups)
+
+
+def cancellation_fixture():
+    desk = CancellationDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = next(
+        g for g in snapshot.orders if g.side == "sell"
+    )
+
+    return desk, accounts, snapshot, group
+
+
+def test_multi_account_cancellation():
+    desk, accounts, snapshot, group = cancellation_fixture()
+
+    assert cancellation_scope_safe(snapshot, group)
+
+    text = execute_group_cancellation(
+        desk, "bulk", accounts, group,
+        cancellation_fingerprint(group),
+    )
+
+    assert len(desk.writes) == 2
+
+    assert [r["account"] for r in desk.writes] == [
+        "amiroo", "dramiroo"
+    ]
+
+    assert all(
+        r["symbol"] == "HYPE"
+        and r["side"] == "sell"
+        and r["dry_run"] is False
+        for r in desk.writes
+    )
+
+    assert "Verified cancelled orders: 187/187" in text
+
+
+def test_changed_group_blocks_cancellation():
+    desk, accounts, snapshot, group = cancellation_fixture()
+
+    fingerprint = cancellation_fingerprint(group)
+    desk.changed = True
+
+    text = execute_group_cancellation(
+        desk, "bulk", accounts, group, fingerprint
+    )
+
+    assert not desk.writes
+    assert "Orders changed" in text
+
+
+def test_ambiguous_group_blocks_cancellation():
+    desk, accounts, snapshot, group = cancellation_fixture()
+
+    snapshot.orders.append(
+        replace(group, display_type="STOP")
+    )
+
+    assert not cancellation_scope_safe(snapshot, group)
+
+
+def test_failed_account_stops_remaining_execution():
+    desk, accounts, snapshot, group = cancellation_fixture()
+
+    desk.fail_write = True
+
+    text = execute_group_cancellation(
+        desk, "bulk", accounts, group,
+        cancellation_fingerprint(group),
+    )
+
+    assert len(desk.writes) == 1
+    assert "Verified cancelled orders: 0/187" in text
+    assert "Execution stopped" in text
+
+
+from plugins.exchange.service import (
+    position_group_label,
+    position_fingerprint,
+    render_position_detail,
+)
+
+
+def test_position_management_detail():
+    accounts = [
+        Account("amiroo", "amiroo"),
+        Account("dramiroo", "dramiroo"),
+    ]
+
+    snapshot = collect_positions_orders(
+        PositionDesk(), "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    assert position_group_label(group, 2) == (
+        "🟢 BTC LONG — 2/2 accounts"
+    )
+
+    text = render_position_detail(snapshot, group)
+
+    assert "Account: amiroo, dramiroo" in text
+    assert "Total size: 3" in text
+    assert "Average entry: 62000" in text
+    assert "Accounts: 2/2" in text
+
+    original = position_fingerprint(group)
+
+    account, row = group.members[0]
+
+    group.members[0] = (
+        account,
+        replace(row, size="2"),
+    )
+
+    assert position_fingerprint(group) != original
+
+
+from plugins.exchange.position_execution import (
+    parse_position_price,
+    build_protection_targets,
+    execute_position_operation,
+)
+
+
+def test_position_price_validation():
+    import pytest
+
+    assert parse_position_price("66.73") == Decimal("66.73")
+
+    for invalid in (
+        "", "0", "-1", "NaN", "Infinity", "abc"
+    ):
+        with pytest.raises(ValueError):
+            parse_position_price(invalid)
+
+
+def test_protection_target_identity():
+    accounts = [
+        Account("amiroo", "amiroo"),
+        Account("dramiroo", "dramiroo"),
+    ]
+
+    snapshot = collect_positions_orders(
+        PositionDesk(), "bulk", accounts
+    )
+
+    targets = build_protection_targets(
+        "bulk", snapshot.positions[0]
+    )
+
+    assert len(targets) == 2
+
+    assert {t.account for t in targets} == {
+        "amiroo", "dramiroo"
+    }
+
+    assert all(t.exchange == "bulk" for t in targets)
+
+    assert sum(t.size for t in targets) == Decimal("3")
+
+    assert targets[0].identity != targets[1].identity
+
+
+class CloseDesk(CancellationDesk):
+    def __init__(self):
+        super().__init__()
+        self.closed = set()
+
+    def capabilities(self, exchange):
+        return [
+            "positions_orders",
+            "close_position",
+            "set_tp",
+            "set_sl",
+        ]
+
+    def execute(self, request):
+        if request["operation"] == "close_position":
+            self.writes.append(dict(request))
+            self.closed.add(request["account"])
+
+            return SimpleNamespace(success=True)
+
+        response = super().execute(request)
+
+        if request["account"] in self.closed:
+            response = replace(response, positions=[])
+
+        return response
+
+
+def test_multi_account_full_close():
+    desk = CloseDesk()
+
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    text = execute_position_operation(
+        desk,
+        "bulk",
+        accounts,
+        group,
+        position_fingerprint(group),
+        "close_position",
+    )
+
+    assert len(desk.writes) == 2
+
+    assert all(
+        request["operation"] == "close_position"
+        and request["symbol"] == "BTC"
+        and request["side"] == "buy"
+        and request["dry_run"] is False
+        and "size" not in request
+        for request in desk.writes
+    )
+
+    assert "Verified closed accounts: 2/2" in text
+
+
+import pytest
+
+from plugins.exchange.position_execution import (
+    prepare_protection_plan,
+)
+
+from plugins.trade.summative_protection_exec import (
+    build_request,
+)
+
+
+from plugins.trade.canonical import CanonicalPositionActionResult
+
+
+class ProtectionDesk(CloseDesk):
+    def __init__(self):
+        super().__init__()
+        self.protection = {}
+        self.tick = Decimal("0.1")
+
+    def execute(self, request):
+        operation = request["operation"]
+        account = request["account"]
+
+        if operation == "resolve_instrument":
+            return SimpleNamespace(
+                success=True,
+                instrument=SimpleNamespace(
+                    price_increment=str(self.tick)
+                ),
+            )
+
+        if operation in {"set_tp", "set_sl"}:
+            self.writes.append(dict(request))
+
+            self.protection.setdefault(
+                account, {}
+            )[operation] = request["price"]
+
+            return SimpleNamespace(
+                success=True,
+                data={},
+                error=None,
+                position_action=CanonicalPositionActionResult(
+                    operation=operation,
+                    symbol=request["symbol"],
+                    verified=True,
+                    price=str(request["price"]),
+                    removed=False,
+                    status="success",
+                    current_side="long",
+                    message="Simulated protection verified",
+                ),
+            )
+
+        response = super().execute(request)
+
+        if (
+            operation == "positions_orders"
+            and response.success
+        ):
+            positions = []
+
+            for row in response.positions:
+                changes = self.protection.get(
+                    account, {}
+                )
+
+                positions.append(
+                    replace(
+                        row,
+                        mark="62000",
+                        tp=changes.get(
+                            "set_tp", row.tp
+                        ),
+                        sl=changes.get(
+                            "set_sl", row.sl
+                        ),
+                    )
+                )
+
+            return replace(
+                response,
+                positions=positions,
+            )
+
+        return response
+
+
+@pytest.mark.parametrize(
+    "operation,price",
+    [
+        ("set_tp", "70000"),
+        ("set_sl", "50000"),
+    ],
+)
+def test_exchange_protection_request_contract(
+    operation, price
+):
+    desk = ProtectionDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    plan = prepare_protection_plan(
+        desk,
+        "bulk",
+        group,
+        operation,
+        price,
+    )
+
+    assert len(plan.targets) == 2
+
+    requests = [
+        build_request(plan, target)
+        for target in plan.targets
+    ]
+
+    assert {r["account"] for r in requests} == {
+        a.alias for a in group.accounts
+    }
+
+    assert all(
+        r["operation"] == operation
+        and Decimal(r["price"]) == Decimal(price)
+        and r["exchange"] == "bulk"
+        for r in requests
+    )
+
+    assert not desk.writes
+
+
+@pytest.mark.parametrize(
+    "operation,price",
+    [
+        ("set_tp", "70000"),
+        ("set_sl", "50000"),
+    ],
+)
+def test_exchange_protection_execution(
+    operation, price
+):
+    desk = ProtectionDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    result = execute_position_operation(
+        desk,
+        "bulk",
+        accounts,
+        group,
+        position_fingerprint(group),
+        operation,
+        Decimal(price),
+    )
+
+    assert len(desk.writes) == 2, result
+
+    assert all(
+        r["operation"] == operation
+        and Decimal(r["price"]) == Decimal(price)
+        for r in desk.writes
+    )
+
+    assert "Confirmed positions: 2/2" in result, result
+
+
+def test_exchange_rejects_incompatible_tick():
+    desk = ProtectionDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    result = execute_position_operation(
+        desk,
+        "bulk",
+        accounts,
+        group,
+        position_fingerprint(group),
+        "set_tp",
+        Decimal("70000.05"),
+    )
+
+    assert not desk.writes
+    assert "multiple of" in result
+
+
+def test_exchange_rejects_wrong_tp_direction():
+    desk = ProtectionDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    result = execute_position_operation(
+        desk,
+        "bulk",
+        accounts,
+        group,
+        position_fingerprint(group),
+        "set_tp",
+        Decimal("50000"),
+    )
+
+    assert not desk.writes
+    assert "rejected" in result

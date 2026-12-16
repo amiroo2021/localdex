@@ -8,7 +8,8 @@ EXPECTED = [
     ("trade", "Perpetual trading"),
     ("tradespot", "Spot trading"),
     ("backtest", "GoldenFib historical backtest"),
-    ("restart", "Restart trading service"),
+    ("exchange", "Exchange account management"),
+        ("restart", "Restart trading service"),
 ]
 
 
