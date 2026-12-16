@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+import time
 from typing import Callable, List, Optional, Sequence
 
 from ..engine.config import EngineConfig, OhlcResolveMode, Side
 from ..engine.engine import EngineResult, GoldenFiboEngine
 from ..engine.events import DomainEvent, MarketEvent
-from ..feeders.historical_ohlc import apply_ohlc_to_engine, collect_ohlc_events, count_ambiguous
+from ..feeders.historical_ohlc import HistoricalOhlcFeeder, apply_ohlc_to_engine, collect_ohlc_events, count_ambiguous
 from ..marketdata.timeframes import interval_ms, require_aligned, validate_interval
 from .event_log import EventLog
 
@@ -38,17 +39,89 @@ def run_ohlc_on_engine(
     progress_every: int = 0,
     on_progress: Optional[ProgressCb] = None,
     max_events: int | None = None,
+    replay_progress: Optional[ProgressCb] = None,
+    check_cancel: Optional[Callable[[], None]] = None,
 ) -> HistRunResult:
     """Apply OHLC-derived MarketEvents to an existing engine (no new engine object)."""
     cfg = engine.config
-    events = collect_ohlc_events(candles, cfg, mode=mode, max_events=max_events)
+    def checkpoint():
+        if check_cancel is not None:
+            check_cancel()
+
+    def report(phase, done, total, started):
+        checkpoint()
+        if replay_progress is not None:
+            elapsed = max(time.monotonic() - started, 0.000001)
+            rate = done / elapsed
+            replay_progress({
+                "phase": phase,
+                "done": done,
+                "total": total,
+                "pct": 100.0 * done / max(1, total),
+                "rate": rate,
+                "eta_seconds": (
+                    (total - done) / rate if rate else None
+                ),
+                "phase_elapsed": elapsed,
+            })
+        checkpoint()
+
+    checkpoint()
+
+    if replay_progress is None and check_cancel is None:
+        events = collect_ohlc_events(
+            candles, cfg, mode=mode, max_events=max_events
+        )
+    else:
+        feeder = HistoricalOhlcFeeder(candles, cfg, mode=mode)
+        shadow = GoldenFiboEngine(cfg)
+        events = []
+        started = time.monotonic()
+        last_report = started
+        candle_total = len(candles)
+
+        report("candles", 0, candle_total, started)
+
+        for index, candle in enumerate(feeder.candles, 1):
+            checkpoint()
+
+            for event in feeder._events_for_candle(candle, shadow):
+                events.append(event)
+                if max_events is not None and len(events) > max_events:
+                    raise RuntimeError(
+                        f"historical replay exceeded max_events={max_events}"
+                    )
+
+            if index % 256 == 0 or index == candle_total:
+                now = time.monotonic()
+                if now - last_report >= 0.5 or index == candle_total:
+                    report("candles", index, candle_total, started)
+                    last_report = now
+
+        del shadow, feeder
+
     domain: List[DomainEvent] = []
     total = len(events)
+    started = time.monotonic()
+    last_report = started
+    report("events", 0, total, started)
+
     for i, ev in enumerate(events):
+        checkpoint()
         result: EngineResult = engine.on_event(ev)
         domain.extend(result.events)
-        if event_log is not None:
+
+        # Preserve incremental visibility for legacy callbacks.
+        if event_log is not None and on_progress is not None:
             event_log.extend(result.events)
+
+        if replay_progress is not None:
+            if (i + 1) % 256 == 0 or i + 1 == total:
+                now = time.monotonic()
+                if now - last_report >= 0.5 or i + 1 == total:
+                    report("events", i + 1, total, started)
+                    last_report = now
+
         if on_progress and progress_every and (i + 1) % progress_every == 0:
             on_progress(
                 {
@@ -58,6 +131,11 @@ def run_ohlc_on_engine(
                     "pct": 100.0 * (i + 1) / max(1, total),
                 }
             )
+    # The complete domain history is already retained above.
+    # Batch retention avoids repeatedly copying a full event log.
+    checkpoint()
+    if event_log is not None and on_progress is None:
+        event_log.extend(domain)
     if on_progress and total:
         on_progress(
             {

@@ -51,6 +51,9 @@ def format_elapsed(seconds):
     return f"{seconds}s"
 
 
+from .replay_display import replay_display, telegram_bar
+
+
 def progress_text(request, snapshot):
     provider = request.provider.upper()
 
@@ -80,6 +83,17 @@ def progress_text(request, snapshot):
     elif snapshot.status == "CANCELLED":
         stage = "Backtest cancelled"
 
+    replay = replay_display(snapshot)
+    details = []
+
+    if replay is not None:
+        stage, pct, lines = replay
+
+        if pct is not None:
+            details.extend(["", telegram_bar(pct)])
+
+        details.extend(lines)
+
     return "\n".join([
         "📊 GoldenFib Backtest",
         "",
@@ -88,6 +102,7 @@ def progress_text(request, snapshot):
         f"Percentage: {request.percentage}",
         "",
         f"Status: {stage}",
+        *details,
         f"Elapsed: {format_elapsed(snapshot.elapsed_seconds)}",
     ])
 

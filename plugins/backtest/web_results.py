@@ -112,35 +112,56 @@ def _status_label(snapshot):
     )
 
 
+from .replay_display import replay_display
+
+
 def progress_content(snapshot, csrf):
     job_id = validate_job_id(snapshot.job_id)
+
+    replay = replay_display(snapshot)
+    stage = replay[0] if replay else _status_label(snapshot)
 
     parts = [
         '<h2>GoldenFib Backtest</h2>',
         '<section class="card">',
-        '<h3>' + esc(_status_label(snapshot)) + '</h3>',
+        '<h3>' + esc(stage) + '</h3>',
         '<p>Status: ' + esc(snapshot.status) + '</p>',
         '<p>Elapsed: '
         + esc(elapsed_text(snapshot.elapsed_seconds))
         + '</p>',
     ]
 
-    # Only display actual, recognized progress counters.
-    # Do not invent percentages.
-    for key, label in (
-        ("completed", "Completed"),
-        ("total", "Total"),
-        ("candles", "Candles"),
-        ("pages", "Pages"),
-        ("requests", "Requests"),
-    ):
-        value = snapshot.progress.get(key)
+    if replay is not None:
+        _, pct, lines = replay
 
-        if type(value) is int and value >= 0:
+        if pct is not None:
             parts.append(
-                '<p>' + label + ': '
-                + esc(value) + '</p>'
+                '<progress max="100" value="'
+                + esc(f"{pct:.3f}")
+                + '"></progress> '
+                + esc(f"{pct:.1f}%")
             )
+
+        for line in lines:
+            parts.append('<p>' + esc(line) + '</p>')
+
+    else:
+        # Only display actual, recognized progress counters.
+        # Do not invent percentages.
+        for key, label in (
+            ("completed", "Completed"),
+            ("total", "Total"),
+            ("candles", "Candles"),
+            ("pages", "Pages"),
+            ("requests", "Requests"),
+        ):
+            value = snapshot.progress.get(key)
+
+            if type(value) is int and value >= 0:
+                parts.append(
+                    '<p>' + label + ': '
+                    + esc(value) + '</p>'
+                )
 
     if snapshot.status in {"QUEUED", "RUNNING"}:
         parts.extend([

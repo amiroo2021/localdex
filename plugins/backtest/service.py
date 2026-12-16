@@ -93,6 +93,8 @@ def run_backtest(
     mode=None,
     max_candles: int | None = None,
     max_events: int | None = None,
+    replay_progress=None,
+    check_cancel=None,
 ):
     """Run the original finite historical replay engine."""
     from .GoldenFib.goldenfibo.backtest import (
@@ -114,4 +116,6 @@ def run_backtest(
         mode=mode,
         max_candles=max_candles,
         max_events=max_events,
+        replay_progress=replay_progress,
+        check_cancel=check_cancel,
     )

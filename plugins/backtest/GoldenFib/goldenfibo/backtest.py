@@ -66,6 +66,8 @@ def run_finite_backtest(
     mode: OhlcResolveMode = OhlcResolveMode.LEGACY,
     max_candles: int | None = None,
     max_events: int | None = None,
+    replay_progress=None,
+    check_cancel=None,
 ) -> FiniteBacktestResult:
     """Run the canonical historical OHLC→engine path and return a finite result."""
     candle_limit = int(os.environ.get("GOLDENFIBO_BACKTEST_MAX_CANDLES", "1000000")) if max_candles is None else int(max_candles)
@@ -78,9 +80,25 @@ def run_finite_backtest(
         cfg = EngineConfig(side=Side(side), percentage=Decimal(str(percentage)), symbol=symbol.upper())
         engine = GoldenFiboEngine(cfg)
         event_log = EventLog()
-        hist = run_ohlc_on_engine(engine, klines, mode=mode, event_log=event_log, max_events=event_limit)
+        hist = run_ohlc_on_engine(
+            engine, klines, mode=mode,
+            event_log=event_log,
+            max_events=event_limit,
+            replay_progress=replay_progress,
+            check_cancel=check_cancel,
+        )
+
+        if check_cancel is not None:
+            check_cancel()
+
+        if replay_progress is not None:
+            replay_progress({"phase": "metrics"})
         bars = _bars_from_klines(hist.klines)
+        if check_cancel is not None:
+            check_cancel()
         chart_candles = bars_to_chart_candles(hist.klines)
+        if check_cancel is not None:
+            check_cancel()
         ladder_vwap, step_vwap, ladder_poc, step_poc, ladder_val, ladder_vah = metrics_for_legs(
             bars,
             ladder_start_ts_ms=engine.state.legs[0].ts_ms if engine.state.legs else None,
@@ -99,6 +117,8 @@ def run_finite_backtest(
             handoff_status="finite_backtest",
             detail="canonical finite backtest",
         )
+        if check_cancel is not None:
+            check_cancel()
         state_payload = schemas.build_state_payload(
             mode="BACKTEST", symbol=symbol.upper(), timeframe=timeframe, side=cfg.side.value,
             percentage=str(cfg.percentage), price=str(hist.klines[-1][4]) if hist.klines else None,
@@ -108,6 +128,8 @@ def run_finite_backtest(
         )
         for key, source in (("step_vwap", "active_step_vwap"), ("step_poc", "active_step_poc"), ("ladder_vwap", "ladder_vwap"), ("ladder_poc", "ladder_poc"), ("ladder_val", "ladder_val"), ("ladder_vah", "ladder_vah")):
             state_payload[key] = state_payload.get(source)
+        if check_cancel is not None:
+            check_cancel()
         return FiniteBacktestResult(
             engine=engine, klines=list(hist.klines), bars=bars, chart_candles=chart_candles,
             recent_domain=list(hist.domain[-80:]), event_log=event_log,

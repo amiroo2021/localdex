@@ -358,6 +358,9 @@ def _execute(
     for side in sides:
         emit("replay", side=side)
 
+        def replay_progress(payload):
+            emit("replay", side=side, **payload)
+
         replay = service.run_backtest(
             rows,
             side=side,
@@ -366,6 +369,8 @@ def _execute(
             timeframe="1m",
             max_candles=candle_budget(request),
             max_events=event_budget(request),
+            replay_progress=replay_progress,
+            check_cancel=lambda: _check_cancel(cancelled),
         )
 
         _check_cancel(cancelled)
