@@ -542,7 +542,10 @@ def _request_weight(payload: Mapping[str, Any], classification: str) -> int:
         for key in payload:
             action = str(key)
             break
-        if action in ("place_order", "place_orders"):
+        if action == "place_orders":
+            orders = payload["place_orders"]["orders"]
+            return max(1, len(orders)) * nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+        if action == "place_order":
             return nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
         if action in ("cancel_orders", "cancel_product_orders"):
             digests = 0
@@ -1856,6 +1859,180 @@ def _place_limit_child(
     }
 
 
+
+_NADO_NATIVE_BATCH_SIZE = 2
+
+
+def _place_limit_batch(
+    credentials, *, private_key, contracts, meta, side, children
+):
+    """Submit one bounded native batch, without retrying writes."""
+    prepared = []
+    for price, size in children:
+        px = _quantize_price_x18(
+            price, int(meta["price_increment_x18"])
+        )
+        qty = _quantize_size_x18(
+            size, int(meta["size_increment"]), rounding=ROUND_DOWN
+        )
+        if (
+            px <= 0 or qty <= 0
+            or (px * qty) // X18_INT < int(meta["min_size"])
+        ):
+            raise ValueError("Invalid native batch child")
+        prepared.append((px, qty))
+
+    sent = False
+
+    def build_and_send():
+        nonlocal sent
+        orders = []
+        nonces = set()
+        sender = _sender_hex(credentials)
+        pid = int(meta["product_id"])
+
+        for px, qty in prepared:
+            nonce = _gen_nonce()
+            while nonce in nonces:
+                nonce = _gen_nonce()
+            nonces.add(nonce)
+
+            expiration = int(time.time()) + _ORDER_TTL_SECONDS
+            amount = qty if side == "buy" else -qty
+            appendix = _APPENDIX_DEFAULT
+
+            signature = _sign_place_order(
+                private_key=private_key,
+                chain_id=int(contracts["chain_id"]),
+                product_id=pid,
+                sender_hex=sender,
+                price_x18=px,
+                amount_x18=amount,
+                expiration=expiration,
+                nonce=nonce,
+                appendix=appendix,
+            )
+
+            orders.append({
+                "product_id": pid,
+                "order": {
+                    "sender": sender,
+                    "priceX18": str(px),
+                    "amount": str(amount),
+                    "expiration": str(expiration),
+                    "nonce": str(nonce),
+                    "appendix": str(appendix),
+                },
+                "signature": signature,
+            })
+
+        sent = True
+        return _http_json(
+            credentials,
+            path="/execute",
+            host="gateway",
+            payload={
+                "place_orders": {
+                    "orders": orders,
+                    "stop_on_failure": True,
+                }
+            },
+        )
+
+    def outcome(index, status, digest=None, error=None):
+        px, qty = prepared[index]
+        return {
+            "ok": status == "accepted",
+            "digest": digest,
+            "error": error,
+            "outcome": status,
+            "price": Decimal(px) / X18,
+            "size": Decimal(qty) / X18,
+        }
+
+    try:
+        # Retain conservative per-child order-count admission.
+        for _ in prepared:
+            nado_rate_limit.LIMITER.acquire_order_count(
+                key=_wallet_budget_key(credentials),
+                host="gateway",
+            )
+
+        response = _with_rate_limit(
+            credentials,
+            build_and_send,
+            kind="execute",
+            key=_wallet_budget_key(credentials),
+            weight=(
+                len(prepared)
+                * nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+            ),
+            retry=False,
+        )
+
+    except Exception as exc:
+        status = "unknown" if sent else "unsubmitted"
+        reports = [
+            outcome(i, status, error=_redact(str(exc), credentials))
+            for i in range(len(prepared))
+        ]
+        for report in reports:
+            report["rate_limited"] = isinstance(
+                exc,
+                (NadoRateLimited, nado_rate_limit.RateLimitExceeded),
+            )
+        return reports
+
+    data = response.get("data") if isinstance(response, Mapping) else None
+    rows = data.get("place_orders") if isinstance(data, Mapping) else None
+
+    # Without a complete positional response, do not infer acceptance.
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(prepared)
+        or not all(isinstance(row, Mapping) for row in rows)
+    ):
+        reason = (
+            response.get("error")
+            if isinstance(response, Mapping) else None
+        )
+        return [
+            outcome(
+                i, "unknown",
+                error=_redact(
+                    str(reason or "Incomplete native batch response"),
+                    credentials,
+                ),
+            )
+            for i in range(len(prepared))
+        ]
+
+    digests = [
+        str(row.get("digest") or "").strip()
+        for row in rows
+    ]
+
+    reports = []
+    for i, row in enumerate(rows):
+        digest = digests[i]
+        error = row.get("error")
+
+        if digest and not error and digests.count(digest) == 1:
+            reports.append(outcome(i, "accepted", digest=digest))
+        elif error and not digest:
+            reports.append(outcome(
+                i, "rejected",
+                error=_redact(str(error), credentials),
+            ))
+        else:
+            reports.append(outcome(
+                i, "unknown",
+                error="Missing or ambiguous child acknowledgment",
+            ))
+
+    return reports
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
@@ -1983,8 +2160,82 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             )
             return idx, child
 
+        import os
+
+        mode = str(
+            request.get("submission_mode")
+            or os.environ.get("NADO_LADDER_SUBMISSION_MODE")
+            or "concurrent"
+        ).strip().lower()
+
+        if mode not in {"concurrent", "batch"}:
+            raise ValueError("Invalid Nado ladder submission mode")
+
+        native_batch = mode == "batch" and count > 1
+        native_batch_count = 0
+
         workers = 1 if count <= 2 else min(LADDER_MAX_WORKERS, count)
-        if workers == 1:
+
+        if native_batch:
+            results = []
+            seen_digests = set()
+            stopped = False
+
+            for offset in range(0, count, _NADO_NATIVE_BATCH_SIZE):
+                children = list(zip(
+                    prices[offset:offset + _NADO_NATIVE_BATCH_SIZE],
+                    sizes[offset:offset + _NADO_NATIVE_BATCH_SIZE],
+                ))
+
+                if stopped:
+                    reports = [
+                        {
+                            "ok": False,
+                            "digest": None,
+                            "outcome": "unsubmitted",
+                            "error": "Stopped after unsuccessful batch",
+                            "price": price,
+                            "size": size,
+                        }
+                        for price, size in children
+                    ]
+                else:
+                    native_batch_count += 1
+                    reports = _place_limit_batch(
+                        credentials,
+                        private_key=pk,
+                        contracts=contracts,
+                        meta=meta,
+                        side=side_in,
+                        children=children,
+                    )
+
+                for index, report in enumerate(reports, offset):
+                    digest = report.get("digest")
+
+                    if digest and digest in seen_digests:
+                        report.update(
+                            ok=False,
+                            digest=None,
+                            outcome="unknown",
+                            error="Duplicate batch digest",
+                        )
+                    elif report.get("ok") and digest:
+                        seen_digests.add(digest)
+
+                    results.append((index, report))
+
+                emit_progress(
+                    request.get("on_progress"),
+                    status="submitting",
+                    placed=len(seen_digests),
+                    total=count,
+                )
+
+                if any(not report.get("ok") for report in reports):
+                    stopped = True
+
+        elif workers == 1:
             results: List[Tuple[int, Dict[str, Any]]] = []
             for idx, (price, size) in enumerate(zip(prices, sizes)):
                 results.append(_one(idx, price, size))
@@ -2022,6 +2273,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 "ok": bool(child.get("ok")),
                 "order_id": child.get("digest"),
                 "error": child.get("error"),
+                "outcome": child.get("outcome"),
             }
             if child.get("ok") and child.get("digest"):
                 submitted_children.append(
@@ -2050,18 +2302,23 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
 
         verified = False
         if ids:
+            emit_progress(
+                request.get("on_progress"),
+                status="verifying",
+                placed=len(ids),
+                total=count,
+            )
             try:
                 time.sleep(0.25)
                 live = _fetch_open_orders(credentials, product_ids=[int(meta["product_id"])])
                 live_ids = {str(r.get("digest") or "").strip() for r in live}
-                # Partial verify is OK for large ladders — confirm majority resting.
-                hit = sum(1 for oid in ids if oid in live_ids)
-                verified = hit == len(ids)
-                if not verified and hit >= max(1, int(len(ids) * 0.9)):
-                    # Treat ≥90% resting as verified success for UX on large grids.
-                    verified = True
+                # Acknowledgment is not independent verification.
+                verified = (
+                    len(set(ids)) == len(ids)
+                    and all(oid in live_ids for oid in ids)
+                )
             except Exception:  # noqa: BLE001
-                verified = len(ids) == count
+                verified = False
 
         partial = (len(ids) != count) or (not verified and bool(ids))
         result = CanonicalLadderResult(
@@ -2072,7 +2329,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             submitted_order_count=len(ids),
             requested_volume=_format_decimal(total),
             submitted_volume=_format_decimal(submitted_volume),
-            batch_count=len(batches_out),
+            batch_count=native_batch_count if native_batch else len(batches_out),
             verified=verified and len(ids) == count,
             partial=partial,
             status=(
@@ -2081,6 +2338,18 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 else ("partial" if ids else "failed")
             ),
             accepted_child_count=len(ids),
+            rejected_child_count=(
+                sum(c.get("outcome") == "rejected" for _, c in results)
+                if native_batch else None
+            ),
+            uncertain_child_count=(
+                sum(c.get("outcome") == "unknown" for _, c in results)
+                if native_batch else None
+            ),
+            not_attempted_child_count=(
+                sum(c.get("outcome") == "unsubmitted" for _, c in results)
+                if native_batch else None
+            ),
             omitted_order_count=count - len(ids),
             omitted_below_minimum=omitted_below_minimum or None,
             child_order_ids=list(ids),

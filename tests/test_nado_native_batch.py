@@ -1,0 +1,339 @@
+from decimal import Decimal as D
+from unittest.mock import Mock
+
+import pytest
+
+from plugins.trade.agents import x_nado_agent as N
+
+
+@pytest.fixture
+def setup_batch(monkeypatch):
+    credentials = {
+        "account": "offline-test",
+        "owner": "offline-owner",
+    }
+
+    meta = {
+        "product_id": 4,
+        "price_increment_x18": int(D("0.01") * N.X18),
+        "size_increment": int(D("0.001") * N.X18),
+        "min_size": int(D("10") * N.X18),
+    }
+
+    limiter = Mock()
+
+    monkeypatch.setattr(
+        N.nado_rate_limit, "LIMITER", limiter
+    )
+
+    monkeypatch.setattr(
+        N, "_sender_hex", lambda _: "0x" + "00" * 32
+    )
+
+    nonces = iter(range(1001, 1100))
+
+    def nonce():
+        assert limiter.acquire.called
+        return next(nonces)
+
+    monkeypatch.setattr(N, "_gen_nonce", nonce)
+
+    signer = Mock(return_value="offline-signature")
+    monkeypatch.setattr(N, "_sign_place_order", signer)
+
+    transport = Mock()
+    monkeypatch.setattr(N, "_http_json", transport)
+
+    def submit(side="buy"):
+        return N._place_limit_batch(
+            credentials,
+            private_key="offline-key",
+            contracts={"chain_id": 1},
+            meta=meta,
+            side=side,
+            children=[
+                (D("100"), D("1")),
+                (D("99"), D("2")),
+            ],
+        )
+
+    return submit, transport, limiter, signer
+
+
+def response(rows):
+    return {
+        "status": "success",
+        "data": {"place_orders": rows},
+    }
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_native_batch_success(setup_batch, side):
+    submit, transport, limiter, signer = setup_batch
+
+    transport.return_value = response([
+        {"digest": "digest-1"},
+        {"digest": "digest-2"},
+    ])
+
+    result = submit(side)
+
+    assert len(result) == 2
+    assert all(r["ok"] for r in result)
+
+    assert transport.call_count == 1
+    assert signer.call_count == 2
+    assert limiter.acquire_order_count.call_count == 2
+
+    assert limiter.acquire.call_args.kwargs["weight"] == 40
+
+    payload = transport.call_args.kwargs["payload"]
+
+    batch = payload["place_orders"]
+
+    assert batch["stop_on_failure"] is True
+    assert len(batch["orders"]) == 2
+
+    orders = batch["orders"]
+
+    assert orders[0]["order"]["nonce"] != orders[1]["order"]["nonce"]
+
+    assert N._request_weight(payload, "execute") == 40
+
+    for order in orders:
+        amount = int(order["order"]["amount"])
+        assert (amount > 0) == (side == "buy")
+
+        assert "spot_leverage" not in order
+
+    assert sum(r["size"] for r in result) == D("3")
+
+
+def test_partial_rejection(setup_batch):
+    submit, transport, _, _ = setup_batch
+
+    transport.return_value = response([
+        {"digest": "digest-1"},
+        {"error": "Insufficient margin"},
+    ])
+
+    result = submit()
+
+    assert [r["outcome"] for r in result] == [
+        "accepted", "rejected"
+    ]
+
+    assert transport.call_count == 1
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [{"digest": "digest-1"}],
+    [{"digest": "same"}, {"digest": "same"}],
+    [{}, {}],
+    [None, None],
+])
+def test_ambiguous_acknowledgment(setup_batch, rows):
+    submit, transport, _, _ = setup_batch
+
+    transport.return_value = response(rows)
+
+    result = submit()
+
+    assert len(result) == 2
+    assert all(r["outcome"] == "unknown" for r in result)
+    assert not any(r["ok"] for r in result)
+    assert transport.call_count == 1
+
+
+def test_timeout_never_replayed(setup_batch):
+    submit, transport, _, _ = setup_batch
+
+    transport.side_effect = TimeoutError(
+        "Synthetic timeout"
+    )
+
+    result = submit()
+
+    assert all(r["outcome"] == "unknown" for r in result)
+    assert transport.call_count == 1
+
+
+def test_admission_failure_never_submitted(setup_batch):
+    submit, transport, limiter, signer = setup_batch
+
+    limiter.acquire.side_effect = (
+        N.nado_rate_limit.RateLimitExceeded(
+            "Synthetic admission refusal"
+        )
+    )
+
+    result = submit()
+
+    assert all(
+        r["outcome"] == "unsubmitted" for r in result
+    )
+
+    assert all(r["rate_limited"] for r in result)
+    assert transport.call_count == 0
+    assert signer.call_count == 0
+
+
+def test_signing_failure_never_submitted(setup_batch):
+    submit, transport, _, signer = setup_batch
+
+    signer.side_effect = ValueError(
+        "Synthetic signing failure"
+    )
+
+    result = submit()
+
+    assert all(
+        r["outcome"] == "unsubmitted" for r in result
+    )
+
+    assert transport.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "scenario,accepted,unknown,unsubmitted,expected_batches,verified",
+    [
+        ("success", 6, 0, 0, 3, True),
+        ("timeout", 2, 2, 2, 2, False),
+        ("missing_open_order", 6, 0, 0, 3, False),
+        ("verification_error", 6, 0, 0, 3, False),
+    ],
+)
+def test_complete_native_ladder(
+    monkeypatch,
+    scenario,
+    accepted,
+    unknown,
+    unsubmitted,
+    expected_batches,
+    verified,
+):
+    credentials = {
+        "account": "offline-test",
+        "owner": "offline-owner",
+    }
+
+    meta = {
+        "symbol": "SOL-PERP",
+        "product_id": 4,
+        "type": "perp",
+        "price_increment_x18": int(D("0.01") * N.X18),
+        "size_increment": int(D("0.001") * N.X18),
+        "min_size": int(D("10") * N.X18),
+        "tick_size": D("0.01"),
+        "qty_step": D("0.001"),
+        "min_notional": D("10"),
+    }
+
+    monkeypatch.setattr(
+        N, "_lookup_credentials", lambda _: credentials
+    )
+    monkeypatch.setattr(
+        N, "_require_signer", lambda _: "offline-key"
+    )
+    monkeypatch.setattr(
+        N, "_resolve_symbol_meta", lambda *a: meta
+    )
+    monkeypatch.setattr(
+        N, "_ensure_contracts",
+        lambda _: {"chain_id": 1}
+    )
+    monkeypatch.setattr(
+        N, "_display_symbol", lambda _: "SOL-PERP"
+    )
+    monkeypatch.setattr(N.time, "sleep", lambda _: None)
+
+    calls = []
+    accepted_ids = []
+    progress = []
+
+    def submit_batch(credentials, **kwargs):
+        calls.append(kwargs["children"])
+        reports = []
+
+        failed = (
+            scenario == "timeout"
+            and len(calls) == 2
+        )
+
+        for price, size in kwargs["children"]:
+            digest = None
+
+            if not failed:
+                digest = f"digest-{len(accepted_ids) + 1}"
+                accepted_ids.append(digest)
+
+            reports.append({
+                "ok": not failed,
+                "digest": digest,
+                "outcome": (
+                    "unknown" if failed else "accepted"
+                ),
+                "error": (
+                    "Synthetic timeout" if failed else None
+                ),
+                "price": price,
+                "size": size,
+            })
+
+        return reports
+
+    monkeypatch.setattr(
+        N, "_place_limit_batch", submit_batch
+    )
+
+    def fetch_orders(*args, **kwargs):
+        if scenario == "verification_error":
+            raise TimeoutError("Verification unavailable")
+
+        ids = accepted_ids
+
+        if scenario == "missing_open_order":
+            ids = ids[:-1]
+
+        return [{"digest": oid} for oid in ids]
+
+    monkeypatch.setattr(
+        N, "_fetch_open_orders", fetch_orders
+    )
+
+    result = N._ladder(
+        "offline-test",
+        {
+            "symbol": "SOL-PERP",
+            "side": "buy",
+            "distribution": "uniform",
+            "order_count": 6,
+            "total_volume": "12",
+            "start_price": "100",
+            "end_price": "90",
+            "submission_mode": "batch",
+            "on_progress": lambda frame: progress.append(frame),
+        },
+    )
+
+    ladder = result.ladder
+
+    assert ladder is not None, result
+    assert len(calls) == expected_batches
+    assert ladder.batch_count == expected_batches
+    assert ladder.accepted_child_count == accepted
+    assert ladder.uncertain_child_count == unknown
+    assert ladder.not_attempted_child_count == unsubmitted
+    assert ladder.verified is verified
+
+    assert (
+        accepted + unknown + unsubmitted
+        == 6
+    )
+
+    assert progress
+    assert all(
+        frame["placed"] <= accepted
+        for frame in progress
+    )
