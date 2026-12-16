@@ -141,7 +141,7 @@ def backend(monkeypatch):
     {"end_ms": START},
     {"start_ms": START + 1},
     {"end_ms": END + 1},
-    {"end_ms": START + 1000001 * 60000},
+    {"start_ms": START - 731 * 86400000},
     {
         "provider": "dukascopy",
         "aggressor_source": "aggtrade",

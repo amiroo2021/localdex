@@ -81,6 +81,31 @@ There is no automatic artifact or historical-cache deletion.
 Cancellation may wait for an ongoing bounded operation.
 Publication is not interrupted after it begins.
 
+## Backtest duration limit
+
+The default maximum historical duration is two calendar
+years, including leap-year handling.
+
+No configuration entry is required for the default.
+
+To override the limit, add an optional setting to the
+current installation's .env:
+
+    BACKTEST_LIMIT_YEARS=2
+
+Use a positive whole number of years.
+
+Telegram and WebTrade use the same installation-local
+duration policy. Excessive requests are rejected before
+historical acquisition begins.
+
+The candle and replay-event budgets accommodate the
+requested duration. Independent acquisition safeguards
+remain enforced.
+
+Longer ranges may require substantially more RAM, disk
+space and execution time.
+
 ## Resource considerations
 
 Historical acquisition can consume significant disk space.

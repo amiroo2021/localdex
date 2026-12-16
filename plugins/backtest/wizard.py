@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from .execution import BacktestRequest, validate_request
+from .limits import BacktestLimitError
 from .instruments import resolve_binance_instrument
 
 
@@ -669,6 +670,15 @@ class BacktestWizard:
         if suffix == "run":
             try:
                 request = self.build_request(key)
+            except BacktestLimitError as exc:
+                return self._remember(
+                    key,
+                    Screen(
+                        str(exc),
+                        [self._nav("end_date")],
+                        "error",
+                    ),
+                )
             except ValueError:
                 return self._remember(
                     key,

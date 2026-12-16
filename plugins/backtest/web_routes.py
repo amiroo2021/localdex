@@ -9,6 +9,7 @@ import logging
 from urllib.parse import parse_qs, urlsplit
 
 from .jobs import JobBusy
+from .limits import BacktestLimitError
 from .web import form_content, parse_request
 from .web_results import (
     job_url,
@@ -239,6 +240,17 @@ def handle_post(handler, *, page, header):
     if path == "/backtest/start":
         try:
             request = parse_request(form)
+
+        except BacktestLimitError as exc:
+            render(
+                400,
+                form_content(
+                    session.csrf,
+                    values=form,
+                    error=str(exc),
+                ),
+            )
+            return True
 
         except ValueError:
             render(

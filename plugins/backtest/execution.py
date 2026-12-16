@@ -15,10 +15,13 @@ from typing import Any, Callable
 
 from . import historical, service, aggressive_flow
 from .acquisition.archive import AcquisitionCancelled
+from .limits import (
+    validate_duration,
+    candle_budget,
+    event_budget,
+)
 
 
-_MAX_CANDLES = 1_000_000
-_MAX_EVENTS = 1_500_000
 _MINUTE_MS = 60_000
 _EXECUTION_LOCK = Lock()
 
@@ -172,8 +175,7 @@ def validate_request(
                 "DUKASCOPY_DAY_NOT_CLOSED"
             )
 
-    if (end - start) // _MINUTE_MS > _MAX_CANDLES:
-        raise ValueError("BACKTEST_CANDLE_LIMIT")
+    validate_duration(start, end)
 
     return BacktestRequest(
         provider=request.provider,
@@ -194,7 +196,7 @@ def _validate_candles(rows, request):
             "NO_HISTORICAL_CANDLES"
         )
 
-    if len(rows) > _MAX_CANDLES:
+    if len(rows) > candle_budget(request):
         raise BacktestExecutionError(
             "BACKTEST_CANDLE_LIMIT"
         )
@@ -362,8 +364,8 @@ def _execute(
             percentage=request.percentage,
             symbol=request.symbol,
             timeframe="1m",
-            max_candles=_MAX_CANDLES,
-            max_events=_MAX_EVENTS,
+            max_candles=candle_budget(request),
+            max_events=event_budget(request),
         )
 
         _check_cancel(cancelled)
