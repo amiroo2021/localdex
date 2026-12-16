@@ -399,6 +399,7 @@ def request(**overrides):
         "start_price": "100",
         "end_price": "90",
         "dry_run": False,
+        "submission_mode": "sequential",
     }
 
     args.update(overrides)
@@ -729,3 +730,157 @@ def test_single_child_submission(offline_agent):
     assert submit.call_args.kwargs[
         "requested_volume"
     ] == D("1")
+
+
+@pytest.fixture
+def native_batch_agent(offline_agent, monkeypatch):
+    row, orders, submit, fetch, verify = offline_agent
+
+    monkeypatch.setattr(R, "_combined_env", lambda prefix: {})
+    monkeypatch.setattr(R.time, "sleep", lambda seconds: None)
+
+    def fake_post(credentials, path, payload):
+        assert path == "/v1/batch-order"
+        assert 1 <= len(payload["orders"]) <= 10
+
+        rows = []
+
+        for item in payload["orders"]:
+            order_id = len(orders) + 1
+
+            orders.append({
+                "order_id": order_id,
+                "symbol": item["symbol"],
+                "side": item["side"].lower(),
+                "price": str(item["order_price"]),
+                "quantity": str(item["order_quantity"]),
+            })
+
+            rows.append({
+                "client_order_id": item["client_order_id"],
+                "order_id": order_id,
+                "error_message": "none",
+            })
+
+        # Correlation must not depend on response ordering.
+        return {"success": True, "data": {"rows": rows[::-1]}}
+
+    post = Mock(side_effect=fake_post)
+    monkeypatch.setattr(R, "_signed_post", post)
+
+    return post, submit, orders
+
+
+@pytest.mark.parametrize("count", [2, 10, 11, 50, 100])
+def test_native_batch_default(native_batch_agent, count):
+    post, submit, orders = native_batch_agent
+    frames = []
+
+    req = request(
+        order_count=count,
+        total_volume=str(count),
+        on_progress=frames.append,
+    )
+    req.pop("submission_mode")
+
+    result = R._execute_ladder(req)
+
+    assert result.error is None
+    assert result.ladder.verified
+    assert result.ladder.accepted_child_count == count
+    assert post.call_count == (count + 9) // 10
+    assert len(set(result.ladder.child_order_ids)) == count
+    assert D(result.ladder.submitted_volume) == D(count)
+    assert frames[-1]["placed"] == count
+
+    submit.assert_not_called()
+
+
+def test_native_batch_timeout_never_replayed(native_batch_agent):
+    post, submit, orders = native_batch_agent
+
+    post.side_effect = TimeoutError("Offline timeout")
+
+    result = R._execute_ladder(request(
+        order_count=20,
+        submission_mode="batch",
+    ))
+
+    assert result.error.code == "BATCH_OUTCOME_UNCERTAIN"
+    assert result.ladder.uncertain_child_count == 10
+    assert result.ladder.not_attempted_child_count == 10
+    assert result.ladder.accepted_child_count == 0
+    assert post.call_count == 1
+    submit.assert_not_called()
+
+
+def test_native_batch_partial_rejection(native_batch_agent):
+    post, submit, orders = native_batch_agent
+    original = post.side_effect
+
+    def partial(credentials, path, payload):
+        response = original(credentials, path, payload)
+        row = response["data"]["rows"][0]
+        row["order_id"] = 0
+        row["error_message"] = "Insufficient margin"
+        orders.pop()
+        return response
+
+    post.side_effect = partial
+
+    result = R._execute_ladder(request(
+        order_count=20,
+        submission_mode="batch",
+    ))
+
+    assert result.error is not None
+    assert result.ladder.accepted_child_count == 9
+    assert result.ladder.rejected_child_count == 1
+    assert result.ladder.not_attempted_child_count == 10
+    assert result.ladder.partial
+    assert post.call_count == 1
+
+
+def test_native_batch_missing_acknowledgement(native_batch_agent):
+    post, submit, orders = native_batch_agent
+    original = post.side_effect
+
+    def incomplete(*args):
+        response = original(*args)
+        response["data"]["rows"].pop()
+        return response
+
+    post.side_effect = incomplete
+
+    result = R._execute_ladder(request(
+        order_count=20,
+        submission_mode="batch",
+    ))
+
+    assert result.error.code == "BATCH_OUTCOME_UNCERTAIN"
+    assert result.ladder.accepted_child_count == 9
+    assert result.ladder.uncertain_child_count == 1
+    assert post.call_count == 1
+
+
+def test_native_batch_duplicate_exchange_ids(native_batch_agent):
+    post, submit, orders = native_batch_agent
+    original = post.side_effect
+
+    def duplicate(*args):
+        response = original(*args)
+        rows = response["data"]["rows"]
+        rows[1]["order_id"] = rows[0]["order_id"]
+        return response
+
+    post.side_effect = duplicate
+
+    result = R._execute_ladder(request(
+        order_count=20,
+        submission_mode="batch",
+    ))
+
+    assert result.error is not None
+    assert result.ladder.accepted_child_count == 8
+    assert result.ladder.uncertain_child_count == 2
+    assert post.call_count == 1

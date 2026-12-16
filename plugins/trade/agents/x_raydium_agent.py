@@ -58,6 +58,8 @@ logger = logging.getLogger(__name__)
 name = "raydium"
 DEFAULT_API_BASE = "https://api.orderly.org"
 API_TIMEOUT_SECONDS = 20
+RAYDIUM_LADDER_BATCH_SIZE = 10
+RAYDIUM_LADDER_BATCH_INTERVAL_SECONDS = 1.2
 _ALIAS_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BASE58_INDEX = {ch: index for index, ch in enumerate(_BASE58_ALPHABET)}
@@ -889,7 +891,7 @@ def _verify_order(orders: List[Dict[str, Any]], *, symbol: str, side: str, submi
     return False, None
 
 
-def _submit_order(credentials: Dict[str, str], metadata: Dict[str, Any], *, side: str, order_type: str, requested_volume: Decimal, requested_price: Decimal, reduce_only: bool = False, client_order_id: Optional[str] = None) -> Dict[str, Any]:
+def _build_order_payload(metadata: Dict[str, Any], *, side: str, order_type: str, requested_volume: Decimal, requested_price: Decimal, reduce_only: bool = False, client_order_id: Optional[str] = None) -> Dict[str, Any]:
     price_precision = int(metadata.get("price_precision") or 0)
     size_precision = int(metadata.get("size_precision") or 0)
     order_type_upper = str(order_type or "").strip().upper()
@@ -922,6 +924,19 @@ def _submit_order(credentials: Dict[str, str], metadata: Dict[str, Any], *, side
         payload["order_price"] = _format_decimal_places(submitted_price, price_precision)
     if reduce_only:
         payload["reduce_only"] = True
+    return payload
+
+
+def _submit_order(credentials: Dict[str, str], metadata: Dict[str, Any], *, side: str, order_type: str, requested_volume: Decimal, requested_price: Decimal, reduce_only: bool = False, client_order_id: Optional[str] = None) -> Dict[str, Any]:
+    payload = _build_order_payload(
+        metadata,
+        side=side,
+        order_type=order_type,
+        requested_volume=requested_volume,
+        requested_price=requested_price,
+        reduce_only=reduce_only,
+        client_order_id=client_order_id,
+    )
     response = _signed_post(credentials, "/v1/order", payload)
     data = response.get("data") if isinstance(response, dict) else None
     exchange_order_id = None
@@ -1416,6 +1431,296 @@ def _execute_new_order(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation="new_order", exchange=name, account=account, code="ORDER_SUBMISSION_FAILED", message=sanitize_error_message(str(exc)))
 
 
+
+def _submit_ladder_batch(credentials, payloads):
+    """Submit once and correlate unique child acknowledgements."""
+    response = _signed_post(
+        credentials,
+        "/v1/batch-order",
+        {"orders": payloads},
+    )
+
+    data = response.get("data")
+    rows = data.get("rows") if isinstance(data, dict) else None
+
+    if response.get("success") is not True or not isinstance(rows, list):
+        raise RuntimeError("Unrecognized Orderly batch response")
+
+    expected = {p["client_order_id"] for p in payloads}
+    indexed = {}
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RuntimeError("Malformed Orderly batch response")
+
+        client_id = row.get("client_order_id")
+
+        if not isinstance(client_id, str) or client_id not in expected:
+            raise RuntimeError("Unexpected Orderly batch client ID")
+
+        indexed.setdefault(client_id, []).append(row)
+
+    reports = []
+
+    for payload in payloads:
+        client_id = payload["client_order_id"]
+        matches = indexed.get(client_id, [])
+
+        report = {
+            "client_order_id": client_id,
+            "outcome": "uncertain",
+        }
+
+        if len(matches) == 1:
+            row = matches[0]
+            raw_id = row.get("order_id")
+
+            try:
+                order_id = int(str(raw_id))
+            except (TypeError, ValueError):
+                order_id = 0
+
+            error = str(row.get("error_message") or "").strip()
+            has_error = error.lower() not in {"", "none"}
+
+            if order_id > 0 and not has_error:
+                report.update(
+                    outcome="accepted",
+                    exchange_order_id=order_id,
+                )
+            elif order_id <= 0 and has_error:
+                report.update(
+                    outcome="rejected",
+                    reason=sanitize_error_message(error[:500]),
+                )
+
+        reports.append(report)
+
+    # A repeated exchange ID cannot acknowledge distinct children.
+    ids = [
+        r["exchange_order_id"]
+        for r in reports
+        if r["outcome"] == "accepted"
+    ]
+
+    for report in reports:
+        if (
+            report["outcome"] == "accepted"
+            and ids.count(report["exchange_order_id"]) != 1
+        ):
+            report.pop("exchange_order_id", None)
+            report["outcome"] = "uncertain"
+
+    return reports
+
+
+def _execute_native_ladder_batches(
+    credentials, metadata, children, *,
+    symbol, side, distribution, order_count,
+    total_volume, omitted_below_minimum, progress,
+):
+    from plugins.trade.ladder_progress import emit_progress
+
+    payloads = []
+
+    # Validate every child before sending the first batch.
+    for child in children:
+        payload = _build_order_payload(
+            metadata,
+            side=side,
+            order_type="limit",
+            requested_volume=child["size"],
+            requested_price=child["price"],
+        )
+
+        payload["symbol"] = _orderly_symbol(payload["symbol"])
+
+        # OpenAPI specifies JSON numbers for batch price and quantity.
+        # Reject any conversion that changes the planned decimal value.
+        for key in ("order_price", "order_quantity"):
+            exact = Decimal(str(payload[key]))
+            number = float(exact)
+            if not math.isfinite(number) or Decimal(str(number)) != exact:
+                raise ValueError("BATCH_NUMERIC_PRECISION_LOSS")
+            payload[key] = number
+
+        payloads.append(payload)
+
+    if len({p["client_order_id"] for p in payloads}) != len(payloads):
+        raise ValueError("DUPLICATE_CLIENT_ORDER_ID")
+
+    accepted_children = []
+    accepted_ids = []
+    accepted_volume = Decimal("0")
+    batches = []
+    rejected = 0
+    uncertain = 0
+    attempted = 0
+    reason = None
+    omitted = max(0, order_count - len(children))
+
+    def publish(status):
+        emit_progress(
+            progress,
+            status=status,
+            placed=len(accepted_ids),
+            total=order_count,
+            planned=len(children),
+            omitted=omitted,
+            confirmed_volume=_decimal_text(accepted_volume),
+        )
+
+    publish("submitting")
+
+    for start in range(0, len(payloads), RAYDIUM_LADDER_BATCH_SIZE):
+        chunk = payloads[start:start + RAYDIUM_LADDER_BATCH_SIZE]
+        attempted += len(chunk)
+
+        try:
+            reports = _submit_ladder_batch(credentials, chunk)
+        except Exception as exc:
+            reason = sanitize_error_message(str(exc))
+            reports = [
+                {
+                    "client_order_id": p["client_order_id"],
+                    "outcome": "uncertain",
+                }
+                for p in chunk
+            ]
+
+        batch_accepted = 0
+        batch_rejected = 0
+        batch_uncertain = 0
+
+        for offset, report in enumerate(reports):
+            outcome = report["outcome"]
+
+            if outcome == "accepted":
+                order_id = report["exchange_order_id"]
+
+                if order_id in accepted_ids:
+                    outcome = "uncertain"
+                    report["outcome"] = "uncertain"
+                    report.pop("exchange_order_id", None)
+                else:
+                    child = children[start + offset]
+                    accepted_ids.append(order_id)
+                    accepted_children.append(child)
+                    accepted_volume += child["size"]
+                    batch_accepted += 1
+
+            if outcome == "rejected":
+                batch_rejected += 1
+                reason = reason or report.get("reason")
+
+            elif outcome == "uncertain":
+                batch_uncertain += 1
+
+        rejected += batch_rejected
+        uncertain += batch_uncertain
+
+        batches.append({
+            "submitted": len(chunk),
+            "accepted": batch_accepted,
+            "rejected": batch_rejected,
+            "uncertain": batch_uncertain,
+            "ok": batch_accepted == len(chunk),
+            "children": reports,
+        })
+
+        publish("submitting")
+
+        # Never replay an ambiguous or incomplete batch.
+        if batch_rejected or batch_uncertain:
+            break
+
+        if start + len(chunk) < len(payloads):
+            time.sleep(RAYDIUM_LADDER_BATCH_INTERVAL_SECONDS)
+
+    verified = False
+
+    if accepted_ids:
+        publish("verifying")
+        try:
+            verified, _ = _verify_raydium_ladder_children(
+                _fetch_open_orders(credentials),
+                metadata=metadata,
+                side=side,
+                children=accepted_children,
+                submitted_ids=accepted_ids,
+            )
+        except Exception:
+            verified = False
+
+    complete = (
+        verified
+        and len(accepted_ids) == len(children)
+        and rejected == 0
+        and uncertain == 0
+    )
+
+    reason = reason or (
+        "Batch outcome uncertain; check exchange orders before retrying."
+        if uncertain else
+        "One or more batch children were rejected."
+        if rejected else
+        "Ladder submission could not be verified."
+        if not complete else None
+    )
+
+    if uncertain and "check exchange orders" not in str(reason).lower():
+        reason = (
+            f"{reason} Check exchange orders before retrying."
+        )
+
+    result = CanonicalLadderResult(
+        symbol=str(metadata.get("display_symbol") or symbol),
+        side=side,
+        distribution=distribution,
+        requested_order_count=order_count,
+        submitted_order_count=len(accepted_ids),
+        requested_volume=_decimal_text(total_volume),
+        submitted_volume=_decimal_text(accepted_volume),
+        batch_count=len(batches),
+        verified=complete,
+        partial=not complete and bool(accepted_ids or uncertain),
+        status=(
+            "success" if complete else
+            "partial" if accepted_ids or uncertain else "failed"
+        ),
+        accepted_child_count=len(accepted_ids),
+        omitted_order_count=omitted,
+        omitted_below_minimum=omitted_below_minimum,
+        rejected_child_count=rejected,
+        uncertain_child_count=uncertain,
+        not_attempted_child_count=order_count - attempted,
+        exchange_reason=reason,
+        child_order_ids=accepted_ids or None,
+        batches=batches,
+    )
+
+    if complete:
+        return make_success(
+            operation="ladder",
+            exchange=name,
+            account=credentials["account"],
+            ladder=result,
+        )
+
+    return make_failure(
+        operation="ladder",
+        exchange=name,
+        account=credentials["account"],
+        code=(
+            "BATCH_OUTCOME_UNCERTAIN" if uncertain else
+            "ORDER_SUBMISSION_FAILED" if rejected else
+            "VERIFICATION_FAILED"
+        ),
+        message=reason,
+        ladder=result,
+    )
+
+
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
 
@@ -1477,6 +1782,28 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 code="LADDER_PREFLIGHT_FAILED",
                 message=sanitize_error_message(str(exc)),
             )
+        tuning = _combined_env("RAYDIUM_")
+        submission_mode = str(
+            request.get("submission_mode")
+            or tuning.get("RAYDIUM_LADDER_SUBMISSION_MODE")
+            or "batch"
+        ).strip().lower()
+
+        if submission_mode not in {"batch", "sequential"}:
+            raise ValueError("INVALID_SUBMISSION_MODE")
+
+        if submission_mode == "batch" and len(children) > 1:
+            return _execute_native_ladder_batches(
+                credentials, metadata, children,
+                symbol=symbol,
+                side=side,
+                distribution=distribution,
+                order_count=order_count,
+                total_volume=total_volume,
+                omitted_below_minimum=omitted_below_minimum,
+                progress=progress,
+            )
+
         accepted = 0
         child_order_ids: List[int] = []
         batches: List[Dict[str, Any]] = []
