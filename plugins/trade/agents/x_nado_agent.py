@@ -2106,7 +2106,14 @@ def _place_limit_batch(
         return type(value).__name__
 
     data = response.get("data") if isinstance(response, Mapping) else None
-    rows = data.get("place_orders") if isinstance(data, Mapping) else None
+    # Live gateway returns data as a direct list.
+    # Retain compatibility with the SDK's nested response model.
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, Mapping):
+        rows = data.get("place_orders")
+    else:
+        rows = None
 
     # Without a complete positional response, do not infer acceptance.
     if (

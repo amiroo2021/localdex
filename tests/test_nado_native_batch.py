@@ -463,3 +463,48 @@ def test_native_batch_reconciliation(
     assert sum(
         r["outcome"] == "unknown" for r in result
     ) == 2 - expected
+
+
+def test_live_gateway_direct_list_response(setup_batch):
+    submit, transport, _, _ = setup_batch
+
+    transport.return_value = {
+        "status": "success",
+        "data": [
+            {"digest": "digest-1", "error": None},
+            {"digest": "digest-2", "error": None},
+        ],
+        "request_type": "place_orders",
+    }
+
+    result = submit()
+
+    assert len(result) == 2
+    assert all(r["ok"] for r in result)
+
+    assert [r["digest"] for r in result] == [
+        "digest-1", "digest-2"
+    ]
+
+    assert transport.call_count == 1
+
+
+def test_live_gateway_direct_list_partial_rejection(setup_batch):
+    submit, transport, _, _ = setup_batch
+
+    transport.return_value = {
+        "status": "success",
+        "data": [
+            {"digest": "digest-1", "error": None},
+            {"digest": None, "error": "Insufficient margin"},
+        ],
+        "request_type": "place_orders",
+    }
+
+    result = submit()
+
+    assert [r["outcome"] for r in result] == [
+        "accepted", "rejected"
+    ]
+
+    assert transport.call_count == 1
