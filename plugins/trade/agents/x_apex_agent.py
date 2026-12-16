@@ -157,6 +157,8 @@ def capabilities() -> List[str]:
         # Phase D: WebTrade2 now consumes this operation through TradeDesk;
         # Apex-specific caching/fallback/rate-limit behavior lives here.
         "get_tickers",
+        "get_leverage",
+        "set_leverage",
     ]
 
 
@@ -1437,6 +1439,324 @@ def _str_or_none(value: Any) -> Optional[str]:
     return text or None
 
 
+
+def _apex_leverage_client(credentials):
+    """Primary-only client: no automatic RWA registration."""
+    from apexomni.constants import APEX_OMNI_HTTP_MAIN
+    from apexomni.http_private_sign import HttpPrivateRwa_v3
+
+    client = HttpPrivateRwa_v3(
+        APEX_OMNI_HTTP_MAIN,
+        default_to_rwa=False,
+        api_key_credentials={
+            "key": credentials["api_key"],
+            "secret": credentials["api_secret"],
+            "passphrase": credentials["passphrase"],
+        },
+        request_timeout=10,
+        force_retry=False,
+        max_retries=1,
+    )
+    client.set_default_account_type("primary")
+    return client
+
+
+def _apex_leverage_decimal(value):
+    from decimal import Decimal
+
+    if isinstance(value, bool):
+        raise ValueError("Invalid margin rate")
+
+    result = Decimal(str(value))
+
+    if not result.is_finite() or not 0 <= result <= 1:
+        raise ValueError("Invalid margin rate")
+
+    return result
+
+
+def _apex_read_leverage(client, credentials, symbol):
+    from decimal import Decimal, ROUND_FLOOR
+    from plugins.trade.leverage import (
+        LeverageInfo, positive_integer,
+    )
+
+    client.configs_v3()
+
+    config = client.configV3
+    contracts = config["contractConfig"]
+
+    # Require exact native instrument identity.
+    matches = [
+        row for row in contracts["perpetualContract"]
+        if isinstance(row, Mapping)
+        and row.get("symbol") == symbol
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Unsupported or ambiguous perpetual")
+
+    market = matches[0]
+
+    for section in ("stockContract", "prelaunchContract"):
+        if any(
+            isinstance(row, Mapping)
+            and row.get("symbol") == symbol
+            for row in contracts.get(section, [])
+        ):
+            raise ValueError("Ambiguous account routing")
+
+    maximum = positive_integer(market["displayMaxLeverage"])
+    minimum = positive_integer(market["displayMinLeverage"])
+
+    if minimum != 1:
+        raise ValueError("Unsupported minimum leverage")
+
+    snapshot = client.get_account_v3(account_type="primary")
+
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("Account unavailable")
+
+    configured = str(credentials.get("account_id") or "").strip()
+    returned = str(snapshot.get("id") or "").strip()
+
+    if not configured or configured != returned:
+        raise ValueError("Account identity mismatch")
+
+    account_floor = _apex_leverage_decimal(
+        snapshot["contractAccount"]["minInitialMarginRate"]
+    )
+
+    if account_floor > 0:
+        maximum = min(
+            maximum,
+            int(
+                (Decimal(1) / account_floor).to_integral_value(
+                    rounding=ROUND_FLOOR
+                )
+            ),
+        )
+
+    positions = snapshot.get("positions")
+
+    if not isinstance(positions, list):
+        raise ValueError("Position configuration unavailable")
+
+    rows = [
+        row for row in positions
+        if isinstance(row, Mapping)
+        and row.get("symbol") == symbol
+    ]
+
+    if len(rows) != 2:
+        raise ValueError("Incomplete leverage configuration")
+
+    if {row.get("side") for row in rows} != {"LONG", "SHORT"}:
+        raise ValueError("Ambiguous position configuration")
+
+    rates = [
+        _apex_leverage_decimal(row["customInitialMarginRate"])
+        for row in rows
+    ]
+
+    if rates[0] != rates[1]:
+        raise ValueError("Side-specific leverage is unsupported")
+
+    rate = rates[0]
+
+    # Do not infer zero-rate default semantics.
+    if rate == 0:
+        raise ValueError("Default leverage not yet verified")
+
+    current = Decimal(1) / rate
+
+    if current != current.to_integral_value():
+        raise ValueError("Non-exact leverage is unsupported")
+
+    info = LeverageInfo(
+        symbol=symbol,
+        current=int(current),
+        maximum=maximum,
+        margin_mode="unspecified",
+    )
+
+    return info, market, rate
+
+
+def _apex_leverage_target_rate(target, market):
+    from decimal import Decimal
+
+    rate = Decimal(1) / Decimal(target)
+
+    # Initial implementation accepts exact five-decimal rates only.
+    if rate != rate.quantize(Decimal("0.00001")):
+        raise ValueError(
+            "This leverage requires unqualified margin-rate rounding"
+        )
+
+    minimum_rate = _apex_leverage_decimal(
+        market["initialMarginRate"]
+    )
+
+    if rate < minimum_rate:
+        raise ValueError("Target exceeds instrument margin limit")
+
+    return rate
+
+
+def _apex_get_leverage(request):
+    account = str(request.get("account") or "")
+    symbol = str(request.get("symbol") or "").strip()
+    operation = "get_leverage"
+
+    try:
+        credentials = _lookup_credentials(account)
+
+        if not credentials:
+            raise ValueError("Account unavailable")
+
+        client = _apex_leverage_client(credentials)
+
+        info, _, _ = _apex_read_leverage(
+            client, credentials, symbol
+        )
+
+        return make_success(
+            operation=operation,
+            exchange=name,
+            account=account,
+            data={"leverage": info.to_dict()},
+        )
+
+    except Exception:
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code="LEVERAGE_UNAVAILABLE",
+            message="ApeX leverage configuration is unavailable.",
+        )
+
+
+def _apex_set_leverage(request):
+    import time
+    from plugins.trade.leverage import positive_integer
+
+    account = str(request.get("account") or "")
+    symbol = str(request.get("symbol") or "").strip()
+    operation = "set_leverage"
+
+    def failure(code, message):
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code=code,
+            message=message,
+        )
+
+    if (
+        request.get("confirmed") is not True
+        or request.get("dry_run") is not False
+    ):
+        return failure(
+            "CONFIRMATION_REQUIRED",
+            "Explicit live leverage confirmation is required.",
+        )
+
+    try:
+        credentials = _lookup_credentials(account)
+
+        if not credentials:
+            raise ValueError("Account unavailable")
+
+        client = _apex_leverage_client(credentials)
+
+        before, market, old_rate = _apex_read_leverage(
+            client, credentials, symbol
+        )
+
+        target = before.validate_target(request.get("leverage"))
+
+        expected = positive_integer(
+            request.get("expected_current")
+        )
+
+        if (
+            expected != before.current
+            or request.get("expected_margin_mode")
+            != before.margin_mode
+        ):
+            return failure(
+                "STALE_LEVERAGE",
+                "Leverage changed. Refresh before confirming.",
+            )
+
+        if target == before.current:
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={
+                    "leverage": before.to_dict(),
+                    "verified": True,
+                    "unchanged": True,
+                },
+            )
+
+        rate = _apex_leverage_target_rate(target, market)
+
+    except Exception:
+        return failure(
+            "INVALID_LEVERAGE",
+            "Target or account leverage could not be validated.",
+        )
+
+    # Submit once. Never retry an ambiguous write.
+    try:
+        response = client.set_initial_margin_rate_v3(
+            symbol=symbol,
+            initialMarginRate=format(rate, "f"),
+        )
+    except Exception:
+        response = None
+
+    # Fresh account state is required regardless of acknowledgement.
+    for delay in (0, 0.5, 1.0, 2.0):
+        if delay:
+            time.sleep(delay)
+
+        try:
+            after, _, actual_rate = _apex_read_leverage(
+                client, credentials, symbol
+            )
+
+            if (
+                after.current == target
+                and actual_rate == rate
+                and after.margin_mode == before.margin_mode
+            ):
+                return make_success(
+                    operation=operation,
+                    exchange=name,
+                    account=account,
+                    data={
+                        "leverage": after.to_dict(),
+                        "verified": True,
+                        "unchanged": False,
+                    },
+                )
+
+        except Exception:
+            continue
+
+    return failure(
+        "VERIFICATION_PENDING",
+        "Leverage submission could not be verified. "
+        "Refresh account state before attempting another change.",
+    )
+
+
 def execute(request: Dict[str, Any]) -> CanonicalResponse:
     """Dispatch to the requested operation.
 
@@ -1457,6 +1777,10 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_REQUEST", message="Missing 'account'.")
     try:
+        if operation == "get_leverage":
+            return _apex_get_leverage(request)
+        if operation == "set_leverage":
+            return _apex_set_leverage(request)
         if operation == "balance":
             return _balance(account)
         if operation == "positions_orders":
