@@ -360,6 +360,8 @@ def capabilities() -> List[str]:
         "resolve_instrument",
         "market_constraints",
         "market_price",
+        "get_leverage",
+        "set_leverage",
         "position_state",
         "get_order_state",
         "get_order_state_by_client_id",
@@ -3830,6 +3832,413 @@ def _execute_cancel_order(request: Dict[str, Any]) -> CanonicalResponse:
     return make_failure(operation="cancel_order", exchange=name, account=account, code="VERIFICATION_FAILED", message="Cancel could not be verified.", order_state=state)
 
 
+
+
+# Arcus instrument leverage management.
+# Keep existing order and cancellation transports unchanged.
+
+def _arcus_leverage_identity(credentials, response):
+    if not isinstance(response, dict):
+        raise ValueError("Invalid Arcus response")
+
+    address = response.get("address")
+    index = response.get("accountIndex")
+
+    if (
+        not isinstance(address, str)
+        or address.lower() != credentials["wallet"].lower()
+        or type(index) is not int
+        or index != credentials["account_index"]
+    ):
+        raise ValueError("Arcus account identity mismatch")
+
+
+def _arcus_leverage_credentials(account):
+    credentials = _lookup_credentials(account)
+
+    if not credentials:
+        raise ValueError("Arcus account unavailable")
+
+    # Existing credential discovery falls back to index zero
+    # for malformed configuration. Do not allow that fallback
+    # for leverage management.
+    values = _combined_env("ARCUS_")
+    alias = str(account).strip().upper()
+    raw = str(
+        values.get(
+            f"ARCUS_{alias}_ACCOUNT_INDEX", "0"
+        )
+    ).strip() or "0"
+
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError("Invalid Arcus account index")
+
+    index = int(raw)
+
+    if (
+        not 0 <= index <= 9
+        or index != credentials["account_index"]
+    ):
+        raise ValueError("Invalid Arcus account index")
+
+    return credentials
+
+
+def _arcus_read_leverage(credentials, symbol):
+    from decimal import Decimal
+    from plugins.trade.leverage import LeverageInfo
+
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("Missing instrument")
+
+    fresh = {
+        "use_cache": False,
+        "allow_stale_on_backoff": False,
+        "force_refresh": True,
+    }
+
+    catalog = _public_get(
+        credentials, "/v1/markets", **fresh
+    )
+
+    markets = catalog.get("markets")
+
+    if not isinstance(markets, list):
+        raise ValueError("Invalid market catalog")
+
+    matches = [
+        row for row in markets
+        if isinstance(row, dict)
+        and str(row.get("marketDisplayName", "")).upper()
+        == symbol.strip().upper()
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Arcus instrument unavailable")
+
+    market = matches[0]
+    market_id = market.get("marketId")
+
+    if type(market_id) is not int or not 0 <= market_id <= 65535:
+        raise ValueError("Invalid Arcus market ID")
+
+    # This is the configured leverage ceiling, not a
+    # guarantee of off-hours or collateral buying power.
+    fraction = Decimal(str(market["initialMarginFraction"]))
+
+    if not fraction.is_finite() or not 0 < fraction <= 1:
+        raise ValueError("Invalid initial margin fraction")
+
+    maximum = min(1000, int(Decimal(1) / fraction))
+
+    snapshot = _public_get(
+        credentials, "/v1/leverages", **fresh
+    )
+
+    _arcus_leverage_identity(credentials, snapshot)
+
+    rows = snapshot.get("leverages")
+
+    if not isinstance(rows, list):
+        raise ValueError("Invalid leverage catalog")
+
+    matches = [
+        row for row in rows
+        if isinstance(row, dict)
+        and type(row.get("marketId")) is int
+        and row["marketId"] == market_id
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Arcus leverage record unavailable")
+
+    row = matches[0]
+
+    if (
+        str(row.get("marketDisplayName", "")).upper()
+        != str(market["marketDisplayName"]).upper()
+    ):
+        raise ValueError("Arcus market identity mismatch")
+
+    current = row.get("leverage")
+    mode = row.get("marginMode")
+    isolated = row.get("isolated")
+
+    if type(current) is not int or current < 1:
+        raise ValueError("Invalid current leverage")
+
+    if mode not in {"CROSS", "ISOLATED"}:
+        raise ValueError("Invalid margin mode")
+
+    if type(isolated) is not bool or isolated != (mode == "ISOLATED"):
+        raise ValueError("Inconsistent margin mode")
+
+    return (
+        LeverageInfo(
+            symbol=symbol,
+            current=current,
+            maximum=maximum,
+            margin_mode=mode.lower(),
+        ),
+        market_id,
+    )
+
+
+def _arcus_submit_leverage(credentials, market_id, target):
+    import time
+    from urllib.parse import urlsplit
+
+    base = urlsplit(credentials["base_url"])
+
+    if (
+        base.scheme != "https"
+        or base.hostname not in {
+            "api.arcus.xyz",
+            "api.testnet.arcus.xyz",
+        }
+        or base.username is not None
+        or base.password is not None
+        or base.port not in {None, 443}
+        or base.path not in {"", "/"}
+        or base.query
+        or base.fragment
+    ):
+        raise ValueError("Unqualified Arcus API destination")
+
+    if not credentials.get("private_key_hex"):
+        raise ValueError("Arcus signing key unavailable")
+
+    payload = {
+        "address": credentials["wallet"],
+        "accountIndex": credentials["account_index"],
+        "marketId": market_id,
+        "leverage": target,
+    }
+
+    # Omitting isolated preserves the existing margin mode.
+    body = _canonical_json(payload)
+
+    private_key = _ed25519_private_key_from_hex(
+        credentials["private_key_hex"]
+    )
+
+    _ARCUS_WRITE_GATE.wait_for_slot()
+
+    timestamp = str(time.time_ns())
+
+    message = timestamp + "setLeverage" + body
+
+    signature = private_key.sign(
+        message.encode("utf-8")
+    ).hex()
+
+    headers = {
+        "Content-Type": "application/json",
+        "X-API-Key": _api_key_for_signing(
+            credentials["api_signing_key"]
+        ),
+        "X-Timestamp": timestamp,
+        "X-Signature": signature,
+    }
+
+    # Exactly one submission. No automatic retries or redirects.
+    response = requests.post(
+        credentials["base_url"].rstrip("/") + "/v1/setLeverage",
+        params={"address": credentials["wallet"]},
+        headers=headers,
+        data=body,
+        timeout=API_TIMEOUT_SECONDS,
+        allow_redirects=False,
+    )
+
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+
+    return response.status_code, result
+
+
+def _arcus_get_leverage(request):
+    account = str(request.get("account") or "").strip()
+
+    try:
+        credentials = _arcus_leverage_credentials(account)
+        info, _ = _arcus_read_leverage(
+            credentials, request.get("symbol")
+        )
+    except Exception:
+        return make_failure(
+            operation="get_leverage",
+            exchange=name,
+            account=account,
+            code="LEVERAGE_UNAVAILABLE",
+            message="Unable to retrieve Arcus leverage.",
+        )
+
+    return make_success(
+        operation="get_leverage",
+        exchange=name,
+        account=account,
+        data={"leverage": info.to_dict()},
+    )
+
+
+def _arcus_set_leverage(request):
+    import time
+    from plugins.trade.leverage import positive_integer
+
+    account = str(request.get("account") or "").strip()
+    symbol = request.get("symbol")
+
+    def failure(code, message):
+        return make_failure(
+            operation="set_leverage",
+            exchange=name,
+            account=account,
+            code=code,
+            message=message,
+        )
+
+    def success(info, changed):
+        return make_success(
+            operation="set_leverage",
+            exchange=name,
+            account=account,
+            data={
+                "leverage": info.to_dict(),
+                "verified": True,
+                "changed": changed,
+            },
+        )
+
+    if (
+        request.get("confirmed") is not True
+        or request.get("dry_run") is not False
+    ):
+        return failure(
+            "CONFIRMATION_REQUIRED",
+            "Explicit live leverage confirmation required.",
+        )
+
+    try:
+        credentials = _arcus_leverage_credentials(account)
+
+        before, market_id = _arcus_read_leverage(
+            credentials, symbol
+        )
+
+        target = before.validate_target(
+            request.get("leverage")
+        )
+
+        expected = positive_integer(
+            request.get("expected_current")
+        )
+
+        if (
+            expected != before.current
+            or request.get("expected_margin_mode")
+            != before.margin_mode
+        ):
+            return failure(
+                "STALE_LEVERAGE",
+                "Leverage changed. Refresh and confirm again.",
+            )
+
+    except Exception:
+        return failure(
+            "INVALID_LEVERAGE",
+            "Unable to validate the Arcus leverage change.",
+        )
+
+    if target == before.current:
+        return success(before, False)
+
+    if not credentials.get("private_key_hex"):
+        return failure(
+            "SIGNING_KEY_UNAVAILABLE",
+            "Arcus signing key unavailable.",
+        )
+
+    acknowledged = False
+
+    try:
+        status, response = _arcus_submit_leverage(
+            credentials, market_id, target
+        )
+
+        if status in {400, 401, 403, 422, 429}:
+            reason = (
+                response.get("rejectReason")
+                if isinstance(response, dict)
+                else None
+            )
+
+            message = (
+                "Insufficient collateral for the requested leverage."
+                if reason == "UNDERCOLLATERALIZED"
+                else f"Arcus rejected the leverage request (HTTP {status})."
+            )
+
+            return failure("LEVERAGE_REJECTED", message)
+
+        if status in {200, 202}:
+            _arcus_leverage_identity(credentials, response)
+
+            if (
+                type(response.get("marketId")) is not int
+                or response["marketId"] != market_id
+                or type(response.get("leverage")) is not int
+                or response["leverage"] != target
+            ):
+                raise ValueError("Unexpected leverage response")
+
+            acknowledged = (
+                status == 200 and response.get("status") == "APPLIED"
+            ) or (
+                status == 202 and response.get("status") == "ACK"
+            )
+
+    except Exception:
+        # Submission may have reached the engine.
+        # Reconcile state without repeating the write.
+        pass
+
+    for delay in (0, 0.5, 1, 2):
+        if delay:
+            time.sleep(delay)
+
+        try:
+            actual, actual_market = _arcus_read_leverage(
+                credentials, symbol
+            )
+
+            if (
+                actual_market == market_id
+                and actual.current == target
+                and actual.margin_mode == before.margin_mode
+            ):
+                if acknowledged:
+                    return success(actual, True)
+
+                return failure(
+                    "VERIFICATION_PENDING",
+                    "Requested leverage is visible, but submission "
+                    "acknowledgement was unavailable. Refresh before "
+                    "making another change.",
+                )
+
+        except Exception:
+            continue
+
+    return failure(
+        "VERIFICATION_PENDING",
+        "Arcus leverage change not yet verified. "
+        "Refresh before making another change.",
+    )
+
+
 def execute(request: Dict[str, Any]) -> CanonicalResponse:
     if not isinstance(request, dict):
         operation = ""
@@ -3841,6 +4250,10 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(operation="", exchange=name, account=account, code="INVALID_REQUEST", message="Missing 'operation'.")
     if not account:
         return make_failure(operation=operation, exchange=name, account=account, code="INVALID_REQUEST", message="Missing 'account'.")
+    if operation == "get_leverage":
+        return _arcus_get_leverage(request)
+    if operation == "set_leverage":
+        return _arcus_set_leverage(request)
     if operation == "balance":
         return _balance(account)
     if operation == "positions_orders":
