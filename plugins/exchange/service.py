@@ -696,6 +696,270 @@ def cancellation_scope_safe(snapshot, selected):
     return True
 
 
+def complete_account_order_ids(snapshot, account):
+    """Return all observed order IDs, or None for incomplete evidence."""
+    if snapshot.order_failures:
+        return None
+
+    ids = set()
+
+    for group in snapshot.orders:
+        for owner, row in group.members:
+            if owner != account:
+                continue
+
+            row_ids = field_value(row, "order_ids")
+            count = field_value(row, "order_count")
+
+            if type(count) is not int or count <= 0:
+                return None
+
+            if not isinstance(row_ids, (list, tuple)):
+                return None
+
+            if len(row_ids) != count:
+                return None
+
+            if any(
+                type(oid) is not int or oid <= 0
+                for oid in row_ids
+            ):
+                return None
+
+            if len(set(row_ids)) != count:
+                return None
+
+            if ids.intersection(row_ids):
+                return None
+
+            ids.update(row_ids)
+
+    return ids
+
+
+def cancellation_read_retry(
+    desk, exchange, account, predicate,
+):
+    """Bounded read-only retry; never submit a cancellation."""
+    import time
+
+    latest = None
+
+    for delay in (0, 1, 2):
+        if delay:
+            time.sleep(delay)
+
+        try:
+            latest = collect_positions_orders(
+                desk, exchange, [account]
+            )
+
+            if predicate(latest):
+                return latest
+        except Exception:
+            latest = None
+
+    return latest
+
+
+def execute_hyperliquid_cancellation(
+    desk, exchange, current,
+):
+    """Process confirmed explicit IDs independently per account."""
+    lines = [
+        "Cancellation Result",
+        "",
+        f"Exchange: {exchange}",
+        f"{direction_emoji(current.side)} "
+        f"{current.symbol} {current.side}",
+        "",
+    ]
+
+    verified_accounts = 0
+    verified_absent = 0
+    reported_cancelled = 0
+    attempted_accounts = 0
+
+    for account in current.accounts:
+        expected = OrderGroup(
+            *group_identity(current),
+            [
+                (owner, row)
+                for owner, row in current.members
+                if owner == account
+            ],
+        )
+
+        expected_ids = hyperliquid_entry_order_ids(
+            expected, account
+        )
+
+        if not expected_ids:
+            lines.append(
+                f"⚠️ {account_name(account)}: "
+                "Incomplete confirmed IDs; skipped."
+            )
+            continue
+
+        target_ids = set(expected_ids)
+
+        def valid_preflight(snapshot):
+            if complete_account_order_ids(
+                snapshot, account
+            ) is None:
+                return False
+
+            candidates = [
+                group for group in snapshot.orders
+                if group_identity(group)
+                == group_identity(expected)
+            ]
+
+            return (
+                len(candidates) == 1
+                and cancellation_scope_safe(
+                    snapshot, candidates[0]
+                )
+                and cancellation_fingerprint(
+                    candidates[0]
+                ) == cancellation_fingerprint(expected)
+            )
+
+        latest = cancellation_read_retry(
+            desk, exchange, account, valid_preflight
+        )
+
+        if latest is None or not valid_preflight(latest):
+            lines.append(
+                f"⚠️ {account_name(account)}: "
+                "Orders changed or unavailable; skipped."
+            )
+            continue
+
+        before_ids = complete_account_order_ids(
+            latest, account
+        )
+
+        protected_ids = before_ids - target_ids
+
+        request = account.request(
+            exchange, "cancel_order_group"
+        )
+
+        request.update({
+            "symbol": current.symbol,
+            "side": current.side,
+            "order_type": current.display_type,
+            "classification": "entry_limit",
+            "order_ids": expected_ids,
+            "dry_run": False,
+        })
+
+        attempted_accounts += 1
+        cancelled = 0
+        result_available = False
+
+        # Exactly one coordinator write per account.
+        # An uncertain result must never trigger replay.
+        try:
+            response = desk.execute(request)
+            result = response.cancel_group
+
+            if result is not None:
+                result_available = True
+                cancelled = int(
+                    result.cancelled_order_count or 0
+                )
+        except Exception:
+            pass
+
+        reported_cancelled += cancelled
+
+        def verified_snapshot(snapshot):
+            ids = complete_account_order_ids(
+                snapshot, account
+            )
+
+            return (
+                ids is not None
+                and not target_ids.intersection(ids)
+                and protected_ids.issubset(ids)
+            )
+
+        post = cancellation_read_retry(
+            desk, exchange, account, verified_snapshot
+        )
+
+        post_ids = (
+            complete_account_order_ids(post, account)
+            if post is not None
+            else None
+        )
+
+        verified = (
+            post is not None
+            and verified_snapshot(post)
+        )
+
+        absent = (
+            len(target_ids - post_ids)
+            if post_ids is not None
+            else None
+        )
+
+        if absent is not None:
+            verified_absent += absent
+
+        if verified:
+            verified_accounts += 1
+
+        lines.extend([
+            f"{'✅' if verified else '⚠️'} "
+            f"{account_name(account)}",
+            f"Targeted: {len(target_ids)} | "
+            f"Reported cancelled: "
+            f"{cancelled if result_available else 'Unknown'}",
+            f"Verified absent: "
+            f"{absent if absent is not None else 'Unknown'}",
+            "Verification: "
+            + ("Passed" if verified else "Not confirmed"),
+        ])
+
+        if not result_available:
+            lines.append(
+                "Cancellation response unavailable; "
+                "read-only reconciliation performed."
+            )
+
+        if post_ids is not None:
+            if not protected_ids.issubset(post_ids):
+                lines.append(
+                    "⚠️ Non-target order preservation "
+                    "could not be confirmed."
+                )
+
+        lines.append("")
+
+    lines.extend([
+        f"Verified accounts: "
+        f"{verified_accounts}/{len(current.accounts)}",
+        f"Reported cancelled orders: "
+        f"{reported_cancelled}/{current.count}",
+        f"Verified absent orders: "
+        f"{verified_absent}/{current.count}",
+        f"Accounts attempted: {attempted_accounts}",
+    ])
+
+    if verified_accounts != len(current.accounts):
+        lines.extend([
+            "",
+            "⚠️ Some accounts remain unverified. "
+            "Refresh before retrying.",
+        ])
+
+    return "\n".join(lines)
+
+
 def execute_group_cancellation(
     desk, exchange, accounts, selected, confirmation
 ):
@@ -731,6 +995,11 @@ def execute_group_cancellation(
             return (
                 "⚠️ Cancellation scope is incomplete or ambiguous. "
                 "No cancellation submitted."
+            )
+
+        if exchange.lower() == "hyperliquid":
+            return execute_hyperliquid_cancellation(
+                desk, exchange, current
             )
 
         lines = [
@@ -793,26 +1062,6 @@ def execute_group_cancellation(
                 "dry_run": False,
             })
 
-            explicit_ids = None
-
-            if exchange.lower() == "hyperliquid":
-                explicit_ids = hyperliquid_entry_order_ids(
-                    candidates[0], account
-                )
-
-                if not explicit_ids:
-                    lines.append(
-                        f"⚠️ {account_name(account)}: "
-                        "Incomplete order IDs; stopped."
-                    )
-                    stopped = True
-                    break
-
-                request.update({
-                    "classification": "entry_limit",
-                    "order_ids": explicit_ids,
-                })
-
             attempted_accounts += 1
 
             try:
@@ -853,45 +1102,6 @@ def execute_group_cancellation(
                 and targeted == expected.count
                 and cancelled == expected.count
             )
-
-            if verified and explicit_ids is not None:
-                post = collect_positions_orders(
-                    desk, exchange, [account]
-                )
-
-                remaining_ids = {
-                    str(oid)
-                    for group in post.orders
-                    for owner, row in group.members
-                    if owner == account
-                    for oid in (
-                        field_value(row, "order_ids") or []
-                    )
-                }
-
-                complete_ids = all(
-                    isinstance(
-                        field_value(row, "order_ids"),
-                        (list, tuple),
-                    )
-                    and len(field_value(row, "order_ids"))
-                    == field_value(row, "order_count")
-                    and len({
-                        str(oid)
-                        for oid in field_value(row, "order_ids")
-                    }) == field_value(row, "order_count")
-                    for group in post.orders
-                    for owner, row in group.members
-                    if owner == account
-                )
-
-                verified = (
-                    not post.order_failures
-                    and complete_ids
-                    and not remaining_ids.intersection(
-                        str(oid) for oid in explicit_ids
-                    )
-                )
 
             if verified:
                 verified_accounts += 1

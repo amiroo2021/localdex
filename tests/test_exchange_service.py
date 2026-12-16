@@ -959,8 +959,243 @@ def test_hyperliquid_explicit_id_cancellation():
 
     assert len(desk.writes) == 2
     assert "Verified accounts: 2/2" in result
-    assert "Verified cancelled orders: 4/4" in result
+    assert "Verified absent orders: 4/4" in result
 
     # Protective orders must survive.
     assert desk.rows["a"][0].order_ids == [900]
     assert desk.rows["b"][0].order_ids == [901]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "missing_result",
+        "write_exception",
+        "delayed_verification",
+        "unavailable_verification",
+        "changed_orders",
+        "remaining_orders",
+        "missing_non_target",
+    ],
+)
+def test_hyperliquid_cancellation_reliability(
+    monkeypatch, scenario
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from plugins.exchange.service import (
+        discover_accounts,
+        collect_positions_orders,
+        cancellation_fingerprint,
+        execute_group_cancellation,
+    )
+    from plugins.trade.canonical import CanonicalOrderGroup
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    class ReliabilityDesk:
+        def __init__(self):
+            self.writes = []
+            self.reads = {"a": 0, "b": 0}
+            self.post_reads = {"a": 0, "b": 0}
+            self.rows = {}
+
+            for index, alias in enumerate(("a", "b")):
+                entry = CanonicalOrderGroup(
+                    symbol="VVV",
+                    side="sell",
+                    order_count=2,
+                    total_size="10",
+                    vwap="20",
+                    min_price="19",
+                    max_price="21",
+                    classification="entry_limit",
+                    display_type="SELL LIMIT",
+                    reduce_only=False,
+                    order_ids=[
+                        100 + index * 10,
+                        101 + index * 10,
+                    ],
+                )
+
+                protection = replace(
+                    entry,
+                    order_count=1,
+                    classification="take_profit",
+                    display_type="TAKE PROFIT",
+                    reduce_only=True,
+                    order_ids=[900 + index],
+                )
+
+                self.rows[alias] = [entry, protection]
+
+        def list_accounts(self, exchange):
+            return ["a", "b"]
+
+        def capabilities(self, exchange):
+            return [
+                "positions_orders",
+                "cancel_order_group",
+            ]
+
+        def execute(self, request):
+            alias = request["account"]
+            operation = request["operation"]
+
+            if operation == "positions_orders":
+                self.reads[alias] += 1
+
+                written = any(
+                    r["account"] == alias
+                    for r in self.writes
+                )
+
+                if written:
+                    self.post_reads[alias] += 1
+
+                if alias == "a":
+                    if (
+                        scenario == "changed_orders"
+                        and self.reads[alias] >= 3
+                        and not written
+                    ):
+                        self.rows[alias][0] = replace(
+                            self.rows[alias][0],
+                            order_ids=[100, 999],
+                        )
+
+                    if written:
+                        if (
+                            scenario == "unavailable_verification"
+                            and self.post_reads[alias] < 3
+                        ):
+                            return SimpleNamespace(
+                                success=False
+                            )
+
+                        if (
+                            scenario == "delayed_verification"
+                            and self.post_reads[alias] == 3
+                        ):
+                            self.rows[alias].pop(0)
+
+                return SimpleNamespace(
+                    success=True,
+                    positions=[],
+                    order_groups=list(self.rows[alias]),
+                    data={},
+                )
+
+            assert operation == "cancel_order_group"
+            assert request["dry_run"] is False
+            assert request["classification"] == "entry_limit"
+            assert request["order_ids"] == (
+                self.rows[alias][0].order_ids
+            )
+
+            # Never replay a cancellation write.
+            assert not any(
+                r["account"] == alias
+                for r in self.writes
+            )
+
+            self.writes.append(dict(request))
+
+            if alias == "a":
+                if scenario == "remaining_orders":
+                    pass
+                elif scenario == "delayed_verification":
+                    pass
+                elif scenario == "missing_non_target":
+                    self.rows[alias] = []
+                else:
+                    self.rows[alias].pop(0)
+
+                if scenario == "missing_result":
+                    return SimpleNamespace(
+                        success=False,
+                        cancel_group=None,
+                    )
+
+                if scenario == "write_exception":
+                    raise TimeoutError(
+                        "Simulated lost response"
+                    )
+            else:
+                self.rows[alias].pop(0)
+
+            return SimpleNamespace(
+                success=True,
+                cancel_group=SimpleNamespace(
+                    requested_cancel_count=2,
+                    targeted_order_count=2,
+                    cancelled_order_count=2,
+                    remaining_target_count=0,
+                    verified=True,
+                ),
+            )
+
+    desk = ReliabilityDesk()
+    accounts = discover_accounts(desk, "hyperliquid")
+
+    snapshot = collect_positions_orders(
+        desk, "hyperliquid", accounts
+    )
+
+    group = next(
+        g for g in snapshot.orders
+        if g.classification == "entry_limit"
+    )
+
+    result = execute_group_cancellation(
+        desk,
+        "hyperliquid",
+        accounts,
+        group,
+        cancellation_fingerprint(group),
+    )
+
+    written = [
+        request["account"]
+        for request in desk.writes
+    ]
+
+    # The second account must always be processed.
+    assert "b" in written
+    assert len(written) == len(set(written))
+    assert desk.rows["b"][0].order_ids == [901]
+
+    if scenario == "changed_orders":
+        assert written == ["b"]
+        assert "Verified accounts: 1/2" in result
+        assert "Verified absent orders: 2/4" in result
+
+    elif scenario == "remaining_orders":
+        assert written == ["a", "b"]
+        assert "Verified accounts: 1/2" in result
+        assert "Verified absent orders: 2/4" in result
+
+    elif scenario == "missing_non_target":
+        assert written == ["a", "b"]
+        assert "Verified accounts: 1/2" in result
+        assert "Verified absent orders: 4/4" in result
+        assert "Non-target order preservation" in result
+
+    else:
+        assert written == ["a", "b"]
+        assert "Verified accounts: 2/2" in result
+        assert "Verified absent orders: 4/4" in result
+        assert desk.rows["a"][0].order_ids == [900]
+
+    if scenario in {
+        "delayed_verification",
+        "unavailable_verification",
+    }:
+        assert desk.post_reads["a"] == 3
+
+    if scenario in {
+        "missing_result",
+        "write_exception",
+    }:
+        assert "Reported cancelled: Unknown" in result
+        assert "read-only reconciliation performed" in result
