@@ -1449,7 +1449,7 @@ class TradeWizard:
         info = state.leverage_info
 
         if info is None:
-            return "Leverage: unavailable\\n\\n"
+            return "Leverage: unavailable\n\n"
 
         lines = [
             f"Current leverage: {info.current}x",
@@ -1460,7 +1460,7 @@ class TradeWizard:
         if state.leverage_notice:
             lines.append(state.leverage_notice)
 
-        return "\\n".join(lines) + "\\n\\n"
+        return "\n".join(lines) + "\n\n"
 
     def _leverage_buttons(self, state):
         if not self._leverage_context_valid(state):
@@ -1521,7 +1521,7 @@ class TradeWizard:
 
         return Screen(
             text=(
-                f"⚙️ {state.symbol} — Leverage\\n\\n"
+                f"⚙️ {state.symbol} — Leverage\n\n"
                 + self._leverage_lines(state)
                 + "Select new leverage:"
             ),
@@ -1540,9 +1540,9 @@ class TradeWizard:
 
         return Screen(
             text=(
-                f"Custom leverage — {state.symbol}\\n\\n"
-                f"Enter a whole number from 1 to {info.maximum}.\\n"
-                + (f"\\n{error}" if error else "")
+                f"Custom leverage — {state.symbol}\n\n"
+                f"Enter a whole number from 1 to {info.maximum}.\n"
+                + (f"\n{error}" if error else "")
             ),
             buttons=[[
                 _button_row(*BUTTON_BACK),
@@ -1586,12 +1586,12 @@ class TradeWizard:
 
         return Screen(
             text=(
-                "Confirm Leverage Change\\n\\n"
-                f"Exchange: {state.exchange}\\n"
-                f"Account: {state.account}\\n"
-                f"Symbol: {state.symbol}\\n"
-                f"Leverage: {info.current}x → {target}x\\n"
-                f"Margin mode: {info.margin_mode} (unchanged)\\n\\n"
+                "Confirm Leverage Change\n\n"
+                f"Exchange: {state.exchange}\n"
+                f"Account: {state.account}\n"
+                f"Symbol: {state.symbol}\n"
+                f"Leverage: {info.current}x → {target}x\n"
+                f"Margin mode: {info.margin_mode} (unchanged)\n\n"
                 "This changes the live exchange setting and may "
                 "affect existing positions, margin and liquidation risk."
             ),
