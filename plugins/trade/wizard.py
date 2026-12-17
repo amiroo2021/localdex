@@ -3337,14 +3337,14 @@ class TradeWizard:
             request["total_volume_underlying"] = state.ladder.get("total_volume_underlying")
             request["volume_unit"] = state.ladder.get("qty_unit") or ""
             request["contract_size"] = state.ladder.get("contract_size") or ""
-        if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi"}:
+        if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi", "apex"}:
             # Mark before calling the blocking desk: concurrent Confirm
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
         try:
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
-            if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi"}:
+            if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi", "apex"}:
                 state.state = "ladder_result"
 
             if state.exchange == "hibachi":
@@ -3434,6 +3434,32 @@ class TradeWizard:
                     _render_error_lines(
                         response.error,
                         "Ladder submission stopped."
+                    )
+                )
+        elif response.exchange == "apex" and ladder_obj is not None:
+            lines.extend([
+                "",
+                "ApeX Ladder Result",
+                f"Status: {ladder_obj.status}",
+                f"Requested: {ladder_obj.requested_order_count}",
+                f"Acknowledged: {ladder_obj.accepted_child_count or 0}",
+                f"Rejected: {ladder_obj.rejected_child_count or 0}",
+                f"Uncertain: {ladder_obj.uncertain_child_count or 0}",
+                f"Not attempted: {ladder_obj.not_attempted_child_count or 0}",
+                f"Requested volume: {ladder_obj.requested_volume}",
+                f"Acknowledged volume: {ladder_obj.submitted_volume}",
+            ])
+            if ladder_obj.exchange_reason:
+                lines.append(f"Reason: {ladder_obj.exchange_reason}")
+            if not ladder_obj.verified:
+                lines.append(
+                    "Do not resubmit the entire ladder. "
+                    "Check existing orders and fills first."
+                )
+            if not response.success:
+                lines.extend(
+                    _render_error_lines(
+                        response.error, "Ladder submission stopped."
                     )
                 )
         elif response.exchange == "pacifica" and ladder_obj is not None:

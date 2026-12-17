@@ -4499,6 +4499,11 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     # - TradFi/stock: serial create_order_v3 (batch path has no stockContract lookup
     #   in apexomni and raises NoneType.get on settleAssetId).
     accepted_child_count = 0
+    accepted_volume = Decimal("0")
+    rejected_child_count = 0
+    attempted_count = 0
+    exchange_reason = None
+    rate_limited = False
     child_order_ids: List[int] = []
     batches: List[Dict[str, Any]] = []
     try:
@@ -4507,6 +4512,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             accepted_in_batch = 0
             first_error: Optional[str] = None
             for c in children:
+                attempted_count += 1
                 sdk_side = "BUY" if str(c["side"]).lower() == "buy" else "SELL"
                 try:
                     raw = client.create_order_v3(
@@ -4538,6 +4544,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     child_order_ids.append(oid)  # type: ignore[arg-type]
                 accepted_in_batch += 1
                 accepted_child_count += 1
+                accepted_volume += Decimal(str(c["size"]))
                 try:
                     emit_progress(
                         request.get("on_progress"),
@@ -4583,69 +4590,189 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     taker_fee_rate=_per_child_taker_fee_rate,
                     maker_fee_rate=_per_child_maker_fee_rate,
                 ) for c in chunk]
-                response = client.create_batch_orders_v3(models)
-                batch_rows = _extract_batch_rows(response)
+                attempted_count += len(chunk)
                 batch_index = len(batches)
-                accepted_in_batch = 0
-                for response_row in batch_rows:
-                    if not isinstance(response_row, Mapping):
+                accepted = {}
+                rejected = set()
+                reasons = []
+                try:
+                    response = client.create_batch_orders_v3(models)
+                    batch_rows = _extract_batch_rows(response)
+                except Exception as exc:
+                    response = None
+                    batch_rows = []
+                    reasons.append(
+                        f"Batch submission exception: {type(exc).__name__}"
+                    )
+                    rate_limited = _apex_response_signals_rate_limit(
+                        str(exc)
+                    )
+
+                rate_limited = (
+                    rate_limited
+                    or _apex_response_signals_rate_limit(response)
+                )
+
+                by_client = {
+                    str(c["client_id"]): c for c in chunk
+                }
+                seen_ids = {str(oid) for oid in child_order_ids}
+
+                positional = (
+                    len(batch_rows) == len(chunk)
+                    and all(
+                        not row.get("clientId")
+                        and not row.get("clientOrderId")
+                        and not row.get("error")
+                        and not row.get("code")
+                        and (row.get("id") or row.get("orderId"))
+                        for row in batch_rows
+                    )
+                )
+
+                for index, row in enumerate(batch_rows):
+                    rate_limited = (
+                        rate_limited
+                        or _apex_response_signals_rate_limit(row)
+                    )
+
+                    oid = row.get("id") or row.get("orderId")
+                    if row.get("error") or (
+                        row.get("code") and not oid
+                    ):
+                        rejected_cid = str(
+                            row.get("clientId")
+                            or row.get("clientOrderId")
+                            or ""
+                        )
+                        if rejected_cid in by_client and (
+                            str(oid or "").strip().lower()
+                            in {"", "0", "none", "null", "false"}
+                        ):
+                            rejected.add(rejected_cid)
+
+                        reasons.append(sanitize_error_message(str(
+                            row.get("msg")
+                            or row.get("message")
+                            or row.get("error")
+                            or f"code={row.get('code')}"
+                        )))
                         continue
-                    if response_row.get("error") or (response_row.get("code")
-                                                      and "orderId" not in response_row
-                                                      and "id" not in response_row):
-                        batches.append({
-                            "batch_index": batch_index,
-                            "submitted": len(chunk),
-                            "accepted": accepted_in_batch,
-                            "ok": False,
-                            "reason": response_row.get("error") or response_row.get("msg")
-                                                      or f"code={response_row.get('code')}",
-                        })
-                        continue
-                    raw_oid = response_row.get("id") or response_row.get("orderId")
-                    if raw_oid is None:
-                        continue
+
+                    cid = str(
+                        row.get("clientId")
+                        or row.get("clientOrderId")
+                        or ""
+                    )
+                    if not cid and positional:
+                        cid = str(chunk[index]["client_id"])
+
+                    if (
+                        cid in by_client
+                        and oid
+                        and str(oid) not in seen_ids
+                        and cid not in accepted
+                    ):
+                        accepted[cid] = oid
+                        seen_ids.add(str(oid))
+
+                # One read-only reconciliation snapshot for an
+                # incomplete batch. Never resend ambiguous children.
+                if len(accepted) < len(chunk):
+                    fn = (
+                        getattr(client, "open_orders_v3", None)
+                        or getattr(client, "open_orders", None)
+                    )
+                    if callable(fn):
+                        try:
+                            visible = _extract_batch_rows(fn())
+                            for row in visible:
+                                cid = str(
+                                    row.get("clientId")
+                                    or row.get("clientOrderId")
+                                    or ""
+                                )
+                                oid = row.get("id") or row.get("orderId")
+                                if (
+                                    cid in by_client
+                                    and cid not in accepted
+                                    and oid
+                                    and str(oid) not in seen_ids
+                                ):
+                                    accepted[cid] = oid
+                                    seen_ids.add(str(oid))
+                        except Exception:
+                            pass
+
+                for cid, oid in accepted.items():
                     try:
-                        child_order_ids.append(int(raw_oid))
-                        accepted_in_batch += 1
-                        accepted_child_count += 1
-                        try:
-                            emit_progress(
-                                request.get("on_progress"),
-                                status="submitting",
-                                placed=accepted_child_count,
-                                total=order_count,
-                            )
-                        except Exception:
-                            # Progress is observational only.
-                            pass
+                        child_order_ids.append(int(oid))
                     except (TypeError, ValueError):
-                        child_order_ids.append(raw_oid)  # type: ignore[arg-type]
-                        accepted_in_batch += 1
-                        accepted_child_count += 1
-                        try:
-                            emit_progress(
-                                request.get("on_progress"),
-                                status="submitting",
-                                placed=accepted_child_count,
-                                total=order_count,
-                            )
-                        except Exception:
-                            # Progress is observational only.
-                            pass
+                        child_order_ids.append(oid)
+
+                    accepted_child_count += 1
+                    accepted_volume += Decimal(
+                        str(by_client[cid]["size"])
+                    )
+
+                rejected.difference_update(accepted)
+                rejected_child_count += len(rejected)
+
+                accepted_in_batch = len(accepted)
+                complete = accepted_in_batch == len(chunk)
+
                 batches.append({
                     "batch_index": batch_index,
                     "submitted": len(chunk),
                     "accepted": accepted_in_batch,
-                    "ok": accepted_in_batch == len(chunk) and len(batch_rows) == len(chunk),
+                    "ok": complete,
                     "response_count": len(batch_rows),
+                    "reason": "; ".join(list(dict.fromkeys(reasons))[:3]) or None,
                 })
+
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=accepted_child_count,
+                        total=order_count,
+                    )
+                except Exception:
+                    pass
+
+                if not complete or rate_limited:
+                    logger.warning(
+                        "ApeX incomplete ladder batch: "
+                        "batch=%s requested=%s acknowledged=%s "
+                        "rejected=%s uncertain=%s rate_limited=%s",
+                        batch_index + 1,
+                        len(chunk),
+                        accepted_in_batch,
+                        len(rejected),
+                        max(
+                            0,
+                            len(chunk)
+                            - accepted_in_batch
+                            - len(rejected),
+                        ),
+                        rate_limited,
+                    )
+
+                    exchange_reason = (
+                        "; ".join(list(dict.fromkeys(reasons))[:3])
+                        or (
+                            "Exchange rate limit reached"
+                            if rate_limited
+                            else "Incomplete batch acknowledgement"
+                        )
+                    )
+                    break
     except Exception as exc:  # noqa: BLE001
         ladder = CanonicalLadderResult(
             symbol=symbol, side=requested_side, distribution=distribution,
             requested_order_count=order_count, submitted_order_count=accepted_child_count,
             requested_volume=_format_decimal(total_volume),
-            submitted_volume=_format_decimal(kept_volume),
+            submitted_volume=_format_decimal(accepted_volume),
             batch_count=len(batches),
             verified=False, partial=accepted_child_count > 0,
             status="partial" if accepted_child_count > 0 else "failed",
@@ -4654,6 +4781,15 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             omitted_below_minimum=omitted_below_minimum,
             child_order_ids=child_order_ids or None,
             batches=batches or None,
+            rate_limited=rate_limited,
+            exchange_reason=exchange_reason,
+            rejected_child_count=rejected_child_count,
+            uncertain_child_count=max(
+                0, attempted_count - accepted_child_count - rejected_child_count
+            ),
+            not_attempted_child_count=max(
+                0, order_count - attempted_count
+            ),
         )
         return make_failure(
             operation="ladder", exchange=name, account=credentials["account"],
@@ -4663,13 +4799,18 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         )
 
     verified = accepted_child_count == kept_count
-    status = "success" if verified else "partial"
+    status = (
+        "success" if verified
+        else "partial" if accepted_child_count
+        else "uncertain" if attempted_count
+        else "failed"
+    )
     ladder = CanonicalLadderResult(
         symbol=symbol, side=requested_side, distribution=distribution,
         requested_order_count=order_count,
         submitted_order_count=accepted_child_count,
         requested_volume=_format_decimal(total_volume),
-        submitted_volume=_format_decimal(kept_volume),
+        submitted_volume=_format_decimal(accepted_volume),
         batch_count=len(batches),
         verified=verified,
         partial=not verified,
@@ -4679,30 +4820,66 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         omitted_below_minimum=omitted_below_minimum,
         child_order_ids=child_order_ids or None,
         batches=batches or None,
+            rate_limited=rate_limited,
+            exchange_reason=exchange_reason,
+            rejected_child_count=rejected_child_count,
+            uncertain_child_count=max(
+                0, attempted_count - accepted_child_count - rejected_child_count
+            ),
+            not_attempted_child_count=max(
+                0, order_count - attempted_count
+            ),
     )
     return make_success(operation="ladder", exchange=name,
                         account=credentials["account"], ladder=ladder)
 
 
 def _extract_batch_rows(response: Any) -> List[Mapping[str, Any]]:
-    """Normalize Apex's create_batch_orders_v3 response to a flat list of
-    per-child result rows.
-
-    Apex's SDK returns ``{"data": [...]}`` or ``{"orders": [...]}`` or
-    a bare list depending on the version. Each row may itself be either a
-    success row (with ``id`` / ``orderId``) or an error row (with
-    ``code`` / ``msg``).
-    """
+    """Normalize flat and nested ApeX batch response envelopes."""
     if isinstance(response, list):
-        return [r for r in response if isinstance(r, Mapping)]
-    if isinstance(response, Mapping):
-        for key in ("data", "orders", "batchOrders"):
-            value = response.get(key)
-            if isinstance(value, list):
-                return [r for r in value if isinstance(r, Mapping)]
-        # Fall back: the entire response itself is a single row.
-        return [response]
-    return []
+        rows = []
+        for raw in response:
+            if not isinstance(raw, Mapping):
+                continue
+            row = dict(raw)
+            if "successOrderId" in row:
+                success_id = row.get("successOrderId")
+                if str(success_id or "").strip().lower() not in {
+                    "", "0", "none", "null", "false",
+                }:
+                    row["orderId"] = success_id
+            if row.get("errorMsg"):
+                row["error"] = row["errorMsg"]
+            rows.append(row)
+        return rows
+
+    if not isinstance(response, Mapping):
+        return []
+
+    if (
+        response.get("id")
+        or response.get("orderId")
+        or response.get("successOrderId")
+        or response.get("error")
+        or response.get("errorMsg")
+    ):
+        return _extract_batch_rows([response])
+
+    for key in (
+        "data",
+        "orders",
+        "batchOrders",
+        "createOrderResult",
+        "results",
+    ):
+        value = response.get(key)
+        if isinstance(value, (list, Mapping)):
+            rows = _extract_batch_rows(value)
+            if rows:
+                return rows
+
+    return [response]
+
 
 
 class _ApexLadderOrder:
