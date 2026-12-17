@@ -5,9 +5,13 @@ from decimal import Decimal as D
 import pytest
 
 from plugins.trade.agents.x_hibachi_agent import (
-    _build_hibachi_ladder_order_requests,
-    _validate_hibachi_ladder_children,
+    _hibachi_ladder_constraint_snapshot,
     _HIBACHI_LADDER_MIN_VALID_CHILDREN,
+)
+
+
+from plugins.trade.ladder_math import (
+    prepare_futures_ladder_plan,
 )
 
 
@@ -33,14 +37,45 @@ def build(
     if end is None:
         end = "50000" if side == "buy" else "60000"
 
-    return _build_hibachi_ladder_order_requests(
-        descriptor=MARKET if descriptor is None else descriptor,
-        side=side,
-        distribution=distribution,
-        order_count=count,
-        total_volume=D(total),
-        start_price=D(start),
-        end_price=D(end),
+    market = {
+        "id": 1,
+        "symbol": "BTC/USDT-P",
+        "underlying_decimals": 8,
+        "settlement_decimals": 6,
+        **(MARKET if descriptor is None else descriptor),
+    }
+
+    snapshot = _hibachi_ladder_constraint_snapshot(
+        market, {"account_id": "123"}
+    )
+
+    request = {
+        "exchange": "hibachi",
+        "account": "test",
+        "symbol": "BTC",
+        "side": side,
+        "distribution": distribution,
+        "order_count": count,
+        "total_volume": total,
+        "start_price": start,
+        "end_price": end,
+    }
+
+    plan = prepare_futures_ladder_plan(
+        request, snapshot
+    )
+
+    children = [
+        {
+            "price": D(child["price"]),
+            "quantity": D(child["size"]),
+        }
+        for child in plan["children"]
+    ]
+
+    return children, sum(
+        (child["quantity"] for child in children),
+        D("0"),
     )
 
 
@@ -291,19 +326,20 @@ def test_distribution_alias():
     "distribution",
     ["uniform", "half_gaussian", "gaussian"],
 )
-def test_existing_validator_compatibility(distribution):
+def test_central_child_constraints(distribution):
     children, _ = build(distribution=distribution)
 
-    validated = _validate_hibachi_ladder_children(
-        children,
-        min_order_size=D("0.001"),
-        min_notional=D("0"),
-        tick_size=D("0.1"),
-        step_size=D("0.001"),
-    )
+    assert len(children) == 10
 
-    assert len(validated) == len(children)
-    assert all(child["valid"] for child in validated)
+    assert len({
+        child["price"] for child in children
+    }) == len(children)
+
+    for child in children:
+        assert child["price"] > 0
+        assert child["quantity"] >= D("0.001")
+        assert child["price"] % D("0.1") == 0
+        assert child["quantity"] % D("0.001") == 0
 
 
 def test_minimum_children_preserved():

@@ -329,6 +329,26 @@ def test_wire_quantity_precision_loss():
         )
 
 
+def confirmed_test_request(**overrides):
+    """Simulate central preparation and user confirmation."""
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    req = request(**overrides)
+    req.setdefault("account", "offline-test")
+    req.setdefault("exchange", Q.name)
+    req["operation"] = "ladder"
+
+    instrument = Q._qfex_ladder_constraint_snapshot(market())
+
+    req["confirmed_plan"] = prepare_futures_ladder_plan(
+        req, instrument
+    )
+
+    return req
+
+
 def request(**overrides):
     args = {
         "symbol": "SOL",
@@ -479,7 +499,7 @@ def test_successful_submission(
 
     result = Q._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             distribution=distribution,
             total_volume="10.0009",
         ),
@@ -560,7 +580,7 @@ def test_partial_submission(offline_agent):
 
     result = Q._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=3,
             total_volume="3",
         ),
@@ -596,7 +616,7 @@ def test_unverified_child_not_counted(offline_agent):
 
     result = Q._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=2,
             total_volume="2",
         ),
@@ -699,7 +719,7 @@ def test_single_child_submission(offline_agent):
 
     result = Q._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=1,
             total_volume="1",
             start_price="100",
@@ -724,7 +744,7 @@ def test_200_child_execution(offline_agent):
 
     result = Q._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=200,
             total_volume="200",
         ),
@@ -755,10 +775,19 @@ def test_reconciliation_failure_warns_against_replay(
 
     result = Q._ladder(
         "offline-test",
-        request(order_count=3, total_volume="3"),
+        confirmed_test_request(order_count=3, total_volume="3"),
     )
 
     assert result.error is not None
     assert not result.ladder.verified
     assert submit.call_count == 3
     assert "may already exist" in result.error.message
+
+
+def test_unconfirmed_ladder_never_submits(offline_agent):
+    row, metadata, submit = offline_agent
+
+    result = Q._ladder("offline-test", request())
+
+    assert result.error is not None
+    submit.assert_not_called()

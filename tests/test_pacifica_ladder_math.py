@@ -10,6 +10,75 @@ from plugins.trade.ladder_math import (
 )
 
 
+
+def _central_pacifica_children(
+    *,
+    symbol,
+    side,
+    distribution,
+    order_count,
+    total_volume,
+    start_price,
+    end_price,
+    size_increment,
+    price_increment,
+    min_qty=None,
+    min_notional=None,
+):
+    from decimal import Decimal
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    snapshot = P._pacifica_ladder_constraint_snapshot(
+        symbol,
+        size_increment,
+        price_increment,
+        min_qty,
+        min_notional,
+    )
+
+    request = {
+        "exchange": "pacifica",
+        "account": "offline-test",
+        "symbol": symbol,
+        "side": side,
+        "distribution": distribution,
+        "order_count": order_count,
+        "total_volume": total_volume,
+        "start_price": start_price,
+        "end_price": end_price,
+    }
+
+    result = prepare_futures_ladder_plan(
+        request, snapshot
+    )
+
+    children = [
+        {
+            "symbol": symbol,
+            "side": side,
+            "size": P._format_market_value(
+                Decimal(child["size"]),
+                size_increment,
+            ),
+            "price": P._format_market_value(
+                Decimal(child["price"]),
+                price_increment,
+            ),
+            "client_order_id": None,
+        }
+        for child in result["children"]
+    ]
+
+    kept_volume = sum(
+        (Decimal(child["size"]) for child in children),
+        Decimal("0"),
+    )
+
+    return children, kept_volume, 0, len(children)
+
+
 def plan(**overrides):
     args = dict(
         symbol="SOL",
@@ -23,7 +92,7 @@ def plan(**overrides):
         price_increment=D("0.01"),
     )
     args.update(overrides)
-    return P._ladder_build_children(**args)
+    return _central_pacifica_children(**args)
 
 
 @pytest.mark.parametrize(

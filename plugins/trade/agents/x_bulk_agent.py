@@ -1366,8 +1366,12 @@ def _instrument_entry(row: Mapping[str, Any]) -> Dict[str, Any]:
         "quote": quote,
         "display_name": f"{sym} ({base}/{quote})" if base and quote else sym,
         "price_increment": str(row.get("tickSize") or ""),
-        "size_increment": str(row.get("lotSize") or ""),
-        "minimum_size": str(row.get("lotSize") or ""),
+        "size_increment": str(
+            row.get("sizeIncrement", row.get("lotSize")) or ""
+        ),
+        "minimum_size": str(
+            row.get("sizeIncrement", row.get("lotSize")) or ""
+        ),
         "min_notional": str(row.get("minNotional") or ""),
         "status": str(row.get("status") or ""),
     }
@@ -1993,103 +1997,6 @@ def _quantize_down(value: Decimal, step: Decimal) -> Decimal:
     return units * step
 
 
-def _ladder_children(
-    request: Mapping[str, Any],
-    row: Mapping[str, Any],
-) -> list[tuple[Decimal, Decimal]]:
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        build_ladder_prices,
-    )
-
-    raw_count = _decimal(request.get("order_count"))
-    total = _decimal(request.get("total_volume"))
-    start = _decimal(request.get("start_price"))
-    end = _decimal(request.get("end_price"))
-
-    if not all(
-        value.is_finite() and value > 0
-        for value in (raw_count, total, start, end)
-    ):
-        raise ValueError("INVALID_LADDER_REQUEST")
-
-    if raw_count != raw_count.to_integral_value():
-        raise ValueError("INVALID_ORDER_COUNT")
-
-    count = int(raw_count)
-
-    side = str(request.get("side") or "").strip().lower()
-
-    if side not in {"buy", "sell"}:
-        raise ValueError("INVALID_SIDE")
-
-    if count > 1:
-        if side == "buy" and end >= start:
-            raise ValueError("INVALID_LADDER_DIRECTION")
-        if side == "sell" and end <= start:
-            raise ValueError("INVALID_LADDER_DIRECTION")
-
-    distribution = str(
-        request.get("distribution") or "uniform"
-    ).strip().lower()
-
-    if distribution not in {
-        "uniform", "half_gaussian", "gaussian"
-    }:
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-
-    tick = _decimal(row.get("tickSize"), "0")
-    lot = _decimal(row.get("lotSize"), "0")
-
-    if not tick.is_finite() or tick <= 0:
-        raise ValueError("INVALID_PRICE_INCREMENT")
-
-    if not lot.is_finite() or lot <= 0:
-        raise ValueError("INVALID_SIZE_INCREMENT")
-
-    min_notional = _decimal(row.get("minNotional"), "0")
-
-    if not min_notional.is_finite() or min_notional < 0:
-        raise ValueError("INVALID_MIN_NOTIONAL")
-
-    prices = build_ladder_prices(
-        start_price=start,
-        end_price=end,
-        order_count=count,
-        price_increment=tick,
-        rounding="down",
-        single_order="start",
-        allow_duplicate_prices=True,
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total,
-        size_increment=lot,
-        distribution=distribution,
-        min_qty=lot,
-        min_notional=min_notional,
-    )
-
-    if len(prices) != count or len(sizes) != count:
-        raise ValueError("INVALID_LADDER_CHILD_COUNT")
-
-    if sum(sizes) > total:
-        raise ValueError("LADDER_VOLUME_EXCEEDED")
-
-    children = list(zip(prices, sizes))
-
-    for price, size in children:
-        if price <= 0 or size <= 0:
-            raise ValueError("INVALID_LADDER_CHILD")
-        if price % tick != 0:
-            raise ValueError("INVALID_CHILD_PRICE_INCREMENT")
-        if size % lot != 0:
-            raise ValueError("INVALID_CHILD_SIZE_INCREMENT")
-        if price * size < min_notional:
-            raise ValueError("CHILD_BELOW_MIN_NOTIONAL")
-
-    return children
 
 
 
@@ -2113,11 +2020,56 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
     symbol = str(row.get("symbol") or "").strip()
     side = str(request.get("side") or "").strip().lower()
     if side not in {"buy", "sell"}:
-        return make_failure("ladder", name, account, "INVALID_SIDE", "Side must be buy or sell.")
+        return make_failure(str(request.get("operation") or "ladder"), name, account, "INVALID_SIDE", "Side must be buy or sell.")
+    from ..ladder_math import (
+        prepare_futures_ladder_plan,
+        confirmed_futures_children,
+    )
+
+    operation = str(request.get("operation") or "ladder")
+
     try:
-        children = _ladder_children(request, row)
-    except Exception as exc:  # noqa: BLE001
-        return make_failure("ladder", name, account, "INVALID_LADDER_REQUEST", sanitize_error_message(str(exc)))
+        instrument = _bulk_ladder_constraint_snapshot(row)
+        routed = dict(request, exchange=name, account=account)
+
+        if operation == "plan_ladder":
+            plan = prepare_futures_ladder_plan(
+                routed, instrument
+            )
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError("CONFIRMED_LADDER_PLAN_REQUIRED")
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, instrument
+        )
+
+        children = list(zip(prices, sizes))
+
+        for price, size in children:
+            if (
+                Decimal(str(float(price))) != price
+                or Decimal(str(float(size))) != size
+            ):
+                raise ValueError("NATIVE_ENCODING_NOT_EXACT")
+
+    except Exception as exc:
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code="INVALID_LADDER_PLAN",
+            message=sanitize_error_message(str(exc)),
+        )
+
     actions = [
         {"l": {"c": symbol, "b": side == "buy", "px": float(price), "sz": float(size), "tif": "GTC", "r": False, "i": False}}
         for price, size in children
@@ -2151,6 +2103,45 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
                 batch_index=batch_index,
             )
             last_payload = payload
+
+            # Temporary Bulk ladder response diagnostics.
+            try:
+                diagnostic_tags = {}
+                diagnostic_reasons = []
+                diagnostic_lengths = []
+
+                def inspect_statuses(value):
+                    if isinstance(value, Mapping):
+                        for key, inner in value.items():
+                            if key == "statuses" and isinstance(inner, list):
+                                diagnostic_lengths.append(len(inner))
+                            if key in _STATUS_RANK:
+                                diagnostic_tags[key] = diagnostic_tags.get(key, 0) + 1
+                            if key in {"reason", "message", "error"} and isinstance(inner, str):
+                                diagnostic_reasons.append(_redact(inner, credentials))
+                            if isinstance(inner, (Mapping, list)):
+                                inspect_statuses(inner)
+                    elif isinstance(value, list):
+                        for item in value:
+                            inspect_statuses(item)
+
+                inspect_statuses(payload)
+
+                logger.warning(
+                    "BULK_LADDER_DIAGNOSTIC batch=%s requested=%s "
+                    "status=%s status_lengths=%s tags=%s "
+                    "unique_ids=%s reasons=%s",
+                    batch_index + 1,
+                    len(batch_actions),
+                    _extract_status(payload) if isinstance(payload, Mapping) else "",
+                    diagnostic_lengths,
+                    diagnostic_tags,
+                    len(_bulk_order_ids_from_payload(payload)),
+                    list(dict.fromkeys(diagnostic_reasons))[:10],
+                )
+            except Exception:
+                pass
+
             ok = _payload_ok(payload)
             batch_meta["ok"] = ok
             batch_meta["bulk_status"] = _extract_status(payload) if isinstance(payload, Mapping) else None
@@ -2270,8 +2261,22 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
         try:
             after = _live_account(credentials)
             live_orders = _orders_for(after, symbol, side)
-            submitted = len(live_orders)
-            verified = submitted >= min(len(children), accepted_actions, requested) and accepted_actions >= len(children)
+            expected_ids = {
+                str(value) for value in accepted_order_ids
+                if value not in (None, "")
+            }
+            live_ids = {
+                str(row[key])
+                for row in live_orders
+                for key in ("orderId", "order_id", "oid", "id")
+                if row.get(key) not in (None, "")
+            }
+            submitted = accepted_actions
+            verified = (
+                accepted_actions == requested
+                and len(expected_ids) == requested
+                and expected_ids.issubset(live_ids)
+            )
         except Exception as exc:  # noqa: BLE001
             verification_error = sanitize_error_message(str(exc))
             submitted = accepted_actions
@@ -2295,7 +2300,7 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             requested_order_count=requested,
             submitted_order_count=submitted,
             requested_volume=requested_volume,
-            submitted_volume=_plain_decimal(accepted_volume if accepted_actions else planned_volume if status != "failed" else "0"),
+            submitted_volume=_plain_decimal(accepted_volume),
             batch_count=len(batches),
             verified=verified,
             partial=partial or (not verified and accepted_actions > 0),
@@ -2340,7 +2345,7 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
     if accepted_actions > 0:
         return make_success("ladder", name, account, ladder=result, data=data)
     fail_text = first_error or (json.dumps(last_payload, sort_keys=True)[:500] if last_payload is not None else "ladder failed")
-    return make_failure("ladder", name, account, "LADDER_FAILED", _redact(str(fail_text), credentials), ladder=result)
+    return make_failure(str(request.get("operation") or "ladder"), name, account, "LADDER_FAILED", _redact(str(fail_text), credentials), ladder=result)
 
 
 def _cancel_order_group(credentials: Mapping[str, str], account: str, request: Mapping[str, Any]) -> CanonicalResponse:
@@ -5327,7 +5332,7 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             return _market_price(credentials, account, request)
         if operation == "new_order":
             return _new_order(credentials, account, request)
-        if operation == "ladder":
+        if operation in {"ladder", "plan_ladder"}:
             return _ladder(credentials, account, request)
         if operation == "cancel_order_group":
             return _cancel_order_group(credentials, account, request)
@@ -5351,3 +5356,46 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             code="BULK_REQUEST_FAILED",
             message=_redact(exc, credentials),
         )
+
+
+def _bulk_ladder_constraint_snapshot(row):
+    tick = _decimal(row.get("tickSize"), "0")
+    lot = _decimal(
+        row.get("sizeIncrement", row.get("lotSize")),
+        "0",
+    )
+    minimum = _decimal(row.get("minNotional"), "0")
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+    if not lot.is_finite() or lot <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+    if not minimum.is_finite() or minimum < 0:
+        raise ValueError("INVALID_MIN_NOTIONAL")
+
+    return {
+        "symbol": str(row.get("symbol") or "").strip(),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(lot),
+        "maximum_size": "0",
+        "minimum_notional": str(minimum),
+        "trading_status": str(row.get("status") or ""),
+        "price_rounding": "down",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "").strip()
+    credentials = _lookup_credentials(account)
+
+    if not credentials:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    row = _find_market(
+        credentials, request.get("symbol")
+    )
+
+    return _bulk_ladder_constraint_snapshot(row)

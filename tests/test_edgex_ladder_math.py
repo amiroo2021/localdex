@@ -21,9 +21,51 @@ def request(side="buy", distribution="uniform",
     return result
 
 
+
+def _central_edgex_children(
+    request, tick, increment, min_size
+):
+    from decimal import Decimal
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    snapshot = edge._edgex_ladder_constraint_snapshot(
+        "1",
+        "BTC",
+        Decimal(str(tick)),
+        Decimal(str(increment)),
+        Decimal(str(min_size)),
+        {"account": "offline-test"},
+    )
+
+    routed = dict(
+        request,
+        exchange="edgex",
+        account="offline-test",
+        symbol="BTC",
+    )
+
+    routed["distribution"] = str(
+        routed.get("distribution") or "uniform"
+    ).strip().lower().replace(" ", "_")
+
+    plan = prepare_futures_ladder_plan(
+        routed, snapshot
+    )
+
+    return [
+        (
+            Decimal(child["price"]),
+            Decimal(child["size"]),
+        )
+        for child in plan["children"]
+    ]
+
+
 def children(req, tick="0.1", step="0.001",
              minimum="0.001"):
-    return edge._ladder_children(
+    return _central_edgex_children(
         req, D(tick), D(step), D(minimum)
     )
 

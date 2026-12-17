@@ -2122,13 +2122,86 @@ class TradeWizard:
         native = self._candidate_symbol(entry)
         if not native:
             return self._render_instrument_unresolved(chat_key)
-        info = dict(state.resolved_instrument or {})
-        info["symbol"] = native
+        previous = state.resolved_instrument or {}
+
+        # Never inherit metadata from another instrument.
+        if str(previous.get("symbol") or "") == native:
+            info = {
+                key: value
+                for key, value in previous.items()
+                if key != "candidates"
+            }
+        else:
+            info = {}
+
         if isinstance(entry, dict):
             for key, value in entry.items():
                 if value not in (None, "") and key != "candidates":
                     info[key] = value
+
+        exchange = str(state.exchange or "").strip()
+        account = str(state.account or "").strip()
+
+        # Refresh the exact selected instrument for ladder planning.
+        # Preserve the existing MT5-specific resolution workflow.
+        if state.flow == "ladder" and not self._is_mt5(state):
+            caps, capability_error = self._instrument_lookup_capabilities(
+                exchange
+            )
+
+            if capability_error is not None:
+                return Screen(
+                    text="Instrument capabilities unavailable. Select again.",
+                    buttons=[
+                        [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+                    ],
+                    state=state.state,
+                )
+
+            if "resolve_instrument" in caps:
+                try:
+                    response = self._call_resolve_instrument(
+                        exchange, account, native
+                    )
+                    resolved = self._extract_resolved_native(response)
+
+                    if (
+                        not getattr(response, "success", False)
+                        or resolved != native
+                    ):
+                        raise ValueError("Selected instrument could not be resolved")
+
+                    fresh = self._instrument_payload(response)
+
+                    # Keep only candidate quote information when the
+                    # authoritative resolver does not provide it.
+                    for key in ("price", "bid", "ask"):
+                        if fresh.get(key) in (None, ""):
+                            if info.get(key) not in (None, ""):
+                                fresh[key] = info[key]
+
+                    info = fresh
+
+                except Exception:
+                    return Screen(
+                        text=(
+                            "Unable to retrieve selected instrument properties. "
+                            "Please select the instrument again."
+                        ),
+                        buttons=[
+                            [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+                        ],
+                        state=state.state,
+                    )
+
+        info["symbol"] = native
+        info["requested_symbol"] = state.requested_symbol or native
         state.resolved_instrument = info
+
+        # A previously prepared ladder cannot survive a new selection.
+        if state.flow == "ladder":
+            state.ladder.pop("confirmed_plan", None)
+            state.ladder.pop("plan", None)
         if self._is_mt5(state) and isinstance(entry, dict):
             if state.flow == "ladder":
                 for key in ("contract_size", "volume_step", "bid", "ask", "tick_size"):
@@ -3107,9 +3180,75 @@ class TradeWizard:
             state="awaiting_ladder_end_price",
         )
 
+    def _uses_agent_ladder_planning(self, state) -> bool:
+        """Enable centralized planning for migrated adapters."""
+        from plugins.trade.tradedesk import (
+            uses_agent_ladder_planning,
+        )
+
+        return uses_agent_ladder_planning(state.exchange)
+
+    def _prepare_agent_ladder_plan(self, state):
+        """Request the exact executable child plan from the agent."""
+        ladder = state.ladder
+
+        request = {
+            "operation": "plan_ladder",
+            "exchange": state.exchange or "",
+            "account": state.account or "",
+            "symbol": ladder.get("symbol") or state.symbol or "",
+            "side": ladder.get("side") or "",
+            "distribution": ladder.get("distribution") or "",
+            "order_count": ladder.get("order_count") or "",
+            "total_volume": ladder.get("total_volume") or "",
+            "start_price": ladder.get("start_price") or "",
+            "end_price": ladder.get("end_price") or "",
+        }
+
+        return self._desk.plan_ladder(request)
+
     def _render_ladder_confirm(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
         ladder = state.ladder
+
+        if self._uses_agent_ladder_planning(state):
+            ladder.pop("confirmed_plan", None)
+
+            try:
+                response = self._prepare_agent_ladder_plan(state)
+            except Exception:
+                response = None
+
+            data = getattr(response, "data", None)
+            plan = data.get("plan") if isinstance(data, dict) else None
+
+            if (
+                not getattr(response, "success", False)
+                or not isinstance(plan, dict)
+                or not isinstance(plan.get("children"), list)
+                or not plan["children"]
+            ):
+                error = getattr(response, "error", None)
+                message = str(
+                    getattr(error, "message", "")
+                    or "Unable to calculate ladder."
+                )
+
+                state.state = "ladder_confirm"
+
+                return Screen(
+                    text=(
+                        "Ladder cannot be confirmed.\n\n"
+                        + message
+                        + "\n\nNo orders submitted."
+                    ),
+                    buttons=[
+                        [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+                    ],
+                    state="ladder_confirm",
+                )
+
+            ladder["confirmed_plan"] = plan
         symbol = str(ladder.get("symbol") or state.symbol or "").strip()
         distribution = str(ladder.get("distribution") or "").strip()
         side = str(ladder.get("side") or "").strip().lower()
@@ -3175,6 +3314,29 @@ class TradeWizard:
                     *ladder_distribution_description(distribution),
                 ]
             )
+        plan = ladder.get("confirmed_plan")
+
+        if self._uses_agent_ladder_planning(state) and isinstance(plan, dict):
+            from .ladder_presentation import (
+                ladder_presentation,
+                ladder_confirmation_text,
+            )
+
+            summary = ladder_presentation(
+                plan,
+                {
+                    "exchange": state.exchange,
+                    "account": state.account,
+                    "start_price": start_price,
+                    "end_price": end_price,
+                },
+                instrument_info=state.resolved_instrument or {},
+                exchange_label=self._exchange_display(state.exchange),
+                distribution_label=ladder_distribution_label(distribution),
+            )
+
+            lines = ladder_confirmation_text(summary).splitlines()
+
         state.state = "ladder_confirm"
         return Screen(
             text="\n".join(lines).rstrip(),
@@ -3276,6 +3438,24 @@ class TradeWizard:
         if suffix != "confirm" and suffix != "resume":
             return self._render_ladder_confirm(chat_key)
         state = self._state_for(chat_key)
+
+        if self._uses_agent_ladder_planning(state):
+            if (
+                state.state != "ladder_confirm"
+                and not (
+                    suffix == "resume"
+                    and state.exchange in {"edgex", "hibachi"}
+                )
+            ):
+                return Screen(
+                    text=(
+                        "This ladder confirmation is no longer active. "
+                        "Check existing orders before creating another ladder."
+                    ),
+                    buttons=[[_button_row(*BUTTON_EXIT)]],
+                    state=state.state,
+                )
+
         if suffix == "resume" and state.exchange in {"edgex", "hibachi"}:
             return Screen(
                 text=(
@@ -3321,6 +3501,23 @@ class TradeWizard:
             "execution_id": execution_id,
             "dry_run": False,
         }
+        if self._uses_agent_ladder_planning(state):
+            plan = state.ladder.get("confirmed_plan")
+
+            if suffix == "resume" or not isinstance(plan, dict):
+                return Screen(
+                    text=(
+                        "A new validated ladder plan is required. "
+                        "Return to the ladder parameters and confirm again."
+                    ),
+                    buttons=[
+                        [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+                    ],
+                    state=state.state,
+                )
+
+            request["confirmed_plan"] = plan
+
         if suffix == "resume":
             request["resume"] = True
             incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
@@ -3337,14 +3534,17 @@ class TradeWizard:
             request["total_volume_underlying"] = state.ladder.get("total_volume_underlying")
             request["volume_unit"] = state.ladder.get("qty_unit") or ""
             request["contract_size"] = state.ladder.get("contract_size") or ""
-        if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi", "apex"}:
+        if self._uses_agent_ladder_planning(state) or state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi", "apex"}:
             # Mark before calling the blocking desk: concurrent Confirm
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
+        if self._uses_agent_ladder_planning(state):
+            state.ladder.pop("confirmed_plan", None)
+
         try:
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
-            if state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi", "apex"}:
+            if self._uses_agent_ladder_planning(state) or state.exchange in {"pacifica", "lighter", "aftermath", "edgex", "hibachi", "apex"}:
                 state.state = "ladder_result"
 
             if state.exchange == "hibachi":
@@ -3671,7 +3871,12 @@ class TradeWizard:
             unsubmitted = int(incomplete.get("unsubmitted_order_count") or 0)
             if incomplete and not _aftermath_ladder_fully_complete(incomplete, ladder_obj):
                 buttons.append([_button_row(*BUTTON_LADDER_INSPECT)])
-                if unknown == 0 and unsubmitted > 0 and str(incomplete.get("failed_stage") or "") != "gas":
+                if (
+                    not self._uses_agent_ladder_planning(state)
+                    and unknown == 0
+                    and unsubmitted > 0
+                    and str(incomplete.get("failed_stage") or "") != "gas"
+                ):
                     buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
         return Screen(
             text="\n".join(lines).rstrip(),

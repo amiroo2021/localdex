@@ -17,13 +17,85 @@ INSTRUMENT = {
 }
 
 
+
+def _central_native_children(
+    *, native, side, distribution, order_count,
+    total_volume, start_price, end_price, instrument
+):
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    request = {
+        "exchange": "azverse",
+        "account": "test",
+        "symbol": native,
+        "side": side,
+        "distribution": distribution,
+        "order_count": order_count,
+        "total_volume": total_volume,
+        "start_price": start_price,
+        "end_price": end_price,
+    }
+
+    snapshot = az._azverse_ladder_constraint_snapshot(
+        native, instrument, {"account": "test"}
+    )
+
+    plan = prepare_futures_ladder_plan(
+        request, snapshot
+    )
+
+    return [
+        {
+            "symbol": native,
+            "orderSide": (
+                "BUY" if side == "buy" else "SELL"
+            ),
+            "orderType": "LIMIT",
+            "origQty": az._format_decimal(D(child["size"])),
+            "positionSide": (
+                "LONG" if side == "buy" else "SHORT"
+            ),
+            "price": az._format_decimal(D(child["price"])),
+            "timeInForce": "GTC",
+        }
+        for child in plan["children"]
+    ]
+
+
+def _confirmed_azverse_request(request):
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    request = dict(
+        request,
+        operation="ladder",
+        exchange="azverse",
+        account="test",
+    )
+
+    snapshot = az._azverse_ladder_constraint_snapshot(
+        "sol_usdt", INSTRUMENT, {"account": "test"}
+    )
+
+    request["confirmed_plan"] = (
+        prepare_futures_ladder_plan(
+            request, snapshot
+        )
+    )
+
+    return request
+
+
 def prepare(distribution="uniform", side="buy", count=200):
     start, end = (
         ("50", "49.90") if side == "buy"
         else ("49.90", "50")
     )
 
-    children = az._build_ladder_children(
+    children = _central_native_children(
         native="sol_usdt",
         side=side,
         distribution=distribution,
@@ -377,7 +449,7 @@ def ladder_request(
 def test_complete_workflow(workflow, distribution, side):
     request = ladder_request(distribution, side)
 
-    result = az._handle_ladder("test", request)
+    result = az._handle_ladder("test", _confirmed_azverse_request(request))
 
     assert result.success, result
     ladder = result.ladder
@@ -438,7 +510,7 @@ def test_complete_partial_workflow(
 
     result = az._handle_ladder(
         "test",
-        ladder_request(count=10, volume="100"),
+        _confirmed_azverse_request(ladder_request(count=10, volume="100")),
     )
 
     assert not result.success
@@ -699,7 +771,7 @@ def test_native_batch_complete_workflow(
         on_progress=frames.append,
     )
 
-    result = az._handle_ladder("test", request)
+    result = az._handle_ladder("test", _confirmed_azverse_request(request))
     ladder = result.ladder
 
     assert ladder is not None, result

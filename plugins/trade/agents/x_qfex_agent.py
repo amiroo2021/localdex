@@ -1192,20 +1192,29 @@ def _build_qfex_ladder_plan(
     # The end price does not determine a one-child ladder.
     effective_end = start if count == 1 else end
 
-    prices = _ladder_prices(
-        start,
-        effective_end,
-        count,
-        tick,
+    from ..ladder_math import compute_futures_ladder
+
+    plan = compute_futures_ladder(
+        side=side,
+        distribution=distribution,
+        start_price=start,
+        end_price=effective_end,
+        order_count=count,
+        total_volume=total,
+        instrument={
+            "price_increment": tick,
+            "size_increment": step,
+            "minimum_size": min_qty,
+            "minimum_notional": Decimal("0"),
+            "maximum_size": Decimal("0"),
+            "price_rounding": 'nearest',
+            "single_order": 'start',
+            "allow_duplicate_prices": True,
+        },
     )
 
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total,
-        size_increment=step,
-        distribution=distribution,
-        min_qty=min_qty,
-    )
+    prices = [child.price for child in plan.children]
+    sizes = [child.size for child in plan.children]
 
     if len(prices) != count or len(sizes) != count:
         raise ValueError("QFEX ladder child count mismatch")
@@ -1449,6 +1458,61 @@ class _QfexLadderSession:
             )
 
 
+def _qfex_ladder_constraint_snapshot(row):
+    if not isinstance(row, Mapping) or not row:
+        raise ValueError("MISSING_INSTRUMENT_METADATA")
+
+    def constraint(key, required=False):
+        raw = row.get(key)
+
+        if raw is None or raw == "":
+            if required:
+                raise ValueError("MISSING_" + key.upper())
+            return Decimal("0")
+
+        value = Decimal(str(raw))
+
+        if (
+            not value.is_finite()
+            or value < 0
+            or (required and value <= 0)
+        ):
+            raise ValueError("INVALID_" + key.upper())
+
+        return value
+
+    tick = constraint("tick_size", True)
+    lot = constraint("lot_size", True)
+
+    return {
+        "symbol": str(row.get("symbol") or ""),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(max(
+            lot, constraint("min_quantity")
+        )),
+        "maximum_size": "0",
+        "minimum_notional": "0",
+        "maximum_orders": LADDER_ABSOLUTE_MAX_ORDERS,
+        "price_rounding": "nearest",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "")
+
+    if not _lookup_credentials(account):
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    row = _find_refdata_symbol(
+        _native_symbol(request.get("symbol"))
+    )
+
+    return _qfex_ladder_constraint_snapshot(row)
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -1488,15 +1552,32 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     try:
         row = _find_refdata_symbol(native)
 
-        prices, sizes = _build_qfex_ladder_plan(
-            start=start,
-            end=end,
-            count=count,
-            total=total,
-            side=side_in,
-            distribution=distribution,
-            row=row,
+        from ..ladder_math import confirmed_futures_children
+        import math
+
+        instrument = _qfex_ladder_constraint_snapshot(row)
+
+        routed = dict(request)
+        routed.setdefault("exchange", name)
+        routed.setdefault("account", account)
+
+        prices, sizes = confirmed_futures_children(
+            request.get("confirmed_plan"),
+            routed,
+            instrument,
         )
+
+        # Preserve exact native numeric representation.
+        for price, size in zip(prices, sizes):
+            for value in (price, size):
+                wire = float(value)
+
+                if (
+                    not math.isfinite(wire)
+                    or Decimal(str(wire)) != value
+                    or Decimal(_format_decimal(value)) != value
+                ):
+                    raise ValueError("QFEX_WIRE_PRECISION_MISMATCH")
         batches: list[dict[str, Any]] = []
         child_ids: list[str | int] = []
         submitted_volume = Decimal("0")

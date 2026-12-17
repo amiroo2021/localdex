@@ -1772,134 +1772,7 @@ def _ladder_allocate_sizes(
     )
 
 
-def _ladder_build_children(
-    *,
-    symbol: str,
-    side: str,
-    distribution: str,
-    order_count: int,
-    total_volume: Decimal,
-    start_price: Decimal,
-    end_price: Decimal,
-    size_increment: Decimal,
-    price_increment: Decimal,
-    min_qty: Optional[Decimal] = None,
-    min_notional: Optional[Decimal] = None,
-) -> Tuple[List[Dict[str, Any]], Decimal, int, int]:
-    """Build all requested children or reject the complete plan."""
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        validate_ladder_child_math,
-    )
 
-    side = str(side or "").strip().lower()
-    distribution = str(distribution or "").strip().lower()
-
-    if side not in {"buy", "sell"}:
-        raise ValueError("INVALID_SIDE")
-
-    if distribution not in PACIFICA_LADDER_VALID_DISTRIBUTIONS:
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-
-    if (
-        isinstance(order_count, bool)
-        or not isinstance(order_count, int)
-        or order_count <= 0
-    ):
-        raise ValueError("INVALID_ORDER_COUNT")
-
-    if not all(
-        value.is_finite() and value > 0
-        for value in (
-            total_volume,
-            start_price,
-            end_price,
-            size_increment,
-            price_increment,
-        )
-    ):
-        raise ValueError("INVALID_LADDER_REQUEST")
-
-    if side == "buy" and end_price >= start_price:
-        raise ValueError("INVALID_LADDER_DIRECTION")
-
-    if side == "sell" and end_price <= start_price:
-        raise ValueError("INVALID_LADDER_DIRECTION")
-
-    if min_qty is not None and (
-        not min_qty.is_finite() or min_qty < 0
-    ):
-        raise ValueError("INVALID_MINIMUM_QUANTITY")
-
-    if min_notional is not None and (
-        not min_notional.is_finite() or min_notional < 0
-    ):
-        raise ValueError("INVALID_MINIMUM_NOTIONAL")
-
-    minimum_qty = max(
-        size_increment,
-        min_qty if min_qty is not None else size_increment,
-    )
-
-    minimum_notional = max(
-        PACIFICA_LADDER_MIN_NOTIONAL_USD,
-        min_notional if min_notional is not None else Decimal("0"),
-    )
-
-    prices = _ladder_build_prices(
-        start_price,
-        end_price,
-        order_count,
-        price_increment,
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=size_increment,
-        distribution=distribution,
-        min_qty=minimum_qty,
-        min_notional=minimum_notional,
-    )
-
-    if (
-        len(prices) != order_count
-        or len(sizes) != order_count
-    ):
-        raise ValueError("LADDER_ORDER_COUNT_MISMATCH")
-
-    children = []
-
-    for price, size in zip(prices, sizes):
-        error = validate_ladder_child_math(
-            price,
-            size,
-            price_increment=price_increment,
-            size_increment=size_increment,
-            min_qty=minimum_qty,
-            min_notional=minimum_notional,
-        )
-
-        if error:
-            raise ValueError(error)
-
-        children.append({
-            "symbol": symbol,
-            "side": side,
-            "size": _format_market_value(size, size_increment),
-            "price": _format_market_value(price, price_increment),
-            "client_order_id": None,
-        })
-
-    kept_volume = sum(
-        (Decimal(c["size"]) for c in children),
-        Decimal("0"),
-    )
-
-    if kept_volume > total_volume:
-        raise ValueError("LADDER_VOLUME_EXCEEDED")
-
-    return children, kept_volume, 0, len(children)
 
 
 def _ladder_order_payload(child: Dict[str, Any], client_order_id: str) -> Dict[str, Any]:
@@ -2320,37 +2193,55 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         )
 
     try:
-        raw_min_qty = market.get("base_min")
-        if raw_min_qty is None or raw_min_qty == "":
-            raw_min_qty = market.get("minimum_size")
+        from ..ladder_math import confirmed_futures_children
 
-        raw_min_notional = market.get("min_notional")
-
-        minimum_qty = (
-            Decimal(str(raw_min_qty))
-            if raw_min_qty is not None and raw_min_qty != ""
-            else lot_size
+        snapshot = _pacifica_market_constraint_snapshot(
+            requested_symbol, market
         )
 
-        minimum_notional = (
-            Decimal(str(raw_min_notional))
-            if raw_min_notional is not None and raw_min_notional != ""
-            else PACIFICA_LADDER_MIN_NOTIONAL_USD
+        snapshot["trading_account"] = str(creds["address"])
+
+        routed = dict(
+            request, exchange=name, account=account
         )
 
-        children, kept_volume, omitted_below_minimum, kept_count = _ladder_build_children(
-            symbol=requested_symbol,
-            side=requested_side,
-            distribution=distribution,
-            order_count=order_count,
-            total_volume=total_volume,
-            start_price=start_price,
-            end_price=end_price,
-            size_increment=lot_size,
-            price_increment=tick_size,
-            min_qty=minimum_qty,
-            min_notional=minimum_notional,
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError(
+                "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                "Prepare and confirm a ladder first."
+            )
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, snapshot
         )
+
+        children = [
+            {
+                "symbol": requested_symbol,
+                "side": requested_side,
+                "size": _format_market_value(size, lot_size),
+                "price": _format_market_value(price, tick_size),
+                "client_order_id": None,
+            }
+            for price, size in zip(prices, sizes)
+        ]
+
+        for child, price, size in zip(
+            children, prices, sizes
+        ):
+            if (
+                Decimal(child["price"]) != price
+                or Decimal(child["size"]) != size
+            ):
+                raise ValueError(
+                    "NATIVE_ENCODING_NOT_EXACT"
+                )
+
+        kept_volume = sum(sizes, Decimal("0"))
+        kept_count = len(children)
+        omitted_below_minimum = 0
     except (ValueError, ArithmeticError, TypeError) as exc:
         return make_failure(
             operation="ladder",
@@ -5240,6 +5131,34 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         return _execute_new_order(account, request)
     if operation == "cancel_order_group":
         return _execute_cancel_order_group(account, request)
+    if operation == "plan_ladder":
+        try:
+            from ..ladder_math import prepare_futures_ladder_plan
+
+            routed = dict(
+                request, exchange=name, account=account
+            )
+
+            plan = prepare_futures_ladder_plan(
+                routed, ladder_constraints(routed)
+            )
+
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
+
+        except Exception as exc:
+            return make_failure(
+                operation=operation,
+                exchange=name,
+                account=account,
+                code="INVALID_LADDER_PLAN",
+                message=sanitize_error_message(str(exc)),
+            )
+
     if operation == "ladder":
         return _execute_ladder(account, request)
     if operation == "positions_management":
@@ -5277,3 +5196,108 @@ __all__ = [
     "execute",
     "DEFAULT_API_BASE",
 ]
+
+
+def _pacifica_ladder_constraint_snapshot(
+    symbol,
+    size_increment,
+    price_increment,
+    min_qty=None,
+    min_notional=None,
+):
+    if (
+        not size_increment.is_finite()
+        or size_increment <= 0
+        or not price_increment.is_finite()
+        or price_increment <= 0
+    ):
+        raise ValueError("INVALID_MARKET_INCREMENT")
+
+    if min_qty is not None and (
+        not min_qty.is_finite() or min_qty < 0
+    ):
+        raise ValueError("INVALID_MINIMUM_QUANTITY")
+
+    if min_notional is not None and (
+        not min_notional.is_finite()
+        or min_notional < 0
+    ):
+        raise ValueError("INVALID_MINIMUM_NOTIONAL")
+
+    return {
+        "symbol": str(symbol),
+        "price_increment": str(price_increment),
+        "size_increment": str(size_increment),
+        "minimum_size": str(max(
+            size_increment,
+            min_qty if min_qty is not None
+            else size_increment,
+        )),
+        "minimum_notional": str(max(
+            PACIFICA_LADDER_MIN_NOTIONAL_USD,
+            min_notional if min_notional is not None
+            else Decimal("0"),
+        )),
+        "maximum_size": "0",
+        "price_rounding": "down",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+    }
+
+
+def _pacifica_market_constraint_snapshot(symbol, market):
+    tick_size = _decimal_or_zero(market.get("tick_size"))
+    lot_size = _decimal_or_zero(market.get("lot_size"))
+
+    raw_min_qty = market.get("base_min")
+
+    if raw_min_qty in (None, ""):
+        raw_min_qty = market.get("minimum_size")
+
+    raw_min_notional = market.get("min_notional")
+
+    minimum_qty = (
+        Decimal(str(raw_min_qty))
+        if raw_min_qty not in (None, "")
+        else lot_size
+    )
+
+    minimum_notional = (
+        Decimal(str(raw_min_notional))
+        if raw_min_notional not in (None, "")
+        else PACIFICA_LADDER_MIN_NOTIONAL_USD
+    )
+
+    return _pacifica_ladder_constraint_snapshot(
+        symbol,
+        lot_size,
+        tick_size,
+        minimum_qty,
+        minimum_notional,
+    )
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "").strip()
+
+    creds = _lookup_credentials(account)
+
+    if creds is None:
+        raise ValueError("UNKNOWN_ACCOUNT")
+
+    symbol = str(
+        request.get("symbol") or ""
+    ).strip().upper()
+
+    market = _get_market_info(symbol)
+
+    if market is None:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    snapshot = _pacifica_market_constraint_snapshot(
+        symbol, market
+    )
+
+    snapshot["trading_account"] = str(creds["address"])
+
+    return snapshot

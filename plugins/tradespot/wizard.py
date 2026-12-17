@@ -318,6 +318,7 @@ class SpotWizardState:
     ladder_distribution: Optional[str] = None
     ladder_plan: Optional[Dict[str, Any]] = None
     ladder_confirm_token: Optional[str] = None
+    ladder_confirmed_preview: Any = None
     ladder_execution_id: Optional[str] = None
     ladder_confirm_consumed: bool = False
     ladder_on_progress: Any = None
@@ -921,20 +922,28 @@ class TradeSpotWizard:
 
         children = plan.get("children") or []
         total_children = len(children)
-        show_first = min(3, total_children)
-        show_last = min(3, max(0, total_children - show_first))
         child_rows: List[str] = []
-        for c in children[:show_first]:
-            child_rows.append(
-                f"  {c['price']} {quote} × {c['size']} {base} = {c['notional']} {quote}"
+
+        if str(state.exchange or "").lower() in {
+            "hyperliquid", "hyperliquid_spot"
+        }:
+            pass  # Shared presentation below
+        else:
+            show_first = min(3, total_children)
+            show_last = min(
+                3, max(0, total_children - show_first)
             )
-        if total_children > show_first + show_last:
-            child_rows.append("  …")
-        if show_last > 0:
-            for c in children[-show_last:]:
+            for c in children[:show_first]:
                 child_rows.append(
                     f"  {c['price']} {quote} × {c['size']} {base} = {c['notional']} {quote}"
                 )
+            if total_children > show_first + show_last:
+                child_rows.append("  …")
+            if show_last > 0:
+                for c in children[-show_last:]:
+                    child_rows.append(
+                        f"  {c['price']} {quote} × {c['size']} {base} = {c['notional']} {quote}"
+                    )
 
         notes = plan.get("notes") or []
         notes_block = ("\n\n" + "\n".join(notes)) if notes else ""
@@ -956,6 +965,43 @@ class TradeSpotWizard:
             + ("\n".join(child_rows) if child_rows else "  (none)")
         )
 
+        if str(state.exchange or "").lower() in {
+            "hyperliquid", "hyperliquid_spot"
+        }:
+            from plugins.trade.ladder_presentation import (
+                spot_ladder_presentation,
+                ladder_confirmation_text,
+            )
+
+            summary = spot_ladder_presentation(
+                {
+                    **plan,
+                    "available": available,
+                },
+                {
+                    "exchange": state.exchange,
+                    "account": state.account,
+                    "side": side,
+                    "distribution": plan["distribution"],
+                    "total_amount": state.ladder_total_qty,
+                    "start_price": state.ladder_start_price,
+                    "end_price": state.ladder_end_price,
+                },
+                instrument_info=item,
+            )
+
+            body = ladder_confirmation_text(summary)
+
+            body += (
+                f"\n\nRequired: "
+                f"{required_display.normalize():f} {required_asset}"
+                f"\nAfter ladder: "
+                f"{after_display.normalize():f} {required_asset}"
+            )
+
+            if notes:
+                body += notes_block
+
         if insufficient:
             body += (
                 f"\n\nInsufficient {required_asset}: need {required.normalize():f}, "
@@ -965,7 +1011,29 @@ class TradeSpotWizard:
             state.state = "ladder_result"
             return Screen(body, rows, "ladder_result")
 
-        if not state.ladder_confirm_token:
+        if str(state.exchange or "").lower() in {
+            "hyperliquid", "hyperliquid_spot"
+        }:
+            from copy import deepcopy
+            import secrets
+
+            state.ladder_confirm_token = f"lad:{secrets.token_hex(8)}"
+            state.ladder_execution_id = secrets.token_hex(8)
+            state.ladder_confirm_consumed = False
+            state.ladder_confirmed_preview = {
+                "token": state.ladder_confirm_token,
+                "exchange": state.exchange,
+                "account": state.account,
+                "instrument": deepcopy(item),
+                "side": state.ladder_side,
+                "distribution": state.ladder_distribution,
+                "total": state.ladder_total_qty,
+                "start": state.ladder_start_price,
+                "end": state.ladder_end_price,
+                "count": state.ladder_order_count,
+                "plan": deepcopy(plan),
+            }
+        elif not state.ladder_confirm_token:
             import secrets
             state.ladder_confirm_token = f"lad:{secrets.token_hex(8)}"
         if not state.ladder_execution_id:
@@ -1038,7 +1106,76 @@ class TradeSpotWizard:
             if not symbol:
                 continue
             totals[symbol] = totals.get(symbol, Decimal("0")) + _asset_total_decimal(row)
-        plan = self._compute_ladder_plan(state)
+        if str(state.exchange or "").lower() in {
+            "hyperliquid", "hyperliquid_spot"
+        }:
+            from copy import deepcopy
+
+            saved = state.ladder_confirmed_preview
+
+            expected = {
+                "token": token,
+                "exchange": state.exchange,
+                "account": state.account,
+                "side": state.ladder_side,
+                "distribution": state.ladder_distribution,
+                "total": state.ladder_total_qty,
+                "start": state.ladder_start_price,
+                "end": state.ladder_end_price,
+                "count": state.ladder_order_count,
+            }
+
+            if not isinstance(saved, dict) or any(
+                saved.get(key) != value
+                for key, value in expected.items()
+            ):
+                return self._render_ladder_submit_error(
+                    chat_key,
+                    "Confirmed ladder changed. Generate a new preview.",
+                )
+
+            original = saved["instrument"]
+
+            constraint_keys = (
+                "size_step",
+                "price_tick",
+                "min_notional",
+                "min_qty",
+                "max_qty",
+                "max_significant_figures",
+                "max_decimal_places",
+                "allow_integer_prices",
+                "allow_duplicate_prices",
+                "price_rounding",
+                "size_increment",
+                "price_increment",
+                "minimum_size",
+                "minimum_notional",
+                "asset_id",
+                "coin",
+                "native_symbol",
+                "base",
+                "quote",
+            )
+
+            for key in constraint_keys:
+                before = original.get(key)
+                after = fresh.get(key)
+
+                if before is None and after is None:
+                    continue
+
+                if str(before) != str(after):
+                    return self._render_ladder_submit_error(
+                        chat_key,
+                        "Instrument constraints changed or are "
+                        "unavailable. Generate a new preview.",
+                    )
+
+            plan = deepcopy(saved["plan"])
+        else:
+            plan = self._compute_ladder_plan(state)
+
         plan_error = self._ladder_plan_error(state, plan)
         if plan_error:
             return self._render_ladder_submit_error(chat_key, plan_error)

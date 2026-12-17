@@ -1,4 +1,5 @@
 from decimal import Decimal as D
+from confirmed_ladder_helper import hyperliquid_test_requests
 
 import pytest
 
@@ -18,7 +19,7 @@ from plugins.trade.agents import x_hyperliquid_agent as hl
 def test_sdk_serialization(
     distribution, symbol, start, end, volume, precision
 ):
-    orders, submitted = hl._build_ladder_order_requests(
+    orders, submitted = hyperliquid_test_requests(
         symbol=symbol,
         side="buy",
         distribution=distribution,

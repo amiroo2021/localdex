@@ -27,6 +27,23 @@ def installation(tmp_path):
                 root / filename,
             )
 
+        shutil.copytree(
+            SOURCE_ROOT / 'plugins',
+            root / 'plugins',
+            ignore=lambda directory, names: [
+                name for name in names
+                if not (
+                    (Path(directory) / name).is_dir()
+                    and name not in {
+                        '__pycache__', '.git', '.venv',
+                        'cache', 'caches', 'data',
+                        'outputs', 'jobs', 'logs',
+                    }
+                    or name.endswith('.py')
+                )
+            ],
+        )
+
         env = root / ".env"
         env.write_text(config, encoding="utf-8")
         env.chmod(0o600)

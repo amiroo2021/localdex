@@ -37,6 +37,7 @@ from .canonical import (
     make_failure,
     sanitize_error_message,
 )
+from .canonical import make_success
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +339,92 @@ class TradeDesk:
         return None
 
     @coordinated
+    def plan_ladder(self, request: Dict[str, Any]) -> CanonicalResponse:
+        """Route read-only ladder planning to the selected exchange."""
+        if not isinstance(request, dict):
+            return make_failure(
+                operation="plan_ladder",
+                exchange="",
+                account="",
+                code="INVALID_REQUEST",
+                message="Ladder request must be a mapping.",
+            )
+        routed = dict(request)
+        routed["operation"] = "plan_ladder"
+
+        exchange = routed.get("exchange") or ""
+        account = routed.get("account") or ""
+
+        if exchange and account:
+            self._ensure_loaded()
+            agent = self._agents.get(exchange)
+
+            accessor = getattr(
+                agent, "ladder_constraints", None
+            )
+
+            if (
+                uses_agent_ladder_planning(exchange)
+                and callable(accessor)
+            ):
+                try:
+                    from .ladder_math import (
+                        prepare_futures_ladder_plan,
+                    )
+
+                    instrument = accessor(routed)
+
+                    if not isinstance(instrument, dict):
+                        raise ValueError(
+                            "INVALID_INSTRUMENT_CONSTRAINTS"
+                        )
+
+                    plan = prepare_futures_ladder_plan(
+                        routed, instrument
+                    )
+
+                    return make_success(
+                        operation="plan_ladder",
+                        exchange=exchange,
+                        account=account,
+                        data={"plan": plan},
+                    )
+
+                except Exception as exc:
+                    return make_failure(
+                        operation="plan_ladder",
+                        exchange=exchange,
+                        account=account,
+                        code="INVALID_LADDER_PLAN",
+                        message=sanitize_error_message(
+                            str(exc)
+                        ),
+                    )
+
+        if uses_agent_ladder_planning(exchange):
+            return make_failure(
+                operation="plan_ladder",
+                exchange=exchange,
+                account=account,
+                code="INVALID_LADDER_PLAN",
+                message="Centralized ladder constraints unavailable.",
+            )
+
+        response = self.execute(routed)
+        if any(
+            getattr(response, field, None) != routed.get(field)
+            for field in ("operation", "exchange", "account")
+        ):
+            return make_failure(
+                operation="plan_ladder",
+                exchange=routed.get("exchange") or "",
+                account=routed.get("account") or "",
+                code="INVALID_AGENT_RESPONSE",
+                message="Ladder planning response identity mismatch.",
+            )
+        return response
+
+    @coordinated
     def execute(self, request: Dict[str, Any]) -> CanonicalResponse:
         """Dispatch a canonical request to the resolved agent.
 
@@ -428,3 +515,26 @@ __all__ = [
     "TradeDesk",
     "get_tradedesk",
 ]
+
+
+def uses_agent_ladder_planning(exchange):
+    """Return whether authoritative adapter planning is qualified."""
+    return str(exchange or "").strip().lower() in {
+        "nado",
+        "bulk",
+        "hyperliquid",
+        "apex",
+        "arcus",
+        "azverse",
+        "pacifica",
+        "lighter",
+        "edgex",
+        "hibachi",
+        "mt5",
+        "reya",
+        "aftermath",
+        "qfex",
+        "ondoperps",
+        "raydium",
+        "rise",
+    }

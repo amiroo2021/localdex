@@ -4,7 +4,58 @@ from decimal import Decimal as D
 
 import pytest
 
-from plugins.trade.agents.x_bulk_agent import _ladder_children
+from plugins.trade.ladder_math import compute_futures_ladder
+
+
+def _ladder_children(req, market):
+    """Test-only bridge to the centralized ladder engine."""
+
+    def positive(value, error):
+        try:
+            number = D(str(value))
+        except Exception as exc:
+            raise ValueError(error) from exc
+
+        if not number.is_finite() or number <= 0:
+            raise ValueError(error)
+
+        return number
+
+    tick = positive(
+        market.get("tickSize"),
+        "INVALID_PRICE_INCREMENT",
+    )
+
+    step = positive(
+        market.get("sizeIncrement", market.get("lotSize")),
+        "INVALID_SIZE_INCREMENT",
+    )
+
+    plan = compute_futures_ladder(
+        side=req["side"],
+        distribution=req["distribution"],
+        start_price=req["start_price"],
+        end_price=req["end_price"],
+        order_count=req["order_count"],
+        total_volume=req["total_volume"],
+        instrument={
+            "price_increment": tick,
+            "size_increment": step,
+            "minimum_size": step,
+            "minimum_notional": D(
+                str(market.get("minNotional", "0"))
+            ),
+            "maximum_size": D("0"),
+            "price_rounding": "nearest",
+            "single_order": "start",
+            "allow_duplicate_prices": True,
+        },
+    )
+
+    return [
+        (child.price, child.size)
+        for child in plan.children
+    ]
 
 
 MARKET = {
@@ -206,3 +257,79 @@ def test_execution_constants_unchanged():
     assert bulk.LADDER_BATCH_PAUSE_SECONDS == 5.0
     assert bulk.LADDER_BATCH_MAX_RETRIES == 3
     assert bulk.LADDER_BATCH_RETRY_BASE_SECONDS == 5.0
+
+
+@pytest.mark.parametrize("increment_key", [
+    "lotSize", "sizeIncrement",
+])
+@pytest.mark.parametrize("distribution", [
+    "uniform", "half_gaussian", "gaussian",
+])
+def test_bulk_zec_120_child_metadata(
+    increment_key, distribution
+):
+    # Synthetic market constraints for offline testing.
+    market = {
+        "symbol": "ZEC",
+        "tickSize": "0.01",
+        increment_key: "0.001",
+        "minNotional": "0",
+    }
+
+    children = _ladder_children({
+        "symbol": "ZEC-USD",
+        "side": "sell",
+        "distribution": distribution,
+        "order_count": 120,
+        "total_volume": "120",
+        "start_price": "690",
+        "end_price": "1250",
+    }, market)
+
+    assert len(children) == 120
+    assert sum(q for p, q in children) == D("120")
+    assert children[0][0] == D("690")
+    assert children[-1][0] == D("1250")
+
+    assert all(
+        q > 0 and q % D("0.001") == 0
+        for p, q in children
+    )
+
+    assert all(
+        p % D("0.01") == 0
+        for p, q in children
+    )
+
+    if distribution == "half_gaussian":
+        assert children[0][1] < children[-1][1]
+
+
+@pytest.mark.parametrize("value", [
+    None, "", "0", "-1", "NaN", "Infinity",
+])
+def test_bulk_invalid_native_size_increment(value):
+    market = {
+        "tickSize": "0.1",
+        "sizeIncrement": value,
+        "minNotional": "0",
+    }
+
+    with pytest.raises(
+        ValueError, match="INVALID_SIZE_INCREMENT"
+    ):
+        _ladder_children(request(), market)
+
+
+def test_bulk_native_size_increment_priority():
+    market = {
+        **MARKET,
+        "sizeIncrement": "0.01",
+    }
+
+    children = _ladder_children(request(), market)
+
+    assert all(
+        q % D("0.01") == 0
+        for p, q in children
+    )

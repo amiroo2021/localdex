@@ -10,6 +10,17 @@ from plugins.trade.ladder_math import (
 )
 
 
+
+@pytest.fixture(autouse=True)
+def offline_aftermath_capability(monkeypatch):
+    """Isolate ladder tests from account capability discovery."""
+    monkeypatch.setattr(
+        A,
+        "_resolve_cap_id",
+        lambda *args, **kwargs: "0x" + "1" * 64,
+    )
+
+
 def plan(**overrides):
     args = dict(
         count=10,
@@ -23,7 +34,54 @@ def plan(**overrides):
         min_notional=D("1"),
     )
     args.update(overrides)
-    return A._build_aftermath_ladder_children(**args)
+    request = {
+        "exchange": "aftermath",
+        "account": "offline-test",
+        "symbol": "SOL",
+        "side": args["side"],
+        "distribution": args["distribution"],
+        "order_count": args["count"],
+        "total_volume": str(args["total"]),
+        "start_price": str(args["start"]),
+        "end_price": str(args["end"]),
+    }
+
+    market = {
+        "minOrderUsdValue": str(args["min_notional"])
+    }
+
+    from unittest.mock import patch
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+        confirmed_futures_children,
+    )
+
+    with patch.object(
+        A, "_resolve_cap_id",
+        return_value="0x" + "1" * 64,
+    ), patch.object(
+        A, "_price_increment",
+        return_value=str(args["tick"]),
+    ), patch.object(
+        A, "_size_increment",
+        return_value=str(args["lot"]),
+    ), patch.object(
+        A, "_market_params",
+        return_value=market,
+    ):
+        instrument = A._aftermath_ladder_constraint_snapshot(
+            market,
+            {"account": "offline-test"},
+            "SOL",
+        )
+
+    confirmed = prepare_futures_ladder_plan(
+        request, instrument
+    )
+
+    return confirmed_futures_children(
+        confirmed, request, instrument
+    )
 
 
 @pytest.mark.parametrize(
@@ -247,22 +305,52 @@ def test_invalid_plan_never_submits(monkeypatch, resume):
     failure = Mock()
     monkeypatch.setattr(A, "make_failure", failure)
 
-    A._ladder(
-        {"account": "offline-test"},
-        {
-            "symbol": "SOL",
-            "side": "buy",
-            "order_count": 10,
-            "total_volume": "10",
-            "start_price": "100",
-            "end_price": "90",
-            "distribution": (
-                "uniform" if resume else "unsupported"
-            ),
-            "resume": resume,
-            "dry_run": False,
-        },
-    )
+    credentials = {"account": "offline-test"}
+
+    request = {
+        "exchange": A.name,
+        "account": credentials["account"],
+        "symbol": "SOL",
+        "side": "buy",
+        "order_count": 10,
+        "total_volume": "10",
+        "start_price": "100",
+        "end_price": "90",
+        "distribution": (
+            "uniform" if resume else "unsupported"
+        ),
+        "resume": resume,
+        "dry_run": False,
+    }
+
+    if resume:
+        from plugins.trade.ladder_math import (
+            prepare_futures_ladder_plan,
+        )
+
+        instrument = A._aftermath_ladder_constraint_snapshot(
+            {}, credentials, request["symbol"]
+        )
+
+        request["confirmed_plan"] = (
+            prepare_futures_ladder_plan(request, instrument)
+        )
+
+        request["execution_id"] = "offline-mismatch-test"
+
+        # Deliberately incomplete recovery state.
+        # The confirmed ladder itself remains valid.
+        request["child_states"] = [
+            {
+                "index": 0,
+                "price": "1",
+                "size": "1",
+                "state": "confirmed",
+                "client_order_id": "invalid-recovery-child",
+            }
+        ]
+
+    A._ladder(credentials, request)
 
     submit.assert_not_called()
     failure.assert_called_once()

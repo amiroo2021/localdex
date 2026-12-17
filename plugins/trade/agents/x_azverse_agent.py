@@ -1523,17 +1523,9 @@ def _increment_from_instrument(data: Mapping[str, Any], key: str) -> Optional[De
     return parsed
 
 
-def _build_ladder_children(
-    *,
-    native: str,
-    side: str,
-    distribution: str,
-    order_count: int,
-    total_volume: Decimal,
-    start_price: Decimal,
-    end_price: Decimal,
-    instrument: Mapping[str, Any],
-) -> List[Dict[str, str]]:
+def _azverse_ladder_constraint_snapshot(
+    native, instrument, credentials
+):
     tick = _increment_from_instrument(
         instrument, "price_increment"
     )
@@ -1546,45 +1538,47 @@ def _build_ladder_children(
             "AZverse market precision is unavailable."
         )
 
-    min_size = _increment_from_instrument(
-        instrument, "minimum_size"
-    ) or Decimal("0")
+    return {
+        "symbol": native,
+        "account": str(credentials["account"]),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(
+            _increment_from_instrument(
+                instrument, "minimum_size"
+            ) or Decimal("0")
+        ),
+        "minimum_notional": str(
+            _increment_from_instrument(
+                instrument, "minimum_notional"
+            ) or Decimal("0")
+        ),
+        "maximum_size": "0",
+        "price_rounding": "nearest",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+    }
 
-    min_notional = _increment_from_instrument(
-        instrument, "minimum_notional"
-    ) or Decimal("0")
 
-    prices = build_ladder_prices(
-        start_price,
-        end_price,
-        order_count,
-        tick,
-        allow_duplicate_prices=True,
-        rounding="nearest",
-        single_order="midpoint",
+def ladder_constraints(request):
+    account = str(request.get("account") or "").strip()
+    credentials = _lookup_credentials(account)
+
+    if credentials is None:
+        raise ValueError("MISSING_CREDENTIALS")
+
+    row = _find_symbol_row(
+        str(request.get("symbol") or "").strip()
     )
 
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=lot,
-        distribution=distribution,
-        min_qty=min_size,
-        min_notional=min_notional,
-    )
+    native = str(row.get("symbol") or "").strip()
 
-    return [
-        {
-            "symbol": native,
-            "orderSide": "BUY" if side == "buy" else "SELL",
-            "orderType": "LIMIT",
-            "origQty": _format_decimal(size),
-            "positionSide": "LONG" if side == "buy" else "SHORT",
-            "price": _format_decimal(price),
-            "timeInForce": "GTC",
-        }
-        for price, size in zip(prices, sizes)
-    ]
+    if not native:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    return _azverse_ladder_constraint_snapshot(
+        native, _instrument_dict(row), credentials
+    )
 
 
 def _open_count_for_market(credentials: Mapping[str, str], native: str) -> int:
@@ -1988,7 +1982,9 @@ def _preflight_ladder(
 
 
 def _handle_ladder(account: str, request: Mapping[str, Any]):
-    operation = "ladder"
+    operation = str(
+        request.get("operation") or "ladder"
+    ).strip().lower()
     credentials = _lookup_credentials(account)
     if credentials is None:
         return make_failure(operation, name, account, "MISSING_CREDENTIALS", "AZverse account credentials are not configured.")
@@ -2021,16 +2017,67 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             return make_failure(operation, name, account, "INVALID_LADDER_DIRECTION", "BUY ladders require end price below start price.")
         if side == "sell" and end_price <= start_price:
             return make_failure(operation, name, account, "INVALID_LADDER_DIRECTION", "SELL ladders require end price above start price.")
-        children = _build_ladder_children(
-            native=native,
-            side=side,
-            distribution=distribution,
-            order_count=order_count,
-            total_volume=total_volume,
-            start_price=start_price,
-            end_price=end_price,
-            instrument=instrument,
+        from ..ladder_math import (
+            confirmed_futures_children,
+            prepare_futures_ladder_plan,
         )
+
+        snapshot = _azverse_ladder_constraint_snapshot(
+            native, instrument, credentials
+        )
+
+        routed = dict(
+            request, exchange=name, account=account
+        )
+
+        if operation == "plan_ladder":
+            plan = prepare_futures_ladder_plan(
+                routed, snapshot
+            )
+            return make_success(
+                operation, name, account,
+                data={"plan": plan},
+            )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError(
+                "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                "Prepare and confirm a ladder first."
+            )
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, snapshot
+        )
+
+        children = [
+            {
+                "symbol": native,
+                "orderSide": (
+                    "BUY" if side == "buy" else "SELL"
+                ),
+                "orderType": "LIMIT",
+                "origQty": _format_decimal(size),
+                "positionSide": (
+                    "LONG" if side == "buy" else "SHORT"
+                ),
+                "price": _format_decimal(price),
+                "timeInForce": "GTC",
+            }
+            for price, size in zip(prices, sizes)
+        ]
+
+        for child, price, size in zip(
+            children, prices, sizes
+        ):
+            if (
+                Decimal(child["price"]) != price
+                or Decimal(child["origQty"]) != size
+            ):
+                raise ValueError(
+                    "NATIVE_ENCODING_NOT_EXACT"
+                )
     except ValueError as exc:
         code = str(exc)
         if code in {"INVALID_DISTRIBUTION", "NO_VALID_CHILDREN", "CHILD_BELOW_MIN_SIZE", "CHILD_BELOW_MIN_NOTIONAL"}:
@@ -2613,7 +2660,7 @@ def execute(request: Mapping[str, Any]):
         return _handle_new_order(account, request)
     if operation in {"cancel_orders", "cancel_order_group"}:
         return _handle_cancel_order_group(account, request)
-    if operation == "ladder":
+    if operation in {"ladder", "plan_ladder"}:
         return _handle_ladder(account, request)
     if operation == "close_position":
         return _handle_close_position(account, request)

@@ -1062,7 +1062,7 @@ def _build_raydium_ladder_children(
 ) -> tuple[List[Dict[str, Decimal]], Decimal, int]:
     """Construct a complete constraint-aware ladder."""
     from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
+        compute_futures_ladder,
         validate_ladder_child_math,
     )
 
@@ -1150,22 +1150,33 @@ def _build_raydium_ladder_children(
 
     minimum_qty = max(step, minimum_qty)
 
-    prices = _build_ladder_prices(
-        start_price,
-        end_price,
-        order_count,
-        price_decimals,
-        price_increment=tick,
+    # This compatibility builder receives endpoints,
+    # not the execution side. Preserve their direction.
+    calculation_side = (
+        "buy" if end_price < start_price else "sell"
     )
 
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=step,
+    plan = compute_futures_ladder(
+        side=calculation_side,
         distribution=distribution,
-        min_qty=minimum_qty,
-        min_notional=minimum_notional,
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        total_volume=total_volume,
+        instrument={
+            "price_increment": tick,
+            "size_increment": step,
+            "minimum_size": minimum_qty,
+            "minimum_notional": minimum_notional,
+            "maximum_size": Decimal("0"),
+            "price_rounding": "down",
+            "single_order": "midpoint",
+            "allow_duplicate_prices": True,
+        },
     )
+
+    prices = [child.price for child in plan.children]
+    sizes = [child.size for child in plan.children]
 
     if len(prices) != order_count:
         raise ValueError("LADDER_PRICE_COUNT_MISMATCH")
@@ -1725,6 +1736,58 @@ def _execute_native_ladder_batches(
     )
 
 
+def _raydium_ladder_constraint_snapshot(metadata):
+    constraints = _raydium_ladder_constraints(metadata)
+
+    tick = constraints["price_increment"]
+    lot = constraints["size_increment"]
+
+    price_decimals = constraints["price_decimals"]
+    size_decimals = constraints["size_decimals"]
+
+    price_quantum = Decimal("1").scaleb(-price_decimals)
+    size_quantum = Decimal("1").scaleb(-size_decimals)
+
+    if tick % price_quantum != 0:
+        raise ValueError("PRICE_PRECISION_MISMATCH")
+
+    if lot % size_quantum != 0:
+        raise ValueError("SIZE_PRECISION_MISMATCH")
+
+    return {
+        "symbol": str(metadata["symbol"]),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(max(
+            lot, constraints["min_quantity"]
+        )),
+        "minimum_notional": str(
+            constraints["min_notional"]
+        ),
+        "maximum_size": "0",
+        "price_decimals": price_decimals,
+        "size_decimals": size_decimals,
+        "price_rounding": "down",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "").strip()
+
+    if not _lookup_credentials(account):
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    symbol = str(
+        _resolve_request_value(request, "symbol") or ""
+    ).strip().upper()
+
+    metadata = _resolve_symbol_metadata(symbol)
+
+    return _raydium_ladder_constraint_snapshot(metadata)
+
+
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
 
@@ -1768,16 +1831,41 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         metadata = _resolve_symbol_metadata(symbol)
 
         try:
-            constraints = _raydium_ladder_constraints(metadata)
 
-            children, submitted_volume, omitted_below_minimum = _build_raydium_ladder_children(
-                distribution=distribution,
-                order_count=order_count,
-                total_volume=total_volume,
-                start_price=start_price,
-                end_price=end_price,
-                **constraints,
+            from ..ladder_math import confirmed_futures_children
+
+            instrument = _raydium_ladder_constraint_snapshot(metadata)
+
+            routed = dict(request)
+            routed.setdefault("exchange", name)
+            routed.setdefault("account", account)
+
+            prices, sizes = confirmed_futures_children(
+                request.get("confirmed_plan"),
+                routed,
+                instrument,
             )
+
+            children = []
+
+            for price, size in zip(prices, sizes):
+                if (
+                    Decimal(_format_decimal_places(
+                        price, instrument["price_decimals"]
+                    )) != price
+                    or Decimal(_format_decimal_places(
+                        size, instrument["size_decimals"]
+                    )) != size
+                ):
+                    raise ValueError("RAYDIUM_WIRE_PRECISION_MISMATCH")
+
+                children.append({
+                    "price": price,
+                    "size": size,
+                })
+
+            submitted_volume = sum(sizes, Decimal("0"))
+            omitted_below_minimum = 0
         except (ValueError, ArithmeticError, TypeError) as exc:
             return make_failure(
                 operation="ladder",

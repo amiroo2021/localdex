@@ -113,7 +113,7 @@ def assert_counts(result, accepted, uncertain,
 def test_successful_execution(offline, count, distribution):
     client, build, active, verify, sleep = offline
 
-    result = edge._ladder(request(count, distribution))
+    result = edge._ladder(_confirmed_edgex_request(request(count, distribution)))
 
     assert result.ladder.status == "success"
     assert result.ladder.verified is True
@@ -154,7 +154,7 @@ def test_successful_execution(offline, count, distribution):
 def test_sell_execution(offline):
     client, build, active, verify, sleep = offline
 
-    result = edge._ladder(request(50, side="sell"))
+    result = edge._ladder(_confirmed_edgex_request(request(50, side="sell")))
 
     assert result.ladder.verified is True
 
@@ -210,7 +210,7 @@ def test_exact_remaining_capacity(offline):
         {"id": str(i)} for i in range(175)
     ]
 
-    result = edge._ladder(request(25))
+    result = edge._ladder(_confirmed_edgex_request(request(25)))
 
     assert result.ladder.verified is True
     assert client.create_limit_order.await_count == 25
@@ -222,7 +222,7 @@ def test_verification_incomplete(offline, count):
 
     verify.return_value = (False, [])
 
-    result = edge._ladder(request(count))
+    result = edge._ladder(_confirmed_edgex_request(request(count)))
 
     assert result.ladder.status == "submitted"
     assert result.ladder.verified is False
@@ -241,7 +241,7 @@ def test_verification_exception(offline):
         "Verification unavailable"
     )
 
-    result = edge._ladder(request(100))
+    result = edge._ladder(_confirmed_edgex_request(request(100)))
 
     assert result.ladder.status == "submitted"
     assert result.ladder.verified is False
@@ -256,7 +256,7 @@ def test_rate_limit_recovery(offline):
         {"id": "1"},
     ]
 
-    result = edge._ladder(request(1))
+    result = edge._ladder(_confirmed_edgex_request(request(1)))
 
     assert result.ladder.status == "success"
     assert client.create_limit_order.await_count == 2
@@ -274,7 +274,7 @@ def test_rate_limit_exhaustion(offline):
         "HTTP 429"
     )
 
-    result = edge._ladder(request(50))
+    result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "rate_limited"
     assert result.ladder.rate_limited is True
@@ -299,7 +299,7 @@ def test_partial_rate_limit(offline):
         *[RuntimeError("HTTP 429") for _ in range(4)]
     ]
 
-    result = edge._ladder(request(50))
+    result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "partial"
     assert result.ladder.rate_limited is True
@@ -327,7 +327,7 @@ def test_ambiguous_submission_not_retried(offline, error):
         error,
     ]
 
-    result = edge._ladder(request(50))
+    result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "uncertain"
     assert result.ladder.verified is False
@@ -354,7 +354,7 @@ def test_missing_or_duplicate_order_id(offline, response):
         response,
     ]
 
-    result = edge._ladder(request(50))
+    result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "uncertain"
 
@@ -371,7 +371,7 @@ def test_first_child_uncertain(offline):
         "Request timed out"
     )
 
-    result = edge._ladder(request(50))
+    result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "uncertain"
     assert_counts(result, 0, 1, 0, 49)
@@ -384,7 +384,7 @@ def test_client_close_failure_preserves_result(offline):
 
     client.close.side_effect = RuntimeError("Close failed")
 
-    result = edge._ladder(request(50))
+    result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "success"
     assert_counts(result, 50, 0, 0, 0)
@@ -401,3 +401,22 @@ def test_invalid_math_blocks_submission(offline):
     assert result.ladder is None
     assert build.call_count == 0
     assert client.create_limit_order.await_count == 0
+
+
+def _confirmed_edgex_request(request):
+    from plugins.trade.agents import x_edgex_agent as adapter
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    routed = dict(request)
+    routed["exchange"] = "edgex"
+    routed["operation"] = "ladder"
+
+    snapshot = adapter.ladder_constraints(routed)
+
+    routed["confirmed_plan"] = prepare_futures_ladder_plan(
+        routed, snapshot
+    )
+
+    return routed

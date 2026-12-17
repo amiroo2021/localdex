@@ -351,6 +351,32 @@ def test_wire_quantization_mismatch(monkeypatch):
         plan()
 
 
+def confirmed_test_request(**overrides):
+    """Simulate central preparation and user confirmation."""
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    req = request(**overrides)
+    req.setdefault("account", "offline-test")
+    req.setdefault("exchange", R.name)
+    req["operation"] = "ladder"
+
+    instrument = R._rise_ladder_constraint_snapshot({
+            "symbol": "SOL",
+            "market_id": "1",
+            "step_price": "0.01",
+            "step_size": "0.001",
+            "min_order_size": "0.001",
+        }, "SOL")
+
+    req["confirmed_plan"] = prepare_futures_ladder_plan(
+        req, instrument
+    )
+
+    return req
+
+
 def request(**overrides):
     args = {
         "symbol": "SOL",
@@ -475,7 +501,7 @@ def test_successful_submission(
 
     result = R._execute_ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             distribution=distribution,
             total_volume="10.0009",
         ),
@@ -545,7 +571,7 @@ def test_duplicate_price_submission(offline_agent):
 
     result = R._execute_ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=100,
             start_price="100.01",
             end_price="100",
@@ -594,7 +620,7 @@ def test_stops_after_first_failure(offline_agent):
 
     result = R._execute_ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=3,
             total_volume="3",
         ),
@@ -623,7 +649,7 @@ def test_verification_failure(offline_agent):
 
     result = R._execute_ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=3,
             total_volume="3",
         ),
@@ -766,7 +792,7 @@ def test_single_child_submission(offline_agent):
 
     result = R._execute_ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=1,
             total_volume="1",
             distribution="gaussian",
@@ -782,3 +808,12 @@ def test_single_child_submission(offline_agent):
 
     assert payload["requested_price"] == D("95")
     assert payload["requested_volume"] == D("1")
+
+
+def test_unconfirmed_ladder_never_submits(offline_agent):
+    market, resolve, submit, verify = offline_agent
+
+    result = R._execute_ladder("offline-test", request())
+
+    assert result.error is not None
+    submit.assert_not_called()

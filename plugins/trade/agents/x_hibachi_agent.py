@@ -429,6 +429,24 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             return _new_order(account, request)
         if operation == "cancel_order_group":
             return _cancel_order_group(account, request)
+        if operation == "plan_ladder":
+            from ..ladder_math import prepare_futures_ladder_plan
+
+            routed = dict(
+                request, exchange=name, account=account
+            )
+
+            plan = prepare_futures_ladder_plan(
+                routed, ladder_constraints(routed)
+            )
+
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
+
         if operation == "ladder":
             return _ladder(account, request)
         if operation == "set_tp":
@@ -2286,171 +2304,10 @@ def _build_hibachi_ladder_payload(
 _HIBACHI_LADDER_MIN_VALID_CHILDREN = 2
 
 
-def _build_hibachi_ladder_order_requests(
-    *,
-    descriptor: Mapping[str, Any],
-    side: str,
-    distribution: str,
-    order_count: int,
-    total_volume: Decimal,
-    start_price: Decimal,
-    end_price: Decimal,
-) -> Tuple[List[Dict[str, Decimal]], Decimal]:
-    """Build Hibachi children using centralized ladder mathematics."""
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        build_ladder_prices,
-    )
-
-    if (
-        isinstance(order_count, bool)
-        or not isinstance(order_count, int)
-        or order_count < _HIBACHI_LADDER_MIN_VALID_CHILDREN
-    ):
-        raise ValueError("INVALID_ORDER_COUNT")
-
-    if not all(
-        value.is_finite() and value > 0
-        for value in (total_volume, start_price, end_price)
-    ):
-        raise ValueError("INVALID_LADDER_REQUEST")
-
-    side = str(side or "").strip().lower()
-    if side not in {"buy", "sell"}:
-        raise ValueError("INVALID_SIDE")
-
-    if side == "buy" and end_price >= start_price:
-        raise ValueError("INVALID_LADDER_DIRECTION")
-    if side == "sell" and end_price <= start_price:
-        raise ValueError("INVALID_LADDER_DIRECTION")
-
-    distribution = str(
-        distribution or "uniform"
-    ).strip().lower().replace(" ", "_")
-
-    if distribution not in {
-        "uniform", "half_gaussian", "gaussian"
-    }:
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-
-    tick_size = _decimal_or_none(descriptor.get("tick_size"))
-    step_size = _decimal_or_none(descriptor.get("step_size"))
-
-    if tick_size is None or not tick_size.is_finite() or tick_size <= 0:
-        raise ValueError("INVALID_PRICE_INCREMENT")
-
-    if step_size is None or not step_size.is_finite() or step_size <= 0:
-        raise ValueError("INVALID_SIZE_INCREMENT")
-
-    def minimum_rule(key):
-        raw = descriptor.get(key)
-        if raw is None or raw == "":
-            return Decimal("0")
-        value = _decimal_or_none(raw)
-        if value is None or not value.is_finite() or value < 0:
-            raise ValueError("INVALID_" + key.upper())
-        return value
-
-    min_order_size = max(
-        minimum_rule("min_order_size"), step_size
-    )
-    min_notional = minimum_rule("min_notional")
-
-    # Preserve Hibachi's legacy downward endpoint rounding.
-    # The shared builder otherwise keeps prices inside the raw range.
-    normalized_start = _quantize_down_to_increment(
-        start_price, tick_size
-    )
-    normalized_end = _quantize_down_to_increment(
-        end_price, tick_size
-    )
-
-    if normalized_start <= 0 or normalized_end <= 0:
-        raise ValueError("INVALID_NORMALIZED_PRICE")
-
-    if normalized_start == normalized_end:
-        raise ValueError("DUPLICATE_LADDER_PRICES")
-
-    prices = build_ladder_prices(
-        start_price=normalized_start,
-        end_price=normalized_end,
-        order_count=order_count,
-        price_increment=tick_size,
-        rounding="down",
-        allow_duplicate_prices=False,
-    )
-
-    if len(prices) != order_count or len(set(prices)) != order_count:
-        raise ValueError("INVALID_LADDER_PRICE_COUNT")
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=step_size,
-        distribution=distribution,
-        min_qty=min_order_size,
-        min_notional=min_notional,
-    )
-
-    if len(sizes) != order_count:
-        raise ValueError("INVALID_LADDER_CHILD_COUNT")
-
-    submitted_volume = sum(sizes, Decimal("0"))
-
-    if submitted_volume > total_volume:
-        raise ValueError("LADDER_VOLUME_EXCEEDED")
-
-    order_requests = []
-
-    for price, size in zip(prices, sizes):
-        if price <= 0 or size <= 0:
-            raise ValueError("INVALID_LADDER_CHILD")
-        if price % tick_size != 0:
-            raise ValueError("INVALID_CHILD_PRICE_INCREMENT")
-        if size % step_size != 0:
-            raise ValueError("INVALID_CHILD_SIZE_INCREMENT")
-        if size < min_order_size:
-            raise ValueError("CHILD_BELOW_MINIMUM_SIZE")
-        if price * size < min_notional:
-            raise ValueError("CHILD_BELOW_MINIMUM_NOTIONAL")
-
-        order_requests.append({
-            "price": price,
-            "quantity": size,
-        })
-
-    return order_requests, submitted_volume
 
 
-def _validate_hibachi_ladder_children(
-    order_requests: Sequence[Mapping[str, Any]],
-    *,
-    min_order_size: Decimal,
-    min_notional: Decimal,
-    tick_size: Decimal,
-    step_size: Decimal,
-) -> List[Dict[str, Any]]:
-    validated: List[Dict[str, Any]] = []
-    for index, request in enumerate(order_requests, start=1):
-        price = _decimal_or_none(request.get("price"))
-        quantity = _decimal_or_none(request.get("quantity"))
-        notional = price * quantity if price is not None and quantity is not None else None
-        price_precision_ok = price is not None and price > 0 and (tick_size <= 0 or price % tick_size == 0)
-        size_precision_ok = quantity is not None and quantity > 0 and (step_size <= 0 or quantity % step_size == 0)
-        minimum_size_ok = quantity is not None and quantity >= min_order_size
-        minimum_notional_ok = notional is not None and (min_notional <= 0 or notional >= min_notional)
-        validated.append({
-            "index": index,
-            "price": price,
-            "quantity": quantity,
-            "notional": notional,
-            "price_precision_ok": price_precision_ok,
-            "size_precision_ok": size_precision_ok,
-            "minimum_size_ok": minimum_size_ok,
-            "minimum_notional_ok": minimum_notional_ok,
-            "valid": price_precision_ok and size_precision_ok and minimum_size_ok and minimum_notional_ok,
-        })
-    return validated
+
+
 
 
 def _extract_order_ids_from_batch_response(payload: Any) -> List[Optional[int]]:
@@ -2528,42 +2385,50 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         if descriptor is None:
             return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INSTRUMENT_NOT_FOUND", message=f"Unknown Hibachi instrument '{requested_symbol}'.")
 
-        step_size = _decimal_or_none(descriptor.get("step_size")) or Decimal("0")
-        tick_size = _decimal_or_none(descriptor.get("tick_size")) or Decimal("0")
-        min_order_size = _decimal_or_none(descriptor.get("min_order_size")) or Decimal("0")
-        min_notional = _decimal_or_none(descriptor.get("min_notional")) or Decimal("0")
-
         try:
-            order_requests, submitted_volume = _build_hibachi_ladder_order_requests(
-                descriptor=descriptor,
-                side=requested_side,
-                distribution=distribution,
-                order_count=order_count,
-                total_volume=total_volume,
-                start_price=start_price,
-                end_price=end_price,
-            )
-        except ValueError as exc:
-            code = str(exc) or "INVALID_LADDER_REQUEST"
-            return make_failure(operation="ladder", exchange=name, account=credentials["account"], code=code, message=sanitize_error_message(code.replace("_", " ").title()))
+            from ..ladder_math import confirmed_futures_children
 
-        final_requests = order_requests
+            snapshot = _hibachi_ladder_constraint_snapshot(
+                descriptor, credentials
+            )
+
+            routed = dict(
+                request, exchange=name, account=account
+            )
+
+            confirmed = request.get("confirmed_plan")
+
+            if not isinstance(confirmed, dict):
+                raise ValueError(
+                    "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                    "Prepare and confirm a ladder first."
+                )
+
+            prices, sizes = confirmed_futures_children(
+                confirmed, routed, snapshot
+            )
+
+            final_requests = [
+                {"price": price, "quantity": size}
+                for price, size in zip(prices, sizes)
+            ]
+
+        except ValueError as exc:
+            message = str(exc) or "INVALID_LADDER_REQUEST"
+
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=credentials["account"],
+                code=message.split(":", 1)[0],
+                message=_redact(
+                    sanitize_error_message(message)
+                ),
+            )
+
         omitted_below_minimum = 0
 
-        validation = _validate_hibachi_ladder_children(
-            final_requests,
-            min_order_size=min_order_size,
-            min_notional=min_notional,
-            tick_size=tick_size,
-            step_size=step_size,
-        )
-
-        reconcile_reason = (
-            "" if all(child["valid"] for child in validation)
-            else "INVALID_PRECISION"
-        )
-
-        def _ladder_result(*, status: str, verified: bool, partial: bool, submitted_requests: Sequence[Mapping[str, Any]], accepted_child_count: int, child_order_ids: List[int], batches: List[Dict[str, Any]], rejected_count: int = 0, uncertain_count: int = 0, attempted: bool = False) -> CanonicalLadderResult:
+        def _ladder_result(*, status: str, verified: bool, partial: bool, submitted_requests: Sequence[Mapping[str, Any]], accepted_child_count: int, child_order_ids: List[int], batches: List[Dict[str, Any]], rejected_count: int = 0, uncertain_count: int = 0, attempted: bool = False, exchange_reason: Optional[str] = None) -> CanonicalLadderResult:
             submitted_total = sum((_decimal_or_none(req.get("quantity")) or Decimal("0")) for req in submitted_requests)
             return CanonicalLadderResult(
                 symbol=_canonical_symbol_from_request(requested_symbol),
@@ -2585,36 +2450,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 omitted_below_minimum=omitted_below_minimum or None,
                 child_order_ids=child_order_ids or None,
                 batches=batches or None,
-            )
-
-        if not final_requests:
-            failure_code = "LADDER_TOO_FEW_VALID_CHILDREN" if reconcile_reason == "TOO_FEW_VALID_CHILDREN" else "LADDER_NO_VALID_CHILDREN"
-            failure_message = "Fewer than two valid ladder children remain after preflight." if failure_code == "LADDER_TOO_FEW_VALID_CHILDREN" else "No valid ladder children remain after preflight."
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=credentials["account"],
-                code=failure_code,
-                message=failure_message,
-                ladder=_ladder_result(status="failed", verified=False, partial=False, submitted_requests=[], accepted_child_count=0, child_order_ids=[], batches=[]),
-            )
-        if reconcile_reason == "INVALID_PRECISION":
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=credentials["account"],
-                code="LADDER_CHILD_INVALID",
-                message="One or more ladder orders are invalid after reconciliation.",
-                ladder=_ladder_result(status="failed", verified=False, partial=False, submitted_requests=[], accepted_child_count=0, child_order_ids=[], batches=[]),
-            )
-        if len(final_requests) < _HIBACHI_LADDER_MIN_VALID_CHILDREN:
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=credentials["account"],
-                code="LADDER_TOO_FEW_VALID_CHILDREN",
-                message="Fewer than two valid ladder children remain after preflight.",
-                ladder=_ladder_result(status="failed", verified=False, partial=False, submitted_requests=[], accepted_child_count=0, child_order_ids=[], batches=[]),
+                exchange_reason=exchange_reason,
             )
 
         # Payload preparation cannot submit orders.
@@ -2738,6 +2574,23 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 "exchange_status": status,
                 "order_id": oid,
             })
+
+        rejection_reason = None
+        if rejected_count:
+            try:
+                reasons = _extract_hibachi_submit_rejections(
+                    response_payload
+                )
+                unique_reasons = list(dict.fromkeys(
+                    reason for reason in reasons if reason
+                ))
+                if unique_reasons:
+                    rejection_reason = _redact(
+                        "; ".join(unique_reasons[:3])
+                    )[:1000]
+            except Exception:
+                # Reporting must never change submission outcomes.
+                pass
 
         accepted_count = len(ids)
         try:
@@ -2884,6 +2737,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             rejected_count=rejected_count,
             uncertain_count=uncertain_count,
             attempted=True,
+            exchange_reason=rejection_reason,
         )
 
         if verified:
@@ -2925,7 +2779,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 f"Hibachi acknowledged {accepted_count} of {order_count} orders; "
                 f"{rejected_count} rejected, {uncertain_count} uncertain. "
                 "Check existing orders and fills before resubmitting."
+                + (
+                    f" Exchange reason: {rejection_reason}"
+                    if rejection_reason else ""
+                )
             ),
+            exchange_reason=rejection_reason,
             ladder=result,
         )
     finally:
@@ -4852,3 +4711,98 @@ def _resolve_instrument(account: str, request: Dict[str, Any]) -> CanonicalRespo
         account=account,
         instrument=instrument,
     )
+
+
+def _hibachi_ladder_constraint_snapshot(
+    descriptor, credentials
+):
+    tick = _decimal_or_none(
+        descriptor.get("tick_size")
+    )
+
+    step = _decimal_or_none(
+        descriptor.get("step_size")
+    )
+
+    if tick is None or not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    if step is None or not step.is_finite() or step <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    def minimum_rule(key):
+        raw = descriptor.get(key)
+
+        if raw in (None, ""):
+            return Decimal("0")
+
+        value = _decimal_or_none(raw)
+
+        if value is None or not value.is_finite() or value < 0:
+            raise ValueError("INVALID_" + key.upper())
+
+        return value
+
+    return {
+        "symbol": str(descriptor.get("symbol") or ""),
+        "contract_id": str(
+            _require_contract_id(descriptor)
+        ),
+        "account_id": str(
+            _require_non_negative_int(
+                credentials.get("account_id"),
+                field="account_id",
+            )
+        ),
+        "price_increment": str(tick),
+        "size_increment": str(step),
+        "minimum_size": str(
+            max(minimum_rule("min_order_size"), step)
+        ),
+        "minimum_notional": str(
+            minimum_rule("min_notional")
+        ),
+        "maximum_size": "0",
+        "minimum_orders": _HIBACHI_LADDER_MIN_VALID_CHILDREN,
+        "endpoint_rounding": "down",
+        "price_rounding": "down",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": False,
+        "underlying_decimals": str(
+            descriptor.get("underlying_decimals")
+        ),
+        "settlement_decimals": str(
+            descriptor.get("settlement_decimals")
+        ),
+    }
+
+
+def ladder_constraints(request):
+    account = str(
+        request.get("account") or ""
+    ).strip()
+
+    credentials = _lookup_credentials(account)
+
+    if credentials is None:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    token = _set_current_credentials(credentials)
+
+    try:
+        market_payload = _MarketCache.get()
+
+        descriptor = _resolve_canonical_instrument(
+            str(request.get("symbol") or "").strip(),
+            payload=market_payload,
+        )
+
+        if descriptor is None:
+            raise ValueError("INSTRUMENT_NOT_FOUND")
+
+        return _hibachi_ladder_constraint_snapshot(
+            descriptor, credentials
+        )
+
+    finally:
+        _set_current_credentials(token)

@@ -1,4 +1,5 @@
 from decimal import Decimal as D
+from confirmed_ladder_helper import hyperliquid_test_requests
 
 import pytest
 
@@ -32,7 +33,7 @@ def test_hyperliquid_ladder(
     if side == "sell":
         start, end = end, start
 
-    orders, submitted = hl._build_ladder_order_requests(
+    orders, submitted = hyperliquid_test_requests(
         symbol=symbol,
         side=side,
         distribution=distribution,
@@ -96,7 +97,7 @@ def test_duplicate_prices_preserved(distribution, side):
     if side == "sell":
         start, end = end, start
 
-    orders, submitted = hl._build_ladder_order_requests(
+    orders, submitted = hyperliquid_test_requests(
         symbol="SOL",
         side=side,
         distribution=distribution,
@@ -130,7 +131,7 @@ def test_duplicate_prices_preserved(distribution, side):
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
 def test_impossible_ladder_rejected(distribution):
     with pytest.raises(ValueError):
-        hl._build_ladder_order_requests(
+        hyperliquid_test_requests(
             symbol="SOL",
             side="buy",
             distribution=distribution,

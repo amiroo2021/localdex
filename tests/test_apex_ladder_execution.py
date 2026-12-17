@@ -1,6 +1,7 @@
 from decimal import Decimal as D
 
 import pytest
+from confirmed_ladder_helper import confirmed_request
 
 from plugins.trade.agents import x_apex_agent as apex
 from plugins.trade.ladder_math import (
@@ -154,7 +155,7 @@ def test_complete_apex_execution(
         "dry_run": False,
     }
 
-    response = apex._execute_ladder(request)
+    response = apex._execute_ladder(confirmed_request(apex, request))
 
     assert response.success, response
 
@@ -306,7 +307,7 @@ def test_apex_partial_batch_stops(monkeypatch, failure_mode):
 
     client.create_batch_orders_v3 = submit
 
-    result = apex._execute_ladder({
+    result = apex._execute_ladder(confirmed_request(apex, {
         "operation": "ladder",
         "account": "TEST",
         "symbol": "ZEC-USDT",
@@ -317,7 +318,7 @@ def test_apex_partial_batch_stops(monkeypatch, failure_mode):
         "start_price": "700",
         "end_price": "1250",
         "dry_run": False,
-    })
+    }))
 
     ladder = result.ladder
 
@@ -366,7 +367,7 @@ def test_apex_reconciles_nested_open_orders(monkeypatch):
         "data": {"orders": visible}
     }
 
-    result = apex._execute_ladder({
+    result = apex._execute_ladder(confirmed_request(apex, {
         "operation": "ladder",
         "account": "TEST",
         "symbol": "ZEC-USDT",
@@ -377,7 +378,7 @@ def test_apex_reconciles_nested_open_orders(monkeypatch):
         "start_price": "700",
         "end_price": "1250",
         "dry_run": False,
-    })
+    }))
 
     assert result.ladder.accepted_child_count == 20
     assert result.ladder.uncertain_child_count == 0
@@ -472,7 +473,7 @@ def test_apex_native_batch_execution(monkeypatch, reject):
 
     client.create_batch_orders_v3 = submit
 
-    result = apex._execute_ladder({
+    result = apex._execute_ladder(confirmed_request(apex, {
         "operation": "ladder",
         "account": "TEST",
         "symbol": "ZEC-USDT",
@@ -483,7 +484,7 @@ def test_apex_native_batch_execution(monkeypatch, reject):
         "start_price": "700",
         "end_price": "1250",
         "dry_run": False,
-    })
+    }))
 
     ladder = result.ladder
 
@@ -570,7 +571,7 @@ def test_apex_account_order_limit_stops(monkeypatch):
 
     client.create_batch_orders_v3 = submit
 
-    result = apex._execute_ladder({
+    result = apex._execute_ladder(confirmed_request(apex, {
         "operation": "ladder",
         "account": "TEST",
         "symbol": "ZEC-USDT",
@@ -581,7 +582,7 @@ def test_apex_account_order_limit_stops(monkeypatch):
         "start_price": "700",
         "end_price": "1250",
         "dry_run": False,
-    })
+    }))
 
     ladder = result.ladder
 

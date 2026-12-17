@@ -1,4 +1,5 @@
 from decimal import Decimal as D
+from confirmed_ladder_helper import central_test_children
 
 import pytest
 
@@ -28,7 +29,30 @@ def build(**overrides):
 
     params.update(overrides)
 
-    return apex._apex_build_ladder_children(**params)
+    prices, sizes, volume = central_test_children(
+        "apex",
+        params["symbol"],
+        params["side"],
+        params["distribution"],
+        params["order_count"],
+        params["total_volume"],
+        params["start_price"],
+        params["end_price"],
+        {
+            "price_increment": str(params["price_increment"]),
+            "size_increment": str(params["size_increment"]),
+            "minimum_size": str(params["min_order_size"]),
+            "maximum_size": str(params["max_order_size"]),
+            "minimum_notional": str(params["min_notional"]),
+            "price_rounding": "nearest",
+            "allow_duplicate_prices": True,
+        },
+    )
+    children = [
+        {"price": price, "size": size}
+        for price, size in zip(prices, sizes)
+    ]
+    return children, volume, 0, len(children)
 
 
 @pytest.mark.parametrize("distribution", [
@@ -96,15 +120,7 @@ def test_apex_ladder(distribution, side, count):
 
     assert ladder_shape_valid(units, distribution)
 
-    assert all(
-        c["symbol"] == "SOL-USDT"
-        and c["side"] == side
-        for c in children
-    )
 
-    assert len({
-        c["client_id"] for c in children
-    }) == count
 
     # ApeX must preserve shared planner output exactly.
 
@@ -157,9 +173,6 @@ def test_duplicate_prices(distribution, side):
         D(c["price"]) for c in children
     }) == 101
 
-    assert len({
-        c["client_id"] for c in children
-    }) == 500
 
     assert volume <= D("1000")
 
@@ -355,15 +368,7 @@ def test_actual_apex_market_constraints(
         distribution,
     )
 
-    assert all(
-        c["symbol"] == symbol
-        and c["side"] == side
-        for c in children
-    )
 
-    assert len({
-        c["client_id"] for c in children
-    }) == 100
 
     expected_prices = build_ladder_prices(
         start_price=start,

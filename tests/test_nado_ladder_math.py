@@ -36,7 +36,13 @@ def market(
     }
 
 
+
 def plan(**overrides):
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+        confirmed_futures_children,
+    )
+
     args = {
         "start": D("100"),
         "end": D("90"),
@@ -49,7 +55,29 @@ def plan(**overrides):
 
     args.update(overrides)
 
-    return N._build_nado_ladder_plan(**args)
+    instrument = N._nado_ladder_constraint_snapshot(
+        args["meta"]
+    )
+
+    request = {
+        "exchange": "nado",
+        "account": "synthetic",
+        "symbol": instrument["symbol"],
+        "side": args["side"],
+        "distribution": args["distribution"],
+        "order_count": str(args["count"]),
+        "total_volume": str(args["total"]),
+        "start_price": str(args["start"]),
+        "end_price": str(args["end"]),
+    }
+
+    result = prepare_futures_ladder_plan(
+        request, instrument
+    )
+
+    return confirmed_futures_children(
+        result, request, instrument
+    )
 
 
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
@@ -212,7 +240,7 @@ def test_unaligned_range():
 
 
 def test_compatibility_allocator():
-    sizes = N._ladder_sizes(
+    sizes = _central_allocator_for_test(
         D("1.0009"),
         10,
         D("0.001"),
@@ -333,7 +361,7 @@ def offline_agent(monkeypatch):
     monkeypatch.setattr(
         N,
         "_resolve_symbol_meta",
-        lambda credentials, symbol: meta,
+        lambda credentials, symbol, **kwargs: meta,
     )
 
     monkeypatch.setattr(
@@ -398,11 +426,11 @@ def test_successful_submission(
 
     result = N._ladder(
         "offline-test",
-        request(
+        _confirmed_execution_request(meta, request(
             distribution=distribution,
             order_count=2,
             total_volume="10.0009",
-        ),
+        )),
     )
 
     assert result.error is None
@@ -439,10 +467,10 @@ def test_parallel_submission(offline_agent):
 
     result = N._ladder(
         "offline-test",
-        request(
+        _confirmed_execution_request(meta, request(
             distribution="gaussian",
             order_count=10,
-        ),
+        )),
     )
 
     assert result.error is None
@@ -472,10 +500,10 @@ def test_partial_submission(offline_agent):
 
     result = N._ladder(
         "offline-test",
-        request(
+        _confirmed_execution_request(meta, request(
             order_count=2,
             total_volume="2",
-        ),
+        )),
     )
 
     assert result.error is None
@@ -518,11 +546,15 @@ def test_invalid_request_never_submits(
 def test_invalid_metadata_never_submits(offline_agent):
     meta, submit, verify, accepted = offline_agent
 
+    confirmed = _confirmed_execution_request(
+        meta, request()
+    )
+
     meta["size_increment"] = 0
 
     result = N._ladder(
         "offline-test",
-        request(),
+        confirmed,
     )
 
     assert result.error is not None
@@ -624,7 +656,7 @@ def test_recv_time_error_not_rate_limit(offline_agent):
 
     result = N._ladder(
         "offline-test",
-        request(order_count=2, total_volume="2"),
+        _confirmed_execution_request(meta, request(order_count=2, total_volume="2")),
     )
 
     assert result.ladder.partial
@@ -656,7 +688,7 @@ def test_genuine_rate_limit_classification(offline_agent):
 
     result = N._ladder(
         "offline-test",
-        request(order_count=2, total_volume="2"),
+        _confirmed_execution_request(meta, request(order_count=2, total_volume="2")),
     )
 
     assert result.ladder.partial
@@ -685,3 +717,37 @@ def test_fresh_transport_never_retries_write(monkeypatch):
     acquire.assert_called_once()
     build.assert_called_once()
     send.assert_called_once()
+
+
+from decimal import Decimal
+from typing import List
+
+def _central_allocator_for_test(total: Decimal, count: int, increment: Decimal, distribution: str, min_size: Decimal=Decimal('0')) -> List[Decimal]:
+    """Compatibility wrapper for shared quantity allocation."""
+    from plugins.trade.ladder_math import allocate_constrained_ladder_sizes
+    if count < 1:
+        raise ValueError('Invalid order count')
+    key = str(distribution or '').strip().lower().replace(' ', '_')
+    return allocate_constrained_ladder_sizes(prices=[Decimal('1')] * count, total_volume=total, size_increment=increment, distribution=key, min_qty=min_size)
+
+
+def _confirmed_execution_request(meta, request):
+    """Prepare a centrally validated plan for offline execution tests."""
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    routed = dict(
+        request,
+        operation="ladder",
+        exchange="nado",
+        account="offline-test",
+    )
+
+    instrument = N._nado_ladder_constraint_snapshot(meta)
+
+    routed["confirmed_plan"] = prepare_futures_ladder_plan(
+        routed, instrument
+    )
+
+    return routed

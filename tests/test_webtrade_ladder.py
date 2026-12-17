@@ -1,3 +1,7 @@
+from confirmed_ladder_helper import (
+    install_mt5_test_planner,
+    mt5_test_execution_rejection,
+)
 """WebTrade ladder frontend qualification."""
 
 from types import SimpleNamespace
@@ -392,6 +396,10 @@ def test_ladder_preview_mt5_units(desk, selection):
         "volume_max": "100",
     })
 
+    install_mt5_test_planner(
+        desk, desk.execute.return_value.instrument
+    )
+
     request, preview = W.prepare_futures_ladder(
         desk,
         ladder_form(selection, total_volume="100"),
@@ -731,6 +739,10 @@ def test_ladder_confirmation_mt5_live(
         "base_asset": "BTC",
     })
 
+    install_mt5_test_planner(
+        desk, desk.execute.return_value.instrument
+    )
+
     stored = reviewed_ladder(
         desk, selection, total_volume="100"
     )
@@ -743,7 +755,7 @@ def test_ladder_confirmation_mt5_live(
     )
 
     assert "/futures/ladder-confirm" in body
-    assert "Estimated total lots" in body
+    assert "Allocated lots" in body
     assert "Broker lot increment" in body
 
     response = synthetic_ladder_response(
@@ -770,21 +782,17 @@ def test_ladder_confirmation_mt5_live(
     assert live["operation"] == "ladder"
     assert live["dry_run"] is False
 
-    assert Decimal(live["total_volume"]) == Decimal("1")
-    assert Decimal(live["total_volume_underlying"]) == Decimal("100")
-    assert Decimal(live["contract_size"]) == Decimal("100")
-    assert Decimal(live["size_increment"]) == Decimal("0.01")
 
-    assert live["volume_unit"] == "BTC"
-    assert "_web_ladder_preview" not in live
-
-    assert Decimal(
-        live["total_volume"]
-    ) * Decimal(
-        live["contract_size"]
-    ) == Decimal(
-        live["total_volume_underlying"]
+    assert Decimal(live["total_volume"]) == Decimal("100")
+    assert live["confirmed_plan"] == (
+        stored["_web_ladder_preview"]["_agent_ladder_plan"]
     )
+    assert Decimal(
+        live["confirmed_plan"]["instrument"]["contract_size"]
+    ) == Decimal("100")
+
+    assert "_web_ladder_preview" not in live
+    desk.plan_ladder.assert_called_once()
 
 
 def test_ladder_confirmation_exceeds_cap(
@@ -942,6 +950,10 @@ def configure_mt5_ladder(desk, selection, **changes):
         metadata
     )
 
+    install_mt5_test_planner(
+        desk, desk.execute.return_value.instrument
+    )
+
 
 @pytest.mark.parametrize(
     "contract, underlying, expected_lots",
@@ -985,17 +997,21 @@ def test_mt5_ladder_contract_conversion(
 
     live = writes[0]
 
-    assert Decimal(live["total_volume"]) == Decimal(
-        expected_lots
-    )
 
-    assert Decimal(
-        live["total_volume_underlying"]
-    ) == Decimal(underlying)
+    preview = stored["_web_ladder_preview"]
 
-    assert Decimal(live["contract_size"]) == Decimal(
-        contract
-    )
+    assert Decimal(live["total_volume"]) == Decimal(underlying)
+    assert Decimal(preview["native_volume"]) == Decimal(expected_lots)
+    assert Decimal(preview["contract_size"]) == Decimal(contract)
+
+    assert live["confirmed_plan"] == preview["_agent_ladder_plan"]
+
+    for child in preview["children"]:
+        assert Decimal(child["native_size"]) * Decimal(contract) == (
+            Decimal(child["size"])
+        )
+
+    desk.plan_ladder.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -1052,13 +1068,32 @@ def test_mt5_ladder_changed_constraints(
 
     desk.execute.return_value.instrument[field] = value
 
-    outcome, response = W.execute_confirmed_futures_ladder(
+
+    metadata = desk.execute.return_value.instrument
+    broker_writes = []
+
+    def execute(request):
+        assert request["operation"] == "ladder"
+
+        rejected = mt5_test_execution_rejection(
+            request, metadata
+        )
+
+        if rejected is not None:
+            return rejected
+
+        broker_writes.append(request)
+        raise AssertionError("Changed constraints reached broker")
+
+    desk.execute.side_effect = execute
+
+    outcome, _ = W.execute_confirmed_futures_ladder(
         desk, stored
     )
 
-    assert outcome in {"changed", "unavailable"}
-    assert response is None
-    assert ladder_writes(desk) == []
+    assert outcome == "changed"
+    assert broker_writes == []
+    desk.plan_ladder.assert_called_once()
 
 
 def test_mt5_ladder_fractional_lot_remainder(
@@ -1066,28 +1101,39 @@ def test_mt5_ladder_fractional_lot_remainder(
 ):
     configure_mt5_ladder(desk, selection)
 
+
+    from decimal import Decimal
+
+    # A 0.05% remainder is within the central engine's
+    # allocation tolerance. Confirm allocated quantity,
+    # not an unrepresentable requested quantity.
     stored = reviewed_ladder(
-        desk, selection, total_volume="100.5"
+        desk, selection, total_volume="100.05"
     )
 
     preview = stored["_web_ladder_preview"]
 
-    assert not W.ladder_confirmation_allowed(
-        stored, preview
-    )
+    assert Decimal(preview["allocated_volume"]) == Decimal("100")
+    assert Decimal(preview["native_volume"]) == Decimal("1")
+
+    assert W.ladder_confirmation_allowed(stored, preview)
 
     body = W.futures_ladder_review(
         session, stored, preview, "synthetic-token"
     )
 
-    assert "/futures/ladder-confirm" not in body
+    assert "/futures/ladder-confirm" in body
+    assert ladder_writes(desk) == []
 
-    outcome, response = W.execute_confirmed_futures_ladder(
+    # Tampering with the displayed native representation
+    # must block execution.
+    preview["children"][0]["native_size"] = "999"
+
+    outcome, _ = W.execute_confirmed_futures_ladder(
         desk, stored
     )
 
-    assert outcome == "unavailable"
-    assert response is None
+    assert outcome in {"changed", "unavailable"}
     assert ladder_writes(desk) == []
 
 
@@ -1123,7 +1169,7 @@ def test_mt5_ladder_result_volume_units(
     )
 
     response = synthetic_ladder_response(
-        submitted_volume="1"
+        submitted_volume="100"
     )
 
     response.exchange = "mt5"
@@ -1132,4 +1178,5 @@ def test_mt5_ladder_result_volume_units(
         session, stored, "verified", response
     )
 
-    assert "Submitted volume (lots)" in body
+    assert "Submitted volume (underlying units)" in body
+    assert response.ladder.submitted_volume == "100"

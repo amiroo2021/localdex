@@ -247,7 +247,7 @@ def test_complete_native_ladder(
         N, "_require_signer", lambda _: "offline-key"
     )
     monkeypatch.setattr(
-        N, "_resolve_symbol_meta", lambda *a: meta
+        N, "_resolve_symbol_meta", lambda *a, **kw: meta
     )
     monkeypatch.setattr(
         N, "_ensure_contracts",
@@ -316,7 +316,7 @@ def test_complete_native_ladder(
 
     result = N._ladder(
         "offline-test",
-        {
+        _confirmed_execution_request(meta, {
             "symbol": "SOL-PERP",
             "side": "buy",
             "distribution": "uniform",
@@ -325,7 +325,7 @@ def test_complete_native_ladder(
             "start_price": "100",
             "end_price": "90",
             "on_progress": lambda frame: progress.append(frame),
-        },
+        }),
     )
 
     ladder = result.ladder
@@ -512,3 +512,25 @@ def test_live_gateway_direct_list_partial_rejection(setup_batch):
     ]
 
     assert transport.call_count == 1
+
+
+def _confirmed_execution_request(meta, request):
+    """Prepare a centrally validated plan for offline execution tests."""
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    routed = dict(
+        request,
+        operation="ladder",
+        exchange="nado",
+        account="offline-test",
+    )
+
+    instrument = N._nado_ladder_constraint_snapshot(meta)
+
+    routed["confirmed_plan"] = prepare_futures_ladder_plan(
+        routed, instrument
+    )
+
+    return routed

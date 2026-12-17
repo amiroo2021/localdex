@@ -29,6 +29,9 @@ def venue(monkeypatch):
     }
 
     descriptor = {
+        "id": 1,
+        "underlying_decimals": 8,
+        "settlement_decimals": 6,
         "symbol": "BTC/USDT-P",
         "tick_size": "0.1",
         "step_size": "0.001",
@@ -104,6 +107,8 @@ def venue(monkeypatch):
     monkeypatch.setattr(agent.time, "sleep", sleep)
 
     return {
+        "descriptor": descriptor,
+        "credentials": credentials,
         "build": build,
         "submit": submission,
         "fetch": fetch,
@@ -126,6 +131,30 @@ def execute(count=10, distribution="uniform", side="buy", **overrides):
     }
 
     request.update(overrides)
+
+    request.update(
+        exchange="hibachi",
+        account="test",
+        operation="ladder",
+    )
+
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    try:
+        snapshot = agent.ladder_constraints(request)
+
+        request["confirmed_plan"] = (
+            prepare_futures_ladder_plan(
+                request, snapshot
+            )
+        )
+    except ValueError:
+        # Invalid requests remain unconfirmed.
+        # The existing rejection test must still
+        # verify that nothing reaches submission.
+        pass
 
     return agent._ladder("test", request)
 
@@ -678,3 +707,120 @@ def test_partial_acknowledgement_without_readback(venue):
     assert result.ladder.accepted_child_count == 7
     assert Decimal(result.ladder.submitted_volume) == 0
     assert_counts(result, 7, 3, 0, 0)
+
+
+def _valid_confirmed_request():
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    request = {
+        "exchange": "hibachi",
+        "account": "test",
+        "operation": "ladder",
+        "symbol": "BTC",
+        "side": "buy",
+        "distribution": "uniform",
+        "order_count": 10,
+        "total_volume": "100",
+        "start_price": "60000",
+        "end_price": "50000",
+    }
+
+    request["confirmed_plan"] = (
+        prepare_futures_ladder_plan(
+            request,
+            agent.ladder_constraints(request),
+        )
+    )
+
+    return request
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing_plan",
+        "modified_child",
+        "contract_id",
+        "account_id",
+        "price_increment",
+        "size_increment",
+    ],
+)
+def test_confirmed_plan_rejection(venue, change):
+    request = _valid_confirmed_request()
+
+    if change == "missing_plan":
+        request.pop("confirmed_plan")
+
+    elif change == "modified_child":
+        request["confirmed_plan"]["children"][0]["price"] = "999"
+
+    elif change == "contract_id":
+        venue["descriptor"]["id"] = 2
+
+    elif change == "account_id":
+        venue["credentials"]["account_id"] = "456"
+
+    elif change == "price_increment":
+        venue["descriptor"]["tick_size"] = "0.2"
+
+    elif change == "size_increment":
+        venue["descriptor"]["step_size"] = "0.002"
+
+    result = agent._ladder("test", request)
+
+    assert not result.success
+
+    expected = (
+        "CONFIRMED_LADDER_PLAN_REQUIRED"
+        if change == "missing_plan"
+        else "CONFIRMED_LADDER_PLAN_CHANGED"
+    )
+
+    assert expected in result.error.message
+
+    venue["build"].assert_not_called()
+    venue["submit"].assert_not_called()
+
+
+def test_exact_confirmed_children_without_recalculation(
+    venue, monkeypatch
+):
+    from plugins.trade import ladder_math
+
+    request = _valid_confirmed_request()
+
+    expected = [
+        (
+            Decimal(child["price"]),
+            Decimal(child["size"]),
+        )
+        for child in request["confirmed_plan"]["children"]
+    ]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Execution-time ladder recalculation forbidden"
+        )
+
+    monkeypatch.setattr(
+        ladder_math,
+        "compute_futures_ladder",
+        forbidden,
+    )
+
+    result = agent._ladder("test", request)
+
+    assert result.success
+
+    actual = [
+        (child["price"], child["quantity"])
+        for child in venue["build"].call_args.kwargs[
+            "order_requests"
+        ]
+    ]
+
+    assert actual == expected
+    venue["submit"].assert_called_once()

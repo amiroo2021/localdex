@@ -2847,139 +2847,7 @@ def _allocate_ladder_sizes(
     )
 
 
-def _build_lighter_ladder_children(
-    *,
-    side: str,
-    distribution: str,
-    order_count: int,
-    total_volume: Decimal,
-    start_price: Decimal,
-    end_price: Decimal,
-    size_decimals: int,
-    price_decimals: int,
-    min_base_amount: Optional[Decimal],
-    min_quote_amount: Optional[Decimal] = None,
-) -> tuple[List[Dict[str, Decimal]], Decimal, int]:
-    """Plan Lighter children with centralized ladder math.
 
-    Preserve exact child count, exchange precision,
-    requested volume ceiling and distribution shape.
-    Reject impossible plans before submission.
-    """
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        validate_ladder_child_math,
-    )
-
-    side = str(side or "").strip().lower()
-    distribution = str(
-        distribution or ""
-    ).strip().lower()
-
-    if side not in {"buy", "sell"}:
-        raise ValueError("INVALID_SIDE")
-
-    if distribution not in {
-        "uniform", "half_gaussian", "gaussian"
-    }:
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-
-    if (
-        isinstance(order_count, bool)
-        or not isinstance(order_count, int)
-        or order_count <= 0
-    ):
-        raise ValueError("INVALID_ORDER_COUNT")
-
-    if not all(
-        value.is_finite() and value > 0
-        for value in (
-            total_volume, start_price, end_price
-        )
-    ):
-        raise ValueError("INVALID_LADDER_REQUEST")
-
-    if side == "buy" and end_price >= start_price:
-        raise ValueError("INVALID_LADDER_DIRECTION")
-
-    if side == "sell" and end_price <= start_price:
-        raise ValueError("INVALID_LADDER_DIRECTION")
-
-    if size_decimals < 0 or price_decimals < 0:
-        raise ValueError("INVALID_INSTRUMENT_PRECISION")
-
-    size_increment = Decimal("1").scaleb(
-        -size_decimals
-    )
-
-    price_increment = Decimal("1").scaleb(
-        -price_decimals
-    )
-
-    minimum = (
-        min_base_amount
-        if min_base_amount is not None
-        else Decimal("0")
-    )
-
-    min_notional = (
-        min_quote_amount
-        if min_quote_amount is not None
-        else Decimal("0")
-    )
-
-    prices = _build_ladder_prices(
-        start_price,
-        end_price,
-        order_count,
-        price_decimals,
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=size_increment,
-        distribution=distribution,
-        min_qty=minimum,
-        min_notional=min_notional,
-    )
-
-    if (
-        len(prices) != order_count
-        or len(sizes) != order_count
-    ):
-        raise ValueError("LADDER_ORDER_COUNT_MISMATCH")
-
-    children = []
-
-    for price, size in zip(prices, sizes):
-        error = validate_ladder_child_math(
-            price,
-            size,
-            price_increment=price_increment,
-            size_increment=size_increment,
-            min_qty=minimum,
-            min_notional=min_notional,
-        )
-
-        if error:
-            raise ValueError(error)
-
-        children.append({
-            "price": price,
-            "size": size,
-        })
-
-    submitted_volume = sum(
-        (child["size"] for child in children),
-        Decimal("0"),
-    )
-
-    if submitted_volume > total_volume:
-        raise ValueError("LADDER_VOLUME_EXCEEDED")
-
-    # No silent omission or duplicate-price merging.
-    return children, submitted_volume, 0
 
 
 def _submit_cancel_order(
@@ -5537,23 +5405,45 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     min_base_amount = _decimal_or_none(market.get("min_base_amount"))
 
     try:
-        children, submitted_volume, omitted_below_minimum = _build_lighter_ladder_children(
-            side=requested_side,
-            distribution=distribution,
-            order_count=order_count,
-            total_volume=total_volume,
-            start_price=start_price,
-            end_price=end_price,
-            size_decimals=size_decimals,
-            price_decimals=price_decimals,
-            min_base_amount=min_base_amount,
-            min_quote_amount=_decimal_or_none(
-                market.get("min_quote_amount")
-            ),
+        from ..ladder_math import confirmed_futures_children
+
+        snapshot = _lighter_ladder_constraint_snapshot(
+            market, credentials, requested_symbol
         )
+
+        routed = dict(
+            request, exchange=name, account=account_name
+        )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError(
+                "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                "Prepare and confirm a ladder first."
+            )
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, snapshot
+        )
+
+        children = [
+            {"price": price, "size": size}
+            for price, size in zip(prices, sizes)
+        ]
+
+        submitted_volume = sum(sizes, Decimal("0"))
+        omitted_below_minimum = 0
     except ValueError as exc:
-        code = str(exc) or "INVALID_LADDER_REQUEST"
-        return make_failure(operation="ladder", exchange=name, account=account_name, code=code, message=sanitize_error_message(code.replace("_", " ").title()))
+        message = str(exc) or "INVALID_LADDER_REQUEST"
+        code = message.split(":", 1)[0]
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=account_name,
+            code=code,
+            message=sanitize_error_message(message),
+        )
 
     def _ladder_result(*, verified: bool, partial: bool, status: str, submitted_count: int, accepted_child_count: int, child_order_ids: List[int], batches: List[Dict[str, Any]]) -> CanonicalLadderResult:
         return CanonicalLadderResult(
@@ -8874,7 +8764,7 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message="Missing operation.",
         )
-    if operation not in {"balance", "positions_orders", "positions_management", "set_tp", "set_sl", "close_position", "new_order", "ladder", "cancel_order_group", "resolve_instrument", "list_instruments", "market_price", "candles", "position_state", "get_order_state", "get_order_state_by_client_id", "market_constraints", "cancel_order", "get_tickers"}:
+    if operation not in {"balance", "positions_orders", "positions_management", "set_tp", "set_sl", "close_position", "new_order", "ladder", "plan_ladder", "cancel_order_group", "resolve_instrument", "list_instruments", "market_price", "candles", "position_state", "get_order_state", "get_order_state_by_client_id", "market_constraints", "cancel_order", "get_tickers"}:
         return make_failure(
             operation=operation,
             exchange=name,
@@ -8910,6 +8800,24 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
                     code="ACCOUNT_CHAIN_MISMATCH",
                     message="Requested chain does not match configured account.",
                 )
+
+        if operation == "plan_ladder":
+            from ..ladder_math import prepare_futures_ladder_plan
+
+            routed = dict(
+                request, exchange=name, account=account
+            )
+
+            plan = prepare_futures_ladder_plan(
+                routed, ladder_constraints(routed)
+            )
+
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
 
         if operation == "balance":
             return _balance(request)
@@ -9176,4 +9084,93 @@ def _execute_get_tickers(request: Dict[str, Any]) -> CanonicalResponse:
             source="lighter_order_book_details",
             refresh_status="ok",
         ),
+    )
+
+
+def _lighter_ladder_constraint_snapshot(
+    market, credentials, requested_symbol
+):
+    size_decimals = int(
+        market.get("size_decimals")
+        or market.get("supported_size_decimals")
+        or 0
+    )
+
+    price_decimals = int(
+        market.get("price_decimals")
+        or market.get("supported_price_decimals")
+        or 0
+    )
+
+    if size_decimals < 0 or price_decimals < 0:
+        raise ValueError("INVALID_INSTRUMENT_PRECISION")
+
+    return {
+        "symbol": requested_symbol,
+        "market_id": str(market.get("market_id")),
+        "base_url": str(credentials["base_url"]),
+        "account_index": str(
+            credentials.get("account_index", "")
+        ),
+        "chain": str(credentials.get("chain", "")),
+        "size_decimals": size_decimals,
+        "price_decimals": price_decimals,
+        "price_increment": str(
+            Decimal("1").scaleb(-price_decimals)
+        ),
+        "size_increment": str(
+            Decimal("1").scaleb(-size_decimals)
+        ),
+        "minimum_size": str(
+            _decimal_or_none(
+                market.get("min_base_amount")
+            ) or Decimal("0")
+        ),
+        "minimum_notional": str(
+            _decimal_or_none(
+                market.get("min_quote_amount")
+            ) or Decimal("0")
+        ),
+        "maximum_size": "0",
+        "minimum_orders": 1,
+        "price_rounding": "down",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(
+        request.get("account") or ""
+    ).strip()
+
+    credentials = _lookup_credentials(account)
+
+    if not credentials:
+        raise ValueError("UNKNOWN_ACCOUNT")
+
+    requested_chain = str(
+        request.get("chain") or ""
+    ).strip().upper()
+
+    configured_chain = str(
+        credentials.get("chain") or ""
+    ).strip().upper()
+
+    if requested_chain and requested_chain != configured_chain:
+        raise ValueError("ACCOUNT_CHAIN_MISMATCH")
+
+    symbol = str(
+        request.get("symbol") or ""
+    ).strip().upper()
+
+    market = _resolve_market(
+        credentials["base_url"], symbol
+    )
+
+    if market is None:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    return _lighter_ladder_constraint_snapshot(
+        market, credentials, symbol
     )

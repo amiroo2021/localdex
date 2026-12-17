@@ -220,6 +220,26 @@ def test_invalid_plan(overrides):
         plan(**overrides)
 
 
+def confirmed_test_request(**overrides):
+    """Simulate central preparation and user confirmation."""
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    req = request(**overrides)
+    req.setdefault("account", "offline-test")
+    req.setdefault("exchange", O.name)
+    req["operation"] = "ladder"
+
+    instrument = O._ondo_ladder_constraint_snapshot(metadata())
+
+    req["confirmed_plan"] = prepare_futures_ladder_plan(
+        req, instrument
+    )
+
+    return req
+
+
 def request(**overrides):
     result = {
         "symbol": "SOL",
@@ -317,7 +337,7 @@ def test_batch_execution_preserves_all_children(
 
     result = O._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=45,
             total_volume="100",
             start_price="100.01",
@@ -355,7 +375,7 @@ def test_batch_failure_stops_further_submission(
 
     result = O._ladder(
         "offline-test",
-        request(
+        confirmed_test_request(
             order_count=45,
             total_volume="100",
         ),
@@ -364,3 +384,12 @@ def test_batch_failure_stops_further_submission(
     assert result.error is not None
     assert submit.call_count == 1
     verify.assert_not_called()
+
+
+def test_unconfirmed_ladder_never_submits(offline_agent):
+    submit, verify = offline_agent
+
+    result = O._ladder("offline-test", request())
+
+    assert result.error is not None
+    submit.assert_not_called()

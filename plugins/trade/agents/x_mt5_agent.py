@@ -1509,8 +1509,94 @@ def _execute_new_order(creds: Dict[str, Any], request: Dict[str, Any]) -> Canoni
     )
 
 
+
+def _mt5_ladder_constraint_snapshot(
+    creds, requested, native, info
+):
+    contract = _info_dec(info, "contract_size")
+    step = _info_dec(info, "volume_step")
+    vmin = _info_dec(info, "volume_min")
+    vmax = _info_dec(info, "volume_max")
+    tick = (
+        _info_dec(info, "tick_size")
+        or _info_dec(info, "point")
+    )
+
+    if any(
+        value is None
+        or not value.is_finite()
+        or value <= 0
+        for value in (contract, step, vmin, vmax, tick)
+    ):
+        raise ValueError("SYMBOL_INFO_UNAVAILABLE")
+
+    return {
+        "exchange": name,
+        "account": str(creds["alias"]),
+        "symbol": str(requested),
+        "native_symbol": str(native),
+        "contract_size": format(contract, "f"),
+        "price_increment": format(tick, "f"),
+        "size_increment": format(step * contract, "f"),
+        "minimum_size": format(vmin * contract, "f"),
+        "maximum_size": format(vmax * contract, "f"),
+        "minimum_notional": "0",
+        "price_rounding": "nearest",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "")
+    creds = _lookup_account(account)
+
+    if creds is None:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    requested = str(request.get("symbol") or "").strip()
+
+    if not requested:
+        raise ValueError("MISSING_SYMBOL")
+
+    mapped = _resolve_symbol(creds, requested)
+    mapped = (
+        mapped
+        if mapped and mapped.upper() != requested.upper()
+        else ""
+    )
+
+    async def _op(bridge, _raw, _verified):
+        symbols = [
+            str(s)
+            for s in (await bridge.get_symbols() or [])
+        ]
+
+        match, candidates = _match_broker_symbols(
+            requested, symbols, mapped
+        )
+
+        if match is None:
+            raise ValueError(
+                "INSTRUMENT_AMBIGUOUS"
+                if len(candidates) > 1
+                else "INSTRUMENT_NOT_FOUND"
+            )
+
+        info = await bridge.get_symbol_info(match)
+
+        if not isinstance(info, dict):
+            raise ValueError("SYMBOL_INFO_UNAVAILABLE")
+
+        return _mt5_ladder_constraint_snapshot(
+            creds, requested, match, info
+        )
+
+    return _with_bridge(creds, "plan_ladder", _op)
+
+
 def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> CanonicalResponse:
-    from plugins.trade.ladder_math import build_ladder_children
+    from plugins.trade.ladder_math import confirmed_futures_children
     from plugins.trade.vendor.mt5_bridge import OrderType
 
     requested = str(request.get("symbol") or "").strip()
@@ -1563,43 +1649,78 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
         tick = await bridge.get_tick(match)
         bid = _tick_price(tick, "bid")
         ask = _tick_price(tick, "ask")
-        lots = _token_qty_to_lots(token_qty, info, enforce_max=False)
         step = _info_dec(info, "volume_step") or Decimal("0")
         tick_size = _info_dec(info, "tick_size") or _info_dec(info, "point") or Decimal("0")
         vmin = _info_dec(info, "volume_min")
         vmax = _info_dec(info, "volume_max")
         vlimit = _info_dec(info, "volume_limit") if "volume_limit" in info else None
         contract = _info_dec(info, "contract_size") or Decimal("1")
-        try:
-            children, submitted_lots, vwap = build_ladder_children(
-                side=side,
-                distribution=distribution,
-                order_count=order_count,
-                total_volume=lots,
-                start_price=start_price,
-                end_price=end_price,
-                size_increment=step,
-                price_increment=tick_size if tick_size > 0 else Decimal("0.01"),
+        if tick_size <= 0:
+            raise _OrderError(
+                "Broker price increment is unavailable.",
+                "SYMBOL_INFO_UNAVAILABLE",
             )
-        except ValueError as exc:
-            raise _OrderError(str(exc).replace("_", " ").title(), str(exc) or "INVALID_LADDER_REQUEST") from exc
-        for index, child in enumerate(children, start=1):
-            child_lots = Decimal(str(child["size"]))
-            if vmin is not None and vmin > 0 and child_lots < vmin:
-                raise _OrderError(
-                    f"Ladder child {index} volume {_compact_decimal(child_lots)} lots "
-                    f"({_compact_decimal(child_lots * contract)} tokens) is below broker "
-                    f"minimum {_compact_decimal(vmin)} lots.",
-                    "INVALID_VOLUME",
-                )
-            if vmax is not None and vmax > 0 and child_lots > vmax:
-                raise _OrderError(
-                    f"Ladder child {index} volume {_compact_decimal(child_lots)} lots "
-                    f"({_compact_decimal(child_lots * contract)} tokens) exceeds broker "
-                    f"maximum {_compact_decimal(vmax)} lots per order "
-                    f"({_compact_decimal(vmax * contract)} tokens).",
-                    "INVALID_VOLUME",
-                )
+
+        if step <= 0 or vmin is None or vmax is None:
+            raise _OrderError(
+                "Broker volume constraints are unavailable.",
+                "SYMBOL_INFO_UNAVAILABLE",
+            )
+
+        try:
+            instrument = _mt5_ladder_constraint_snapshot(
+                creds, requested, match, info
+            )
+
+            routed = dict(request)
+            routed.setdefault("exchange", name)
+            routed.setdefault("account", creds["alias"])
+
+            prices, token_sizes = confirmed_futures_children(
+                request.get("confirmed_plan"),
+                routed,
+                instrument,
+            )
+
+            lot_sizes = [
+                size / contract
+                for size in token_sizes
+            ]
+
+            # Native representation check only.
+            # Do not recalculate or redistribute the ladder.
+            if any(
+                lot * contract != size
+                or lot % step != 0
+                for lot, size in zip(lot_sizes, token_sizes)
+            ):
+                raise ValueError("INVALID_NATIVE_LOT_ENCODING")
+
+            children = [
+                {
+                    "price": format(price, "f"),
+                    "size": format(lot, "f"),
+                }
+                for price, lot in zip(prices, lot_sizes)
+            ]
+
+            lots = token_qty / contract
+            submitted_lots = sum(lot_sizes, Decimal("0"))
+
+            vwap = sum(
+                (
+                    price * lot
+                    for price, lot in zip(prices, lot_sizes)
+                ),
+                Decimal("0"),
+            ) / submitted_lots
+
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            raise _OrderError(
+                str(exc),
+                "INVALID_LADDER_PLAN",
+            ) from exc
+
         if vlimit is not None and vlimit > 0:
             positions = await bridge.get_positions()
             try:
@@ -1675,7 +1796,10 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
     ok_n = len(ok)
     fail_n = len(failed)
     contract = payload.get("contract") or Decimal("1")
-    submitted_tokens = (payload.get("submitted_lots") or Decimal("0")) * contract
+    submitted_tokens = sum(
+        (Decimal(str(row["lots"])) for row in ok),
+        Decimal("0"),
+    ) * contract
     partial = ok_n > 0 and fail_n > 0
     verified = fail_n == 0 and ok_n == targeted and targeted > 0
     status = "success" if verified else ("partial" if ok_n else "failed")

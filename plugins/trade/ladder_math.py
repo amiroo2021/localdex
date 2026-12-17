@@ -291,6 +291,96 @@ def _ladder_weighted_candidate(scale, weights, lower, upper, edges):
 
 
 
+
+def minimum_ladder_requirements(
+    prices,
+    size_increment,
+    distribution,
+    min_qty=Decimal("0"),
+    max_qty=Decimal("0"),
+    min_notional=Decimal("0"),
+):
+    """Calculate minimum feasible quantities under exchange and shape rules.
+
+    This is the minimum permitted by the existing constrained
+    distribution policy, not an unconstrained Gaussian allocation.
+    """
+
+    distribution = str(distribution or "").strip().lower()
+
+    if distribution not in _VALID_DISTRIBUTIONS:
+        raise ValueError("UNSUPPORTED_DISTRIBUTION")
+
+    lower, upper = ladder_quantity_bounds(
+        prices,
+        size_increment,
+        min_qty,
+        max_qty,
+        min_notional,
+    )
+
+    # No minimum feasible child needs to exceed the largest
+    # individual lower bound. Use that as a finite working
+    # ceiling for otherwise unrestricted children.
+    ceiling = max(lower)
+
+    upper = [
+        ceiling if value is None else value
+        for value in upper
+    ]
+
+    lower, _, _ = _prepare_ladder_shape_bounds(
+        lower,
+        upper,
+        distribution,
+    )
+
+    if not ladder_shape_valid(lower, distribution):
+        raise ValueError("INCOMPATIBLE_LADDER_CONSTRAINTS")
+
+    quantities = [
+        Decimal(value) * size_increment
+        for value in lower
+    ]
+
+    minimum_volume = sum(
+        quantities,
+        Decimal("0"),
+    )
+
+    minimum_quote = sum(
+        (
+            price * quantity
+            for price, quantity in zip(prices, quantities)
+        ),
+        Decimal("0"),
+    )
+
+    return {
+        "minimum_volume": minimum_volume,
+        "minimum_quote_budget": minimum_quote,
+        "minimum_child_quantities": quantities,
+    }
+
+
+def _insufficient_ladder_requirement(
+    code,
+    requested,
+    required,
+):
+    additional = max(
+        Decimal("0"),
+        required - requested,
+    )
+
+    return ValueError(
+        f"{code}: "
+        f"Requested={format(requested, 'f')}; "
+        f"Minimum required={format(required, 'f')}; "
+        f"Additional required={format(additional, 'f')}"
+    )
+
+
 def allocate_constrained_ladder_sizes(
     prices: Sequence[Decimal],
     total_volume: Decimal,
@@ -335,7 +425,18 @@ def allocate_constrained_ladder_sizes(
     )
 
     if total_units < sum(lower):
-        raise ValueError("INSUFFICIENT_LADDER_VOLUME")
+        raise _insufficient_ladder_requirement(
+            "INSUFFICIENT_LADDER_VOLUME",
+            total_volume,
+            minimum_ladder_requirements(
+                prices,
+                size_increment,
+                distribution,
+                min_qty,
+                max_qty,
+                min_notional,
+            )["minimum_volume"],
+        )
 
     upper = [
         total_units if value is None else min(value, total_units)
@@ -371,7 +472,18 @@ def allocate_constrained_ladder_sizes(
     )
 
     if sum(lower) > total_units:
-        raise ValueError("INSUFFICIENT_LADDER_VOLUME")
+        raise _insufficient_ladder_requirement(
+            "INSUFFICIENT_LADDER_VOLUME",
+            total_volume,
+            minimum_ladder_requirements(
+                prices,
+                size_increment,
+                distribution,
+                min_qty,
+                max_qty,
+                min_notional,
+            )["minimum_volume"],
+        )
 
     if sum(upper) < minimum_units:
         raise ValueError("LADDER_MAXIMUM_VOLUME_EXCEEDED")
@@ -502,14 +614,36 @@ def allocate_constrained_quote_sizes(
     ]
 
     if cost(lower) > budget:
-        raise ValueError("INSUFFICIENT_LADDER_QUOTE_BUDGET")
+        raise _insufficient_ladder_requirement(
+            "INSUFFICIENT_LADDER_QUOTE_BUDGET",
+            total_quote_budget,
+            minimum_ladder_requirements(
+                prices,
+                size_increment,
+                distribution,
+                min_qty,
+                max_qty,
+                min_notional,
+            )["minimum_quote_budget"],
+        )
 
     lower, upper, edges = _prepare_ladder_shape_bounds(
         lower, upper, distribution
     )
 
     if cost(lower) > budget:
-        raise ValueError("INSUFFICIENT_LADDER_QUOTE_BUDGET")
+        raise _insufficient_ladder_requirement(
+            "INSUFFICIENT_LADDER_QUOTE_BUDGET",
+            total_quote_budget,
+            minimum_ladder_requirements(
+                prices,
+                size_increment,
+                distribution,
+                min_qty,
+                max_qty,
+                min_notional,
+            )["minimum_quote_budget"],
+        )
 
     def valid(units):
         return (
@@ -1209,6 +1343,271 @@ def compute_ladder(
     )
 
 
+
+def compute_futures_ladder(
+    *,
+    side,
+    distribution,
+    start_price,
+    end_price,
+    order_count,
+    total_volume,
+    instrument,
+):
+    """Build a futures ladder from normalized instrument constraints.
+
+    All prices and quantities use Decimal arithmetic.
+    Instrument metadata must be supplied by the exchange adapter.
+    This function performs no networking or exchange operations.
+    """
+
+    side = str(side).strip().lower()
+    distribution = str(distribution).strip().lower()
+
+    if side not in {"buy", "sell"}:
+        raise ValueError("INVALID_SIDE")
+
+    if distribution not in _VALID_DISTRIBUTIONS:
+        raise ValueError("INVALID_DISTRIBUTION")
+
+    if type(order_count) is not int or order_count <= 0:
+        raise ValueError("INVALID_ORDER_COUNT")
+
+    start = Decimal(str(start_price))
+    end = Decimal(str(end_price))
+    volume = Decimal(str(total_volume))
+
+    if not all(
+        v.is_finite() and v > 0
+        for v in (start, end, volume)
+    ):
+        raise ValueError("INVALID_LADDER_PRICE_OR_VOLUME")
+
+    if order_count > 1 and side == "buy" and end >= start:
+        raise ValueError("INVALID_BUY_LADDER_DIRECTION")
+
+    if order_count > 1 and side == "sell" and end <= start:
+        raise ValueError("INVALID_SELL_LADDER_DIRECTION")
+
+    def constraint(key, *, positive=False):
+        if key not in instrument or instrument[key] is None:
+            raise ValueError(
+                f"MISSING_INSTRUMENT_CONSTRAINT:{key}"
+            )
+
+        value = Decimal(str(instrument[key]))
+
+        if not value.is_finite() or value < 0:
+            raise ValueError(
+                f"INVALID_INSTRUMENT_CONSTRAINT:{key}"
+            )
+
+        if positive and value == 0:
+            raise ValueError(
+                f"INVALID_INSTRUMENT_CONSTRAINT:{key}"
+            )
+
+        return value
+
+    tick = constraint("price_increment")
+
+    tiers = normalize_price_tick_tiers(
+        instrument.get("price_tick_tiers")
+    )
+
+    significant_figures = instrument.get(
+        "max_significant_figures"
+    )
+
+    decimal_places = instrument.get(
+        "max_decimal_places"
+    )
+
+    if significant_figures is not None:
+        if (
+            type(significant_figures) is not int
+            or significant_figures <= 0
+        ):
+            raise ValueError("INVALID_SIGNIFICANT_FIGURES")
+
+    if decimal_places is not None:
+        if (
+            type(decimal_places) is not int
+            or decimal_places < 0
+        ):
+            raise ValueError("INVALID_DECIMAL_PLACES")
+
+    if (
+        tick == 0
+        and not tiers
+        and significant_figures is None
+        and decimal_places is None
+    ):
+        raise ValueError(
+            "MISSING_INSTRUMENT_PRICE_CONSTRAINT"
+        )
+    step = constraint("size_increment", positive=True)
+    minimum = constraint("minimum_size")
+    min_notional = constraint("minimum_notional")
+    maximum = constraint("maximum_size")
+
+    legacy_floor = instrument.get(
+        "legacy_floor_prices", False
+    )
+
+    if legacy_floor:
+        if tick <= 0 or tiers:
+            raise ValueError(
+                "INVALID_LEGACY_FLOOR_CONSTRAINTS"
+            )
+
+        from decimal import ROUND_FLOOR
+
+        spacing = (
+            (end - start)
+            / Decimal(max(order_count - 1, 1))
+        )
+
+        prices = []
+
+        for i in range(order_count):
+            raw = (
+                end
+                if order_count > 1
+                and i == order_count - 1
+                else start + spacing * Decimal(i)
+            )
+
+            price = (
+                (raw / tick).to_integral_value(
+                    rounding=ROUND_FLOOR
+                ) * tick
+            )
+
+            if price <= 0:
+                raise ValueError(
+                    "INVALID_QUANTIZED_PRICE"
+                )
+
+            prices.append(price)
+
+    else:
+        prices = build_ladder_prices(
+            start_price=start,
+            end_price=end,
+            order_count=order_count,
+            price_increment=tick,
+            price_tick_tiers=tiers,
+            rounding=instrument.get(
+                "price_rounding", "nearest"
+            ),
+            single_order=instrument.get(
+                "single_order", "start"
+            ),
+            allow_duplicate_prices=instrument.get(
+                "allow_duplicate_prices", True
+            ),
+            max_significant_figures=instrument.get(
+                "max_significant_figures"
+            ),
+            max_decimal_places=instrument.get(
+                "max_decimal_places"
+            ),
+            allow_integer_prices=instrument.get(
+                "allow_integer_prices", True
+            ),
+        )
+
+    sizes = allocate_constrained_ladder_sizes(
+        prices=prices,
+        total_volume=volume,
+        size_increment=step,
+        distribution=distribution,
+        min_qty=minimum,
+        max_qty=maximum,
+        min_notional=min_notional,
+    )
+
+    if len(prices) != order_count or len(sizes) != order_count:
+        raise ValueError("LADDER_ORDER_COUNT_MISMATCH")
+
+    children = []
+
+    for price, size in zip(prices, sizes):
+        lower = min(start, end)
+        upper = max(start, end)
+
+        if legacy_floor:
+            lower = (
+                (lower / tick).to_integral_value(
+                    rounding=ROUND_FLOOR
+                ) * tick
+            )
+
+        if not lower <= price <= upper:
+            raise ValueError("CHILD_PRICE_OUTSIDE_RANGE")
+
+        if tiers:
+            from fractions import Fraction
+
+            tier_tick = price_tick_for_value(
+                price, tiers, tick
+            )
+
+            if Fraction(price) % Fraction(tier_tick):
+                raise ValueError(
+                    "INVALID_CHILD_PRICE_TIER_INCREMENT"
+                )
+
+        error = validate_ladder_child_math(
+            price,
+            size,
+            price_increment=tick,
+            size_increment=step,
+            min_qty=minimum,
+            max_qty=maximum,
+            min_notional=min_notional,
+            max_significant_figures=instrument.get(
+                "max_significant_figures"
+            ),
+            max_decimal_places=instrument.get(
+                "max_decimal_places"
+            ),
+            allow_integer_prices=instrument.get(
+                "allow_integer_prices", True
+            ),
+        )
+
+        if error:
+            raise ValueError(error)
+
+        children.append(
+            LadderChild(price=price, size=size)
+        )
+
+    allocated = sum(
+        (c.size for c in children),
+        Decimal("0"),
+    )
+
+    notional = sum(
+        (c.notional for c in children),
+        Decimal("0"),
+    )
+
+    if allocated <= 0 or allocated > volume:
+        raise ValueError("INVALID_ALLOCATED_VOLUME")
+
+    return LadderPlan(
+        side=side,
+        distribution=distribution,
+        children=children,
+        total_size=allocated,
+        total_notional=notional,
+        vwap=notional / allocated,
+    )
+
+
 def plan_as_dict(plan: LadderPlan) -> Dict[str, Any]:
     """JSON-friendly shape used by the wizard preview."""
     return {
@@ -1446,3 +1845,346 @@ def ladder_distribution_description(distribution):
     }
 
     return descriptions.get(identifier, ())
+
+
+def futures_plan_as_dict(
+    *,
+    symbol,
+    side,
+    distribution,
+    requested_volume,
+    prices,
+    sizes,
+    instrument,
+):
+    """Serialize exact calculated futures children for confirmation."""
+
+    prices = [Decimal(str(price)) for price in prices]
+    sizes = [Decimal(str(size)) for size in sizes]
+    requested = Decimal(str(requested_volume))
+
+    if not prices or len(prices) != len(sizes):
+        raise ValueError("INCOMPLETE_LADDER_PLAN")
+
+    if not requested.is_finite() or requested <= 0:
+        raise ValueError("INVALID_REQUESTED_VOLUME")
+
+    if any(
+        not value.is_finite() or value <= 0
+        for value in prices + sizes
+    ):
+        raise ValueError("INVALID_LADDER_CHILD")
+
+    allocated = sum(sizes, Decimal("0"))
+
+    if allocated <= 0 or allocated > requested:
+        raise ValueError("INVALID_ALLOCATED_VOLUME")
+
+    notional = sum(
+        (price * size for price, size in zip(prices, sizes)),
+        Decimal("0"),
+    )
+
+    return {
+        "symbol": str(symbol),
+        "side": str(side).lower(),
+        "distribution": str(distribution).lower(),
+        "order_count": len(prices),
+        "requested_volume": format(requested, "f"),
+        "allocated_volume": format(allocated, "f"),
+        "unallocated_volume": format(requested - allocated, "f"),
+        "estimated_notional": format(notional, "f"),
+        "vwap": format(notional / allocated, "f"),
+        "minimum_price": format(min(prices), "f"),
+        "maximum_price": format(max(prices), "f"),
+        "children": [
+            {
+                "price": format(price, "f"),
+                "size": format(size, "f"),
+            }
+            for price, size in zip(prices, sizes)
+        ],
+        "instrument": dict(instrument),
+    }
+
+
+def validate_confirmed_ladder_children(
+    confirmed,
+    *,
+    symbol,
+    side,
+    distribution,
+    prices,
+    sizes,
+):
+    """Compare confirmed and recalculated children using exact decimals."""
+
+    try:
+        if not isinstance(confirmed, Mapping):
+            raise ValueError("Invalid confirmed plan")
+
+        if str(confirmed["symbol"]) != str(symbol):
+            raise ValueError("Symbol changed")
+
+        if confirmed["side"] != side:
+            raise ValueError("Side changed")
+
+        if confirmed["distribution"] != distribution:
+            raise ValueError("Distribution changed")
+
+        children = confirmed["children"]
+
+        if len(children) != len(prices) or len(prices) != len(sizes):
+            raise ValueError("Order count changed")
+
+        for child, price, size in zip(children, prices, sizes):
+            if Decimal(str(child["price"])) != Decimal(str(price)):
+                raise ValueError("Child price changed")
+
+            if Decimal(str(child["size"])) != Decimal(str(size)):
+                raise ValueError("Child size changed")
+
+    except Exception as exc:
+        raise ValueError(
+            "CONFIRMED_LADDER_PLAN_CHANGED: "
+            "Recalculate and confirm the ladder again."
+        ) from exc
+
+
+def seal_confirmed_futures_plan(plan, request):
+    """Bind an engine-produced plan to its original request."""
+    import hashlib
+    import json
+    from copy import deepcopy
+    from decimal import Decimal
+
+    sealed = deepcopy(plan)
+
+    sealed["_confirmation_request"] = {
+        key: str(request.get(key) or "")
+        for key in ("exchange", "account", "symbol",
+                    "side", "distribution")
+    }
+
+    sealed["_confirmation_request"]["order_count"] = int(
+        request["order_count"]
+    )
+
+    for key in ("total_volume", "start_price", "end_price"):
+        sealed["_confirmation_request"][key] = format(
+            Decimal(str(request[key])).normalize(), "f"
+        )
+
+    sealed.pop("_confirmation_digest", None)
+
+    payload = json.dumps(
+        sealed, sort_keys=True, separators=(",", ":")
+    ).encode()
+
+    sealed["_confirmation_digest"] = hashlib.sha256(
+        payload
+    ).hexdigest()
+
+    return sealed
+
+
+def confirmed_futures_children(plan, request, instrument):
+    """Consume an unchanged confirmed plan without recalculation."""
+    from decimal import Decimal
+
+    try:
+        if not isinstance(plan, dict):
+            raise ValueError("Missing confirmed plan")
+
+        expected = seal_confirmed_futures_plan(plan, request)
+
+        if expected != plan:
+            raise ValueError("Confirmed plan integrity mismatch")
+
+        if plan["instrument"] != instrument:
+            raise ValueError("Instrument constraints changed")
+
+        children = plan["children"]
+
+        if len(children) != int(request["order_count"]):
+            raise ValueError("Confirmed order count mismatch")
+
+        return (
+            [Decimal(c["price"]) for c in children],
+            [Decimal(c["size"]) for c in children],
+        )
+
+    except Exception as exc:
+        raise ValueError(
+            "CONFIRMED_LADDER_PLAN_CHANGED: "
+            "Prepare and confirm a new ladder."
+        ) from exc
+
+
+def ladder_preview_indices(count):
+    """First three, middle three and last three without duplicates."""
+    if count <= 9:
+        return list(range(count))
+
+    middle = count // 2
+
+    return sorted(set(
+        list(range(3))
+        + list(range(middle - 1, middle + 2))
+        + list(range(count - 3, count))
+    ))
+
+
+def prepare_futures_ladder_plan(request, instrument):
+    """Build and seal the authoritative futures ladder centrally."""
+    from decimal import Decimal
+
+    side = str(request.get("side") or "").strip().lower()
+    distribution = str(
+        request.get("distribution") or "uniform"
+    ).strip().lower().replace(" ", "_")
+
+    count = int(str(request.get("order_count") or "0"))
+    total = Decimal(str(request.get("total_volume") or "0"))
+    start = Decimal(str(request.get("start_price") or "0"))
+    end = Decimal(str(request.get("end_price") or "0"))
+
+    minimum_orders = int(
+        instrument.get("minimum_orders", 1)
+    )
+
+    if count < minimum_orders:
+        raise ValueError("LADDER_TOO_FEW_VALID_CHILDREN")
+
+    maximum_orders = instrument.get("maximum_orders")
+
+    if maximum_orders is not None:
+        if not 1 <= count <= int(maximum_orders):
+            raise ValueError("INVALID_LADDER_ORDER_COUNT")
+
+    if instrument.get("endpoint_rounding") == "down":
+        from decimal import ROUND_FLOOR
+
+        tick = Decimal(str(instrument["price_increment"]))
+
+        if not tick.is_finite() or tick <= 0:
+            raise ValueError("INVALID_PRICE_INCREMENT")
+
+        if not all(
+            value.is_finite() and value > 0
+            for value in (start, end)
+        ):
+            raise ValueError("INVALID_LADDER_REQUEST")
+
+        if side == "buy" and end >= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+
+        if side == "sell" and end <= start:
+            raise ValueError("INVALID_LADDER_DIRECTION")
+
+        start = (
+            (start / tick)
+            .to_integral_value(rounding=ROUND_FLOOR)
+            * tick
+        )
+
+        end = (
+            (end / tick)
+            .to_integral_value(rounding=ROUND_FLOOR)
+            * tick
+        )
+
+        if start <= 0 or end <= 0:
+            raise ValueError("INVALID_NORMALIZED_PRICE")
+
+        if start == end:
+            raise ValueError("DUPLICATE_LADDER_PRICES")
+
+    result = compute_futures_ladder(
+        side=side,
+        distribution=distribution,
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        total_volume=total,
+        instrument=instrument,
+    )
+
+    prices = [child.price for child in result.children]
+    sizes = [child.size for child in result.children]
+
+    if len(prices) != count or len(sizes) != count:
+        raise ValueError("INCOMPLETE_LADDER_PLAN")
+
+    validate_ladder_wire_constraints(
+        prices, sizes, instrument
+    )
+
+    plan = futures_plan_as_dict(
+        symbol=str(request["symbol"]),
+        side=side,
+        distribution=distribution,
+        requested_volume=total,
+        prices=prices,
+        sizes=sizes,
+        instrument=instrument,
+    )
+
+    return seal_confirmed_futures_plan(plan, request)
+
+
+def validate_ladder_wire_constraints(prices, sizes, instrument):
+    """Validate exact integer representation without changing orders."""
+    from decimal import Decimal, localcontext
+
+    scale = instrument.get("wire_scale")
+
+    if scale is None:
+        return
+
+    with localcontext() as ctx:
+        ctx.prec = 100
+
+        scale = Decimal(str(scale))
+        maximum = Decimal(str(instrument["wire_maximum"]))
+        tick = Decimal(str(instrument["wire_price_increment_x18"]))
+        step = Decimal(str(instrument["wire_size_increment"]))
+        minimum = Decimal(str(instrument["wire_min_size"]))
+
+        if (
+            not all(
+                v.is_finite()
+                for v in (scale, maximum, tick, step, minimum)
+            )
+            or min(scale, maximum, tick, step) <= 0
+            or minimum < 0
+            or any(
+                v != v.to_integral_value()
+                for v in (scale, maximum, tick, step, minimum)
+            )
+        ):
+            raise ValueError("INVALID_WIRE_CONSTRAINTS")
+
+        if (
+            Decimal(str(instrument["price_increment"])) * scale != tick
+            or Decimal(str(instrument["size_increment"])) * scale != step
+            or Decimal(str(instrument["minimum_notional"])) * scale != minimum
+        ):
+            raise ValueError("INCONSISTENT_WIRE_CONSTRAINTS")
+
+        for price, size in zip(prices, sizes):
+            px = Decimal(str(price)) * scale
+            qty = Decimal(str(size)) * scale
+
+            if (
+                px != px.to_integral_value()
+                or qty != qty.to_integral_value()
+                or not 0 < px <= maximum
+                or not 0 < qty <= maximum
+                or px % tick != 0
+                or qty % step != 0
+            ):
+                raise ValueError("INVALID_CHILD_WIRE_REPRESENTATION")
+
+            if (px * qty) // scale < minimum:
+                raise ValueError("CHILD_BELOW_WIRE_MINIMUM_NOTIONAL")

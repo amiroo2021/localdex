@@ -310,7 +310,7 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         return _execute_new_order(account, request)
     if operation == "cancel_order_group":
         return _execute_cancel_order_group(account, request)
-    if operation == "ladder":
+    if operation in {"ladder", "plan_ladder"}:
         return _execute_ladder(account, request)
     return make_failure(
         operation=operation,
@@ -1087,59 +1087,6 @@ _HYPERLIQUID_MINIMUM_ORDER_VALUE = Decimal("10")
 _LADDER_MIN_VALID_CHILDREN = 2
 
 
-def _build_ladder_order_requests(
-    symbol: str,
-    side: str,
-    distribution: str,
-    order_count: int,
-    total_volume: Decimal,
-    start_price: Decimal,
-    end_price: Decimal,
-    sz_decimals: Any,
-    size_increment: Decimal,
-) -> Tuple[List[Dict[str, Any]], Decimal]:
-    """Build exchange requests using validated shared ladder math."""
-    from ..ladder_math import (
-        build_ladder_prices,
-        allocate_constrained_ladder_sizes,
-    )
-
-    prices = build_ladder_prices(
-        start_price=start_price,
-        end_price=end_price,
-        order_count=order_count,
-        max_significant_figures=5,
-        max_decimal_places=_hyperliquid_max_price_decimals(
-            sz_decimals
-        ),
-        allow_integer_prices=True,
-        allow_duplicate_prices=True,
-        rounding="nearest",
-        single_order="midpoint",
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=size_increment,
-        distribution=distribution,
-        min_qty=size_increment,
-        min_notional=_HYPERLIQUID_MINIMUM_ORDER_VALUE,
-    )
-
-    order_requests = [
-        {
-            "coin": symbol,
-            "is_buy": side == "buy",
-            "sz": size,
-            "limit_px": price,
-            "order_type": {"limit": {"tif": "Gtc"}},
-            "reduce_only": False,
-        }
-        for price, size in zip(prices, sizes)
-    ]
-
-    return order_requests, sum(sizes, Decimal("0"))
 
 
 def _coerce_response_dict(response: Any) -> Optional[Dict[str, Any]]:
@@ -1241,7 +1188,7 @@ def _order_response_details(response: Any, expected_count: int) -> Tuple[bool, i
     child_oids: List[int] = []
     records: List[Dict[str, Any]] = []
     first_exchange_reason: Optional[str] = None
-    for status in statuses:
+    for child_index, status in enumerate(statuses):
         if not isinstance(status, dict):
             branch = "unknown_child"
             _log_ladder_parse_branch(branch, expected_count, accepted, expected_count - accepted, None)
@@ -1265,7 +1212,10 @@ def _order_response_details(response: Any, expected_count: int) -> Tuple[bool, i
             branch = "unknown_child"
             _log_ladder_parse_branch(branch, expected_count, accepted, expected_count - accepted, None)
             return False, accepted, expected_count - accepted, child_oids, records, "AMBIGUOUS_LADDER_RESPONSE", None, branch
-        record: Dict[str, Any] = {"kind": kind}
+        record: Dict[str, Any] = {
+            "kind": kind,
+            "child_index": child_index,
+        }
         if oid is not None:
             oid_int = None
             try:
@@ -1488,7 +1438,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     alias = _normalize_account_alias(account)
     if not alias:
         return make_failure(
-            operation="ladder",
+            operation=str(request.get("operation") or "ladder"),
             exchange=name,
             account=account,
             code="MISSING_ACCOUNT",
@@ -1504,9 +1454,9 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     end_price_text = str(request.get("end_price") or "").strip()
 
     if not requested_symbol:
-        return make_failure(operation="ladder", exchange=name, account=account, code="MISSING_SYMBOL", message="Symbol is required.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="MISSING_SYMBOL", message="Symbol is required.")
     if requested_side not in {"buy", "sell"}:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_SIDE", message="Side must be buy or sell.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INVALID_SIDE", message="Side must be buy or sell.")
 
     try:
         order_count = int(str(requested_order_count_raw).strip())
@@ -1514,7 +1464,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         order_count = 0
     if order_count < _LADDER_MIN_VALID_CHILDREN:
         return make_failure(
-            operation="ladder",
+            operation=str(request.get("operation") or "ladder"),
             exchange=name,
             account=account,
             code="LADDER_TOO_FEW_VALID_CHILDREN",
@@ -1522,55 +1472,123 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         )
 
     if order_count <= 0:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_ORDER_COUNT", message="Order count must be positive.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INVALID_ORDER_COUNT", message="Order count must be positive.")
 
     total_volume = _decimal_from_request(request.get("total_volume"))
     start_price = _decimal_from_request(request.get("start_price"))
     end_price = _decimal_from_request(request.get("end_price"))
     if total_volume is None or total_volume <= 0:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_VOLUME", message="Total volume must be positive.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INVALID_VOLUME", message="Total volume must be positive.")
     if start_price is None or end_price is None:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_PRICE", message="Start and end price are required.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INVALID_PRICE", message="Start and end price are required.")
     if requested_side == "buy" and end_price >= start_price:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_LADDER_DIRECTION", message="BUY ladders require end price below start price.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INVALID_LADDER_DIRECTION", message="BUY ladders require end price below start price.")
     if requested_side == "sell" and end_price <= start_price:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_LADDER_DIRECTION", message="SELL ladders require end price above start price.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INVALID_LADDER_DIRECTION", message="SELL ladders require end price above start price.")
 
     try:
         candidates = _fetch_perp_market_candidates()
     except Exception as exc:  # noqa: BLE001
-        return make_failure(operation="ladder", exchange=name, account=account, code="INSTRUMENT_RESOLUTION_UNAVAILABLE", message=sanitize_error_message(str(exc)))
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="INSTRUMENT_RESOLUTION_UNAVAILABLE", message=sanitize_error_message(str(exc)))
 
     candidate, error_code = _resolve_instrument_candidate(requested_symbol, candidates)
     if candidate is None:
         message = "Multiple instruments match this symbol." if error_code == "INSTRUMENT_AMBIGUOUS" else "Instrument not found."
-        return make_failure(operation="ladder", exchange=name, account=account, code=error_code, message=message)
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code=error_code, message=message)
+
+
+    size_increment = _decimal_from_request(
+        candidate.get("size_increment")
+    )
+    if size_increment is None or not size_increment.is_finite() or size_increment <= 0:
+        return make_failure(
+            operation=str(request.get("operation") or "ladder"),
+            exchange=name,
+            account=account,
+            code="INVALID_SIZE_INCREMENT",
+            message="Instrument size increment unavailable.",
+        )
+    sz_decimals = _candidate_sz_decimals(candidate)
+
+    from ..ladder_math import (
+        prepare_futures_ladder_plan,
+        confirmed_futures_children,
+    )
+
+    operation = str(request.get("operation") or "ladder")
+
+    route_symbol = str(
+        candidate.get("route_symbol")
+        or candidate.get("public_symbol")
+        or requested_symbol
+    )
+
+    try:
+        wallet, _secret = _lookup_credentials(alias)
+
+        if wallet is None:
+            raise ValueError("ACCOUNT_NOT_CONFIGURED")
+
+        instrument = _hyperliquid_ladder_constraint_snapshot(
+            candidate, requested_symbol
+        )
+        instrument["trading_account"] = str(wallet)
+
+        routed = dict(request, exchange=name, account=account)
+
+        if operation == "plan_ladder":
+            plan = prepare_futures_ladder_plan(
+                routed, instrument
+            )
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError("CONFIRMED_LADDER_PLAN_REQUIRED")
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, instrument
+        )
+
+        for price, size in zip(prices, sizes):
+            if (
+                Decimal(str(float(price))) != price
+                or Decimal(str(float(size))) != size
+            ):
+                raise ValueError("NATIVE_ENCODING_NOT_EXACT")
+
+        order_requests = [
+            {
+                "coin": route_symbol,
+                "is_buy": requested_side == "buy",
+                "sz": size,
+                "limit_px": price,
+                "order_type": {"limit": {"tif": "Gtc"}},
+                "reduce_only": False,
+            }
+            for price, size in zip(prices, sizes)
+        ]
+
+        submitted_volume = sum(sizes, Decimal("0"))
+
+    except Exception as exc:
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code="INVALID_LADDER_PLAN",
+            message=sanitize_error_message(str(exc)),
+        )
 
     exchange_client, wallet, _secret = _build_exchange_client(account)
     if exchange_client is None or wallet is None:
-        return make_failure(operation="ladder", exchange=name, account=account, code="ACCOUNT_NOT_CONFIGURED", message="Account is not configured.")
-
-    size_increment = _decimal_from_request(candidate.get("size_increment")) or Decimal("0.00001")
-    sz_decimals = _candidate_sz_decimals(candidate)
-
-    try:
-        order_requests, submitted_volume = _build_ladder_order_requests(
-            symbol=str(candidate.get("route_symbol") or candidate.get("public_symbol") or requested_symbol),
-            side=requested_side,
-            distribution=distribution,
-            order_count=order_count,
-            total_volume=total_volume,
-            start_price=start_price,
-            end_price=end_price,
-            sz_decimals=sz_decimals,
-            size_increment=size_increment,
-        )
-    except ValueError as exc:
-        code = str(exc) or "INVALID_LADDER_REQUEST"
-        return make_failure(operation="ladder", exchange=name, account=account, code=code, message=sanitize_error_message(code.replace("_", " ").title()))
-
-    if not order_requests:
-        return make_failure(operation="ladder", exchange=name, account=account, code="INVALID_LADDER_REQUEST", message="Ladder request produced no child orders.")
+        return make_failure(operation=str(request.get("operation") or "ladder"), exchange=name, account=account, code="ACCOUNT_NOT_CONFIGURED", message="Account is not configured.")
 
     def _submitted_volume_for(requests: List[Dict[str, Any]]) -> str:
         total = sum((_decimal_from_request(request.get("sz")) or Decimal("0")) for request in requests)
@@ -1596,7 +1614,10 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         batches: List[Dict[str, Any]],
         requests: Optional[List[Dict[str, Any]]] = None,
     ) -> CanonicalLadderResult:
-        resolved_requests = requests if requests is not None else final_requests
+        resolved_requests = (
+            requests if requests is not None
+            else accepted_requests
+        )
         return CanonicalLadderResult(
             symbol=str(candidate.get("public_symbol") or requested_symbol),
             side=requested_side,
@@ -1633,6 +1654,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     submission_records: List[Dict[str, Any]] = []
     child_order_ids: List[int] = []
     accepted_total = 0
+    accepted_requests = []
     batch_count = 0
     for batch_index, start in enumerate(range(0, len(final_requests), CANCEL_BATCH_SIZE), start=1):
         chunk = [_client_ladder_request(request) for request in final_requests[start : start + CANCEL_BATCH_SIZE]]
@@ -1662,6 +1684,13 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
 
         ok, accepted_count, rejected_count, oids, records, error_code, exchange_reason, branch = _order_response_details(response, len(chunk))
+        for record in records:
+            index = record.get("child_index")
+            if type(index) is int and 0 <= index < len(chunk):
+                accepted_requests.append(
+                    final_requests[start + index]
+                )
+
         if not ok:
             confirmed = accepted_total + accepted_count
             if error_code == "AMBIGUOUS_LADDER_RESPONSE" and not exchange_reason:
@@ -4881,3 +4910,73 @@ def _execute_set_leverage(account, request):
         "LEVERAGE_VERIFICATION_PENDING",
         "Exchange acknowledged the change, but read-back is pending. Refresh leverage.",
     )
+
+
+def _hyperliquid_ladder_constraint_snapshot(
+    candidate, requested_symbol
+):
+    increment = _decimal_from_request(
+        candidate.get("size_increment")
+    )
+
+    if (
+        increment is None
+        or not increment.is_finite()
+        or increment <= 0
+    ):
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    sz_decimals = _candidate_sz_decimals(candidate)
+
+    return {
+        "symbol": str(
+            candidate.get("route_symbol")
+            or candidate.get("public_symbol")
+            or requested_symbol
+        ),
+        "price_increment": "0",
+        "size_increment": str(increment),
+        "minimum_size": str(increment),
+        "maximum_size": "0",
+        "minimum_notional": str(
+            _HYPERLIQUID_MINIMUM_ORDER_VALUE
+        ),
+        "max_significant_figures": 5,
+        "max_decimal_places":
+            _hyperliquid_max_price_decimals(sz_decimals),
+        "allow_integer_prices": True,
+        "allow_duplicate_prices": True,
+        "price_rounding": "nearest",
+        "single_order": "midpoint",
+        "minimum_orders": _LADDER_MIN_VALID_CHILDREN,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "").strip()
+    alias = _normalize_account_alias(account)
+
+    if not alias:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    wallet, _secret = _lookup_credentials(alias)
+
+    if wallet is None:
+        raise ValueError("ACCOUNT_NOT_CONFIGURED")
+
+    symbol = str(request.get("symbol") or "").strip()
+
+    candidate, error_code = _resolve_instrument_candidate(
+        symbol, _fetch_perp_market_candidates()
+    )
+
+    if candidate is None:
+        raise ValueError(error_code or "INSTRUMENT_NOT_FOUND")
+
+    snapshot = _hyperliquid_ladder_constraint_snapshot(
+        candidate, symbol
+    )
+
+    snapshot["trading_account"] = str(wallet)
+
+    return snapshot

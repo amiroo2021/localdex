@@ -1,3 +1,7 @@
+from confirmed_ladder_helper import (
+    install_mt5_test_planner,
+    mt5_test_execution_rejection,
+)
 import re
 import threading
 
@@ -701,7 +705,26 @@ def configure_mt5_http(server):
         "base_asset": "BTC",
     })
 
-    state.result.ladder.submitted_volume = "1"
+    state.result.ladder.submitted_volume = "100"
+
+    install_mt5_test_planner(
+        desk, state.resolution.instrument
+    )
+
+    original_execute = desk.execute.side_effect
+
+    def execute(request):
+        if request["operation"] == "ladder":
+            rejected = mt5_test_execution_rejection(
+                request, state.resolution.instrument
+            )
+
+            if rejected is not None:
+                return rejected
+
+        return original_execute(request)
+
+    desk.execute.side_effect = execute
 
 
 def test_mt5_complete_http_ladder(server):
@@ -720,7 +743,7 @@ def test_mt5_complete_http_ladder(server):
     )
 
     assert status == 200
-    assert "Estimated total lots" in body
+    assert "Allocated lots" in body
     assert writes(server) == []
 
     confirmation = hidden(body, "confirmation")
@@ -731,7 +754,7 @@ def test_mt5_complete_http_ladder(server):
 
     assert status == 200
     assert "Backend reports verified ladder submission" in body
-    assert "Submitted volume (lots)" in body
+    assert "Submitted volume (underlying units)" in body
 
     submitted = writes(server)
 
@@ -742,14 +765,14 @@ def test_mt5_complete_http_ladder(server):
     assert live["exchange"] == "mt5"
     assert live["dry_run"] is False
 
-    assert Decimal(live["total_volume"]) == Decimal("1")
+
+    assert Decimal(live["total_volume"]) == Decimal("100")
 
     assert Decimal(
-        live["total_volume_underlying"]
+        live["confirmed_plan"]["instrument"]["contract_size"]
     ) == Decimal("100")
 
-    assert Decimal(live["contract_size"]) == Decimal("100")
-    assert Decimal(live["size_increment"]) == Decimal("0.01")
+    server.test_desk.plan_ladder.assert_called_once()
 
     assert confirm(
         server, cookie, csrf, confirmation
@@ -784,10 +807,13 @@ def test_mt5_http_changed_contract(server):
     )
 
     assert status == 409
-    assert writes(server) == []
+    # The agent receives the confirmed request and
+    # rejects changed constraints before broker submission.
+    assert len(writes(server)) == 1
+    server.test_desk.plan_ladder.assert_called_once()
 
 
-def test_mt5_http_unrepresentable_volume(server):
+def test_mt5_http_rounded_volume_requires_confirmation(server):
     configure_mt5_http(server)
 
     cookie, csrf = login(server)
@@ -801,7 +827,11 @@ def test_mt5_http_unrepresentable_volume(server):
     )
 
     assert status == 200
-    assert "/futures/ladder-confirm" not in body
+    assert "/futures/ladder-confirm" in body
+    assert "Allocated volume" in body
+    assert "Unallocated volume" in body
+    assert "100.5" in body
+    assert "0.5" in body
     assert writes(server) == []
 
 

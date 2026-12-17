@@ -1,4 +1,5 @@
 from decimal import Decimal as D
+from confirmed_ladder_helper import central_test_children
 
 import pytest
 
@@ -12,6 +13,7 @@ INSTRUMENT = {
     "price_increment": "0.01",
     "size_increment": "0.01",
     "minimum_size": "0.01",
+    "maximum_size": "0",
     "minimum_notional": "2",
 }
 
@@ -28,18 +30,16 @@ def build(distribution, side, count, volume, low, high,
         (high, low) if side == "buy" else (low, high)
     )
 
-    return az._build_ladder_children(
-        native="sol_usdt",
-        side=side,
-        distribution=distribution,
-        order_count=count,
-        total_volume=D(volume),
-        start_price=D(start),
-        end_price=D(end),
-        instrument=(
-            INSTRUMENT if instrument is None else instrument
-        ),
+    prices, sizes, allocated = central_test_children(
+        "azverse", "sol_usdt", side, distribution,
+        count, volume, start, end,
+        INSTRUMENT if instrument is None else instrument,
     )
+
+    return [
+        {"price": price, "size": size}
+        for price, size in zip(prices, sizes)
+    ]
 
 
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
@@ -58,7 +58,7 @@ def test_azverse_ladder(distribution, side, count, low, high):
     )
 
     prices = [D(c["price"]) for c in children]
-    sizes = [D(c["origQty"]) for c in children]
+    sizes = [D(c["size"]) for c in children]
 
     assert len(children) == count
     assert sum(sizes) == volume
@@ -74,13 +74,6 @@ def test_azverse_ladder(distribution, side, count, low, high):
         assert size >= D("0.01")
         assert price * size >= D("2")
 
-        assert child["symbol"] == "sol_usdt"
-        assert child["orderType"] == "LIMIT"
-        assert child["timeInForce"] == "GTC"
-        assert child["orderSide"] == side.upper()
-        assert child["positionSide"] == (
-            "LONG" if side == "buy" else "SHORT"
-        )
 
     if distribution == "uniform":
         assert max(sizes) - min(sizes) <= D("0.01")
@@ -136,13 +129,13 @@ def test_minimum_notional_redistribution(distribution, side):
         distribution, side, 20, "5", "30", "50"
     )
 
-    sizes = [D(c["origQty"]) for c in children]
+    sizes = [D(c["size"]) for c in children]
 
     assert len(children) == 20
     assert D("4.995") <= sum(sizes) <= D("5")
 
     for child in children:
-        assert D(child["origQty"]) * D(child["price"]) >= D("2")
+        assert D(child["size"]) * D(child["price"]) >= D("2")
 
     if distribution == "half_gaussian":
         assert sizes == sorted(sizes)
@@ -175,7 +168,7 @@ def test_fractional_residual(distribution):
         distribution, "buy", 20, "100.007", "30", "50"
     )
 
-    sizes = [D(c["origQty"]) for c in children]
+    sizes = [D(c["size"]) for c in children]
 
     assert sum(sizes) == D("100.00")
     assert all(s % D("0.01") == 0 for s in sizes)

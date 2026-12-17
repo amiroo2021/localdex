@@ -4,6 +4,7 @@ from decimal import Decimal as D
 from unittest.mock import Mock
 
 import pytest
+from confirmed_ladder_helper import confirmed_request
 
 from plugins.trade.agents import x_bulk_agent as bulk
 
@@ -88,7 +89,7 @@ def test_batch_splitting(
     offline["orders"].return_value = [{}] * count
 
     result = bulk._ladder(
-        {}, "test", request(count, distribution)
+        {}, "test", confirmed_request(bulk, dict(request(count, distribution), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET))
     )
 
     calls = offline["submit"].call_args_list
@@ -213,7 +214,7 @@ def test_partial_batch_failure(offline):
 
     offline["orders"].return_value = [{}] * 50
 
-    result = bulk._ladder({}, "test", request(150))
+    result = bulk._ladder({}, "test", confirmed_request(bulk, dict(request(150), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
     assert offline["submit"].call_count == 2
     assert result.data["succeeded"] == 50
@@ -232,7 +233,7 @@ def test_partial_rate_limit(offline):
 
     offline["orders"].return_value = [{}] * 50
 
-    result = bulk._ladder({}, "test", request(150))
+    result = bulk._ladder({}, "test", confirmed_request(bulk, dict(request(150), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
     assert offline["submit"].call_count == 5
     assert result.data["succeeded"] == 50
@@ -251,7 +252,7 @@ def test_first_batch_rate_limit(offline):
         "HTTP 429"
     )
 
-    result = bulk._ladder({}, "test", request(100))
+    result = bulk._ladder({}, "test", confirmed_request(bulk, dict(request(100), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
     assert offline["submit"].call_count == 4
     assert result.data["succeeded"] == 0
@@ -274,7 +275,7 @@ def test_ambiguous_submission_stops(
         bulk, "_non_retry_safe_ladder_failure", handler
     )
 
-    bulk._ladder({}, "test", request(150))
+    bulk._ladder({}, "test", confirmed_request(bulk, dict(request(150), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
     assert offline["submit"].call_count == 2
     handler.assert_called_once()
@@ -293,7 +294,7 @@ def test_verification_failure_does_not_resubmit(offline):
         "verification unavailable"
     )
 
-    result = bulk._ladder({}, "test", request(100))
+    result = bulk._ladder({}, "test", confirmed_request(bulk, dict(request(100), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
     assert offline["submit"].call_count == 2
     assert result.data["succeeded"] == 100

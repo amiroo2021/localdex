@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+from pathlib import Path
 import os
 import sys
 from types import SimpleNamespace
@@ -32,7 +33,19 @@ def load_bot(root, content=None):
         target.chmod(0o600)
 
     sys.modules.pop("localdex_bot", None)
-    return importlib.import_module("localdex_bot")
+    source = (
+        Path(__file__).resolve().parent.parent
+        / "localdex_bot.py"
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "localdex_bot", source
+    )
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["localdex_bot"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture

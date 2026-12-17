@@ -1,6 +1,7 @@
 from decimal import Decimal as D
 
 import pytest
+from confirmed_ladder_helper import confirmed_request
 
 from hyperliquid.utils.signing import order_request_to_order_wire
 from plugins.trade.agents import x_hyperliquid_agent as hl
@@ -66,6 +67,12 @@ def setup_exchange(monkeypatch, reject_index=None):
     client = FakeExchange(reject_index)
 
     monkeypatch.setattr(
+        hl, "_lookup_credentials",
+        lambda account: ("test-wallet", None),
+    )
+
+
+    monkeypatch.setattr(
         hl, "_normalize_account_alias",
         lambda account: account,
     )
@@ -121,7 +128,7 @@ def test_complete_execution(
     client = setup_exchange(monkeypatch)
 
     result = hl._execute_ladder(
-        "TEST", ladder_request(distribution, side)
+        "TEST", confirmed_request(hl, dict(ladder_request(distribution, side), account='TEST'))
     )
 
     assert [len(b) for b in client.batches] == [
@@ -152,7 +159,7 @@ def test_partial_batch_stops_submission(monkeypatch):
     client = setup_exchange(monkeypatch, reject_index=25)
 
     result = hl._execute_ladder(
-        "TEST", ladder_request("half_gaussian")
+        "TEST", confirmed_request(hl, dict(ladder_request("half_gaussian"), account='TEST'))
     )
 
     assert len(client.batches) == 1

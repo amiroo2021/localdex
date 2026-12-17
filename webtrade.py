@@ -3212,6 +3212,154 @@ def ladder_metadata_decimal(info, *keys, default="0"):
     return Decimal(default)
 
 
+
+def uses_agent_ladder_planning(exchange):
+    from plugins.trade.tradedesk import (
+        uses_agent_ladder_planning as policy,
+    )
+    return policy(exchange)
+
+
+
+def prepare_agent_futures_ladder(desk, request, info, maximum):
+    """Adapt the authoritative agent plan to WebTrade's preview schema."""
+    from decimal import Decimal
+
+    response = desk.plan_ladder(request)
+
+    if not getattr(response, "success", False):
+        error = getattr(response, "error", None)
+        raise ValueError(
+            str(getattr(error, "message", "") or "Ladder planning failed.")
+        )
+
+    data = getattr(response, "data", None)
+    plan = data.get("plan") if isinstance(data, dict) else None
+
+    if not isinstance(plan, dict):
+        raise ValueError("Invalid agent ladder plan.")
+
+    count = int(request["order_count"])
+    volume = Decimal(request["total_volume"])
+
+    if (
+        plan.get("symbol") != request["symbol"]
+        or plan.get("side") != request["side"]
+        or plan.get("distribution") != request["distribution"]
+        or plan.get("order_count") != count
+        or Decimal(plan["requested_volume"]) != volume
+    ):
+        raise ValueError("Agent ladder plan does not match request.")
+
+    instrument = plan["instrument"]
+    raw_children = plan["children"]
+
+    is_mt5 = str(request["exchange"]).lower() == "mt5"
+
+    contract = (
+        Decimal(str(instrument["contract_size"]))
+        if is_mt5 else Decimal("1")
+    )
+
+    if not contract.is_finite() or contract <= 0:
+        raise ValueError("Invalid broker contract size.")
+
+    def native_quantity(value):
+        quantity = Decimal(str(value))
+        native = quantity / contract
+
+        if native * contract != quantity:
+            raise ValueError(
+                "Quantity cannot be represented in native lots."
+            )
+
+        return format(native, "f")
+
+    if not isinstance(raw_children, list) or len(raw_children) != count:
+        raise ValueError("Incomplete agent ladder plan.")
+
+    children = []
+
+    for child in raw_children:
+        price = Decimal(child["price"])
+        size = Decimal(child["size"])
+
+        if (
+            not price.is_finite()
+            or not size.is_finite()
+            or price <= 0
+            or size <= 0
+        ):
+            raise ValueError("Invalid agent ladder child.")
+
+        children.append({
+            "price": format(price, "f"),
+            "size": format(size, "f"),
+            "native_size": native_quantity(size),
+        })
+
+    allocated = sum(
+        (Decimal(child["size"]) for child in children),
+        Decimal("0"),
+    )
+
+    if (
+        allocated <= 0
+        or allocated > volume
+        or allocated != Decimal(plan["allocated_volume"])
+    ):
+        raise ValueError("Invalid agent allocated volume.")
+
+    preview = {
+        "children": children,
+        "allocated_volume": plan["allocated_volume"],
+        "unallocated_volume": plan["unallocated_volume"],
+        "estimated_notional": plan["estimated_notional"],
+        "vwap": format(Decimal(plan["vwap"]), ".8f"),
+        "minimum_price": plan["minimum_price"],
+        "maximum_price": plan["maximum_price"],
+        "maximum_orders": (
+            maximum
+            if type(maximum) is int and maximum > 0
+            else None
+        ),
+        "contract_size": format(contract, "f"),
+        "native_volume": native_quantity(
+            plan["allocated_volume"]
+        ),
+        "native_volume_step": native_quantity(
+            instrument["size_increment"]
+        ),
+        "native_volume_min": native_quantity(
+            instrument["minimum_size"]
+        ),
+        "native_volume_max": native_quantity(
+            instrument.get("maximum_size") or "0"
+        ),
+        "price_increment": instrument["price_increment"],
+        "minimum_notional": instrument["minimum_notional"],
+        "volume_unit": str(
+            info.get("base_asset")
+            or info.get("base_currency")
+            or info.get("base")
+            or info.get("currency_base")
+            or ""
+        ),
+        "is_mt5": is_mt5,
+        "_agent_ladder_plan": plan,
+    }
+
+    from plugins.trade.ladder_presentation import ladder_presentation
+
+    preview["ladder_presentation"] = ladder_presentation(
+        plan,
+        request,
+        instrument_info=info,
+    )
+
+    return request, preview
+
+
 def prepare_futures_ladder(desk, form):
     import re
     from decimal import Decimal
@@ -3269,6 +3417,27 @@ def prepare_futures_ladder(desk, form):
     maximum = desk.ladder_max_orders_per_instrument(
         selection["exchange"]
     )
+
+    if uses_agent_ladder_planning(selection["exchange"]):
+        request = {
+            "operation": "ladder",
+            "exchange": selection["exchange"],
+            "account": selection["account"],
+            "symbol": form["symbol"],
+            "side": side,
+            "distribution": distribution,
+            "order_count": str(count),
+            "total_volume": format(volume, "f"),
+            "start_price": format(start, "f"),
+            "end_price": format(end, "f"),
+        }
+
+        if selection["chain"]:
+            request["chain"] = selection["chain"]
+
+        return prepare_agent_futures_ladder(
+            desk, request, info, maximum
+        )
 
     is_mt5 = selection["exchange"].lower() == "mt5"
 
@@ -3543,19 +3712,38 @@ def ladder_confirmation_allowed(request, preview):
             step = Decimal(preview["native_volume_step"])
             requested = Decimal(request["total_volume"])
 
+            allocated = Decimal(
+                preview["allocated_volume"]
+                if uses_agent_ladder_planning(
+                    request.get("exchange")
+                )
+                else request["total_volume"]
+            )
+
             if (
                 not preview.get("is_mt5")
                 or not all(
                     n.is_finite()
-                    for n in (contract, native, step, requested)
+                    for n in (
+                        contract, native, step,
+                        requested, allocated,
+                    )
                 )
-                or min(contract, native, step, requested) <= 0
-                or native * contract != requested
+                or min(
+                    contract, native, step,
+                    requested, allocated,
+                ) <= 0
+                or allocated > requested
+                or native * contract != allocated
                 or native % step != 0
             ):
                 return False
 
         except (KeyError, ValueError, ArithmeticError):
+            return False
+
+    if uses_agent_ladder_planning(request.get("exchange")):
+        if not isinstance(preview.get("_agent_ladder_plan"), dict):
             return False
 
     maximum = preview.get("maximum_orders")
@@ -3578,12 +3766,23 @@ def ladder_confirmation_form(session, request, preview, confirmation):
     if not confirmation:
         return '<button disabled>Confirm Live Ladder</button>'
 
+    if uses_agent_ladder_planning(request.get("exchange")):
+        notice = (
+            '<p class="notice">Confirmation submits the exact '
+            'prepared limit orders if instrument constraints '
+            'remain unchanged. Orders may fill immediately.</p>'
+        )
+    else:
+        notice = (
+            '<p class="notice">Confirmation submits real limit orders. '
+            'The displayed child allocation is estimated; '
+            'the exchange agent determines final executable quantities '
+            'and prices. Orders may fill immediately.</p>'
+        )
+
     return (
-        '<p class="notice">Confirmation submits real limit orders. '
-        'The displayed child allocation is estimated; '
-        'the exchange agent determines final executable quantities '
-        'and prices. Orders may fill immediately.</p>'
-        '<form method="post" action="/futures/ladder-confirm">'
+        notice
+        + '<form method="post" action="/futures/ladder-confirm">'
         + order_hidden_fields({
             "csrf": session.csrf,
             "confirmation": confirmation,
@@ -3622,35 +3821,114 @@ def execute_confirmed_futures_ladder(desk, stored, on_progress=None):
     if not ladder_confirmation_allowed(stored, previous_preview):
         return "unavailable", None
 
-    # Re-resolve the instrument and recalculate the preview.
-    # No write is performed if the reviewed plan has changed.
-
-    try:
-        request, current_preview = prepare_futures_ladder(
-            desk, ladder_request_form(stored)
-        )
-
-        if request != {
+    if uses_agent_ladder_planning(stored.get("exchange")):
+        # The exchange agent checks the current instrument snapshot.
+        # Do not recalculate an already confirmed authoritative plan.
+        request = {
             k: v for k, v in stored.items()
             if k != "_web_ladder_preview"
-        }:
-            return "changed", None
+        }
+        current_preview = previous_preview
 
-        if current_preview != previous_preview:
-            return "changed", None
+        confirmed = previous_preview.get("_agent_ladder_plan")
 
-        if not ladder_confirmation_allowed(request, current_preview):
+        if not isinstance(confirmed, dict):
             return "unavailable", None
 
-    except Exception:
-        return "unavailable", None
+        from plugins.trade.ladder_math import confirmed_futures_children
+
+        try:
+            prices, sizes = confirmed_futures_children(
+                confirmed, request, confirmed["instrument"]
+            )
+
+            # Ensure the displayed children are the confirmed children.
+            from decimal import Decimal
+
+            displayed = previous_preview["children"]
+
+            if len(displayed) != len(prices):
+                return "changed", None
+
+            is_mt5 = (
+                str(request["exchange"]).lower() == "mt5"
+            )
+
+            contract = (
+                Decimal(confirmed["instrument"]["contract_size"])
+                if is_mt5 else Decimal("1")
+            )
+
+            if not contract.is_finite() or contract <= 0:
+                return "changed", None
+
+            if is_mt5:
+                instrument = confirmed["instrument"]
+
+                if (
+                    Decimal(previous_preview["contract_size"])
+                    != contract
+                    or Decimal(previous_preview["native_volume"])
+                    * contract
+                    != Decimal(confirmed["allocated_volume"])
+                    or Decimal(previous_preview["native_volume_step"])
+                    * contract
+                    != Decimal(instrument["size_increment"])
+                ):
+                    return "changed", None
+
+            for child, price, size in zip(displayed, prices, sizes):
+                if (
+                    Decimal(child["price"]) != price
+                    or Decimal(child["size"]) != size
+                    or Decimal(child["native_size"]) * contract != size
+                ):
+                    return "changed", None
+
+        except Exception:
+            return "changed", None
+
+    else:
+        # Preserve existing behavior for unmigrated exchanges.
+        try:
+            request, current_preview = prepare_futures_ladder(
+                desk, ladder_request_form(stored)
+            )
+
+            if request != {
+                k: v for k, v in stored.items()
+                if k != "_web_ladder_preview"
+            }:
+                return "changed", None
+
+            if current_preview != previous_preview:
+                return "changed", None
+
+            if not ladder_confirmation_allowed(
+                request, current_preview
+            ):
+                return "unavailable", None
+
+        except Exception:
+            return "unavailable", None
 
     # Use exactly the existing Telegram ladder request contract.
-    # No preview data or browser-only fields reach the agent.
+    # Only the authoritative confirmed plan reaches migrated agents.
 
     live = dict(request)
 
-    if live["exchange"].lower() == "mt5":
+    if uses_agent_ladder_planning(live["exchange"]):
+        confirmed = previous_preview.get("_agent_ladder_plan")
+
+        if not isinstance(confirmed, dict):
+            return "unavailable", None
+
+        live["confirmed_plan"] = confirmed
+
+    if (
+        live["exchange"].lower() == "mt5"
+        and not uses_agent_ladder_planning(live["exchange"])
+    ):
         live["total_volume_underlying"] = request["total_volume"]
         live["total_volume"] = current_preview["native_volume"]
         live["size_increment"] = current_preview["native_volume_step"]
@@ -3678,6 +3956,17 @@ def execute_confirmed_futures_ladder(desk, stored, on_progress=None):
     result = getattr(response, "ladder", None)
 
     if result is None:
+        error = getattr(response, "error", None)
+
+        if (
+            uses_agent_ladder_planning(live["exchange"])
+            and getattr(response, "success", None) is False
+            and str(getattr(error, "message", "")).startswith(
+                "CONFIRMED_LADDER_PLAN_CHANGED:"
+            )
+        ):
+            return "changed", response
+
         return "uncertain", response
 
     status = str(getattr(result, "status", "")).lower()
@@ -3756,7 +4045,7 @@ def futures_ladder_result_page(session, request, outcome, response):
             ("Uncertain orders", "uncertain_child_count"),
             ("Not attempted", "not_attempted_child_count"),
             (
-                "Submitted volume (lots)"
+                "Submitted volume (underlying units)"
                 if request.get("exchange", "").lower() == "mt5"
                 else "Submitted volume",
                 "submitted_volume",
@@ -3858,6 +4147,89 @@ def futures_ladder_review(session, request, preview, confirmation=None):
         "account": request["account"],
         "chain": request.get("chain", ""),
     }
+
+    summary = preview.get("ladder_presentation")
+
+    if (
+        uses_agent_ladder_planning(request.get("exchange"))
+        and isinstance(summary, dict)
+    ):
+        rows = []
+
+        for row in summary["rows"]:
+            if row.get("gap"):
+                rows.append(
+                    '<tr><td colspan="3">…</td></tr>'
+                )
+            else:
+                rows.append(
+                    '<tr><td>' + esc(str(row["order"])) + '</td>'
+                    '<td>' + esc(row["price"]) + '</td>'
+                    '<td>' + esc(row["size"]) + '</td></tr>'
+                )
+
+        fields = [
+            (
+                "Exchange/Account",
+                summary["exchange"] + " / " + summary["account"],
+            ),
+            ("Price range", summary["price_range"]),
+        ]
+
+        fields.extend(summary["fields"])
+
+        if preview.get("is_mt5"):
+            fields.extend([
+                ("Contract size", preview["contract_size"]),
+                ("Allocated lots", preview["native_volume"]),
+                ("Broker lot increment", preview["native_volume_step"]),
+                ("Minimum lots per order", preview["native_volume_min"]),
+                ("Maximum lots per order", preview["native_volume_max"]),
+            ])
+
+        warning = ""
+        maximum = preview.get("maximum_orders")
+
+        if maximum and int(request["order_count"]) > maximum:
+            warning = (
+                '<p class="error">Requested order count exceeds '
+                'the advertised per-instrument order cap.</p>'
+            )
+
+        return page(
+            '<section class="panel">'
+            + header(session)
+            + '<h2>Confirm Ladder</h2>'
+            + '<h3>'
+            + esc(
+                summary["direction"] + " "
+                + summary["symbol"] + " "
+                + summary["distribution"]
+            )
+            + '</h3>'
+            + read_fields(fields)
+            + warning
+            + ladder_preview_chart(request, preview)
+            + '<h3>Order preview</h3>'
+            + '<table><thead><tr><th>Order</th>'
+            '<th>Price</th><th>Size</th>'
+            '</tr></thead><tbody>'
+            + "".join(rows)
+            + '</tbody></table>'
+            + '<p class="notice">'
+            '✓ Centralized ladder validated. '
+            'The exact confirmed orders will be submitted '
+            'if instrument constraints remain unchanged. '
+            'No orders have been submitted.</p>'
+            + ladder_confirmation_form(
+                session, request, preview, confirmation
+            )
+            + discovery_link(
+                "/futures", "Edit ladder",
+                **selection, operation="ladder"
+            )
+            + '</section>'
+        )
 
     fields = [
         ("Exchange", request["exchange"]),
@@ -5718,6 +6090,108 @@ def spot_ladder_display_result(
     return SpotLadderDisplayResult(result, counts)
 
 
+def revalidate_confirmed_hyperliquid_spot_ladder(
+    desk, original, preview
+):
+    """Check current execution conditions without rebuilding orders."""
+    from copy import deepcopy
+    from decimal import Decimal
+
+    selection = spot_order_selection(original)
+    exchange = selection["exchange"]
+
+    if not spot_ladder_supported(desk, exchange):
+        raise ValueError("Spot ladder unavailable")
+
+    symbol = str(original["symbol"]).strip().upper()
+
+    info = resolve_spot_instrument(
+        desk, selection, symbol
+    )
+
+    if (
+        info.get("candidates")
+        or str(info["symbol"]).upper() != symbol
+        or info.get("isSpotTradingAllowed") is False
+        or info.get("api_eligible") is False
+    ):
+        raise ValueError("Spot instrument unavailable")
+
+    # Preserve the existing conservative metadata comparison.
+    # A changed instrument requires a new user confirmation.
+    if info != preview["instrument"]:
+        return None
+
+    side = original["side"]
+
+    if side not in {"BUY", "SELL"}:
+        raise ValueError("Invalid confirmed side")
+
+    children = preview["children"]
+
+    if (
+        not isinstance(children, list)
+        or len(children) != int(original["order_count"])
+    ):
+        raise ValueError("Invalid confirmed child count")
+
+    asset = str(
+        info["quote"] if side == "BUY" else info["base"]
+    ).upper()
+
+    if asset != preview["required_asset"]:
+        return None
+
+    required = spot_order_decimal(preview["required"])
+
+    if required > spot_order_decimal(
+        original["total_amount"]
+    ):
+        raise ValueError("Confirmed amount exceeds budget")
+
+    balance_request = {
+        "operation": "balance",
+        "exchange": exchange,
+        "account": selection["account"],
+    }
+
+    if selection["chain"]:
+        balance_request["chain"] = selection["chain"]
+
+    balance = spot_checked_read(desk, balance_request)
+    balance_data = getattr(balance, "data", None)
+
+    if not isinstance(balance_data, dict):
+        raise ValueError("Missing balance")
+
+    assets = balance_data.get("assets")
+
+    if not isinstance(assets, list):
+        raise ValueError("Missing assets")
+
+    matches = [
+        row for row in assets
+        if isinstance(row, dict)
+        and str(row.get("asset") or "").upper() == asset
+    ]
+
+    if len(matches) != 1:
+        raise ValueError("Required asset unavailable")
+
+    available = spot_order_decimal(
+        matches[0].get("free"), allow_zero=True
+    )
+
+    if available < required:
+        raise ValueError("Insufficient available balance")
+
+    confirmed = deepcopy(preview)
+
+    confirmed["available"] = spot_order_text(available)
+
+    return confirmed
+
+
 def execute_confirmed_spot_ladder(desk, stored, on_progress=None):
     import uuid
 
@@ -5731,27 +6205,41 @@ def execute_confirmed_spot_ladder(desk, stored, on_progress=None):
         return "unavailable", None, None
 
     try:
-        current, fresh = prepare_spot_ladder(
-            desk, original
-        )
+        if str(original.get("exchange") or "").lower() in {
+            "hyperliquid", "hyperliquid_spot"
+        }:
+            current = original
 
-        if current != original:
-            return "changed", None, None
+            fresh = revalidate_confirmed_hyperliquid_spot_ladder(
+                desk, original, preview
+            )
 
-        old_plan = {
-            key: value
-            for key, value in preview.items()
-            if key != "available"
-        }
+            if fresh is None:
+                return "changed", None, None
 
-        new_plan = {
-            key: value
-            for key, value in fresh.items()
-            if key != "available"
-        }
+        else:
+            # Preserve the existing MEXC and legacy paths.
+            current, fresh = prepare_spot_ladder(
+                desk, original
+            )
 
-        if old_plan != new_plan:
-            return "changed", None, None
+            if current != original:
+                return "changed", None, None
+
+            old_plan = {
+                key: value
+                for key, value in preview.items()
+                if key != "available"
+            }
+
+            new_plan = {
+                key: value
+                for key, value in fresh.items()
+                if key != "available"
+            }
+
+            if old_plan != new_plan:
+                return "changed", None, None
 
         execution_id = spot_ladder_execution_id(current["exchange"])
 
@@ -6043,6 +6531,43 @@ def spot_ladder_review(session, request, preview, confirmation=None):
         )
     ]
 
+    sample_rows = []
+
+    if str(request.get("exchange") or "").lower() in {
+        "hyperliquid", "hyperliquid_spot"
+    }:
+        from plugins.trade.ladder_presentation import (
+            spot_ladder_presentation,
+        )
+
+        summary = spot_ladder_presentation(
+            preview,
+            request,
+            instrument_info=preview["instrument"],
+        )
+
+        fields = [
+            (
+                "Exchange/Account",
+                summary["exchange"] + " / " + summary["account"],
+            ),
+            (
+                "Ladder",
+                summary["direction"] + " "
+                + summary["symbol"] + " "
+                + summary["distribution"],
+            ),
+            ("Price range", summary["price_range"]),
+            *summary["fields"],
+        ]
+
+        sample_rows = [
+            ("…", "…", "…")
+            if row.get("gap")
+            else (row["order"], row["price"], row["size"])
+            for row in summary["rows"]
+        ]
+
     return page(
         '<section class="panel">'
         + header(session)
@@ -6054,13 +6579,28 @@ def spot_ladder_review(session, request, preview, confirmation=None):
         )
         + '</dl>'
         + spot_ladder_chart(request, preview)
+        + (
+            spot_table(
+                ("Order", "Limit price", "Quantity"),
+                sample_rows,
+            )
+            if sample_rows else ""
+        )
         + '<details><summary>View individual orders</summary>'
         + spot_table(
             ("Order", "Limit price", "Quantity"), rows
         )
         + '</details>'
-        '<p class="notice">Estimated plan. Fees excluded. '
-        'Confirmation submits real LIMIT orders.</p>'
+        + (
+            '<p class="notice">Exact prepared ladder. Fees excluded. '
+            'Confirmation submits real LIMIT orders if fresh '
+            'instrument and balance checks pass.</p>'
+            if str(request.get("exchange") or "").lower()
+            in {"hyperliquid", "hyperliquid_spot"}
+            else
+            '<p class="notice">Estimated plan. Fees excluded. '
+            'Confirmation submits real LIMIT orders.</p>'
+        )
         + spot_ladder_confirmation_form(session, confirmation)
         + discovery_link(
             "/spot", "Edit ladder",

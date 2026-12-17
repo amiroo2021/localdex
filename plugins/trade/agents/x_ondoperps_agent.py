@@ -2459,19 +2459,29 @@ def _build_ondo_ladder_children(
 
     max_qty = constraint("max_qty", "0")
 
-    prices = _build_ladder_prices(
-        start, end, count, tick
+    from ..ladder_math import compute_futures_ladder
+
+    plan = compute_futures_ladder(
+        side=side,
+        distribution=distribution,
+        start_price=start,
+        end_price=end,
+        order_count=count,
+        total_volume=total_volume,
+        instrument={
+            "price_increment": tick,
+            "size_increment": lot,
+            "minimum_size": min_qty,
+            "minimum_notional": min_notional,
+            "maximum_size": max_qty,
+            "price_rounding": 'nearest',
+            "single_order": 'midpoint',
+            "allow_duplicate_prices": True,
+        },
     )
 
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=lot,
-        distribution=distribution,
-        min_qty=min_qty,
-        max_qty=max_qty,
-        min_notional=min_notional,
-    )
+    prices = [child.price for child in plan.children]
+    sizes = [child.size for child in plan.children]
 
     if len(prices) != count or len(sizes) != count:
         raise ValueError("INVALID_LADDER_CHILD_COUNT")
@@ -2508,6 +2518,71 @@ def _build_ondo_ladder_children(
         })
 
     return children
+
+
+def _ondo_ladder_constraint_snapshot(metadata):
+    def constraint(key, default=None):
+        raw = metadata.get(key)
+
+        if raw is None:
+            raw = default
+
+        if raw is None:
+            raise ValueError("MISSING_" + key.upper())
+
+        value = Decimal(str(raw))
+
+        if not value.is_finite() or value < 0:
+            raise ValueError("INVALID_" + key.upper())
+
+        return value
+
+    tick = constraint("quote_increment")
+    lot = constraint("base_increment")
+
+    if tick <= 0 or lot <= 0:
+        raise ValueError("INVALID_MARKET_INCREMENT")
+
+    return {
+        "symbol": str(metadata["market"]),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(max(
+            lot,
+            constraint("minimum_size", "0"),
+            constraint("min_qty", "0"),
+        )),
+        "minimum_notional": str(max(
+            constraint("minimum_notional", "0"),
+            constraint("min_notional", "0"),
+        )),
+        "maximum_size": str(
+            constraint("max_qty", "0")
+        ),
+        "minimum_orders": 2,
+        "maximum_orders": _LADDER_ABSOLUTE_MAX_ORDERS,
+        "price_rounding": "nearest",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "")
+    credentials = _lookup_credentials(account)
+
+    if not credentials:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    metadata, error = _resolve_market_metadata(
+        credentials,
+        str(request.get("symbol") or ""),
+    )
+
+    if error is not None or not metadata:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    return _ondo_ladder_constraint_snapshot(metadata)
 
 
 def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
@@ -2583,15 +2658,40 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
 
 
     try:
-        child_orders = _build_ondo_ladder_children(
-            start=start_price,
-            end=end_price,
-            count=order_count,
-            total_volume=total_volume,
-            side=requested_side,
-            distribution=distribution,
-            metadata=metadata,
+        from ..ladder_math import confirmed_futures_children
+
+        instrument = _ondo_ladder_constraint_snapshot(metadata)
+
+        routed = dict(request)
+        routed.setdefault("exchange", name)
+        routed.setdefault("account", account)
+
+        prices, sizes = confirmed_futures_children(
+            request.get("confirmed_plan"),
+            routed,
+            instrument,
         )
+
+        child_orders = []
+
+        for price, size in zip(prices, sizes):
+            price_text = _decimal_text(price)
+            size_text = _decimal_text(size)
+
+            if (
+                Decimal(price_text) != price
+                or Decimal(size_text) != size
+            ):
+                raise ValueError("ONDO_WIRE_PRECISION_MISMATCH")
+
+            child_orders.append({
+                "market": metadata["market"],
+                "side": requested_side,
+                "type": "limit",
+                "price": price_text,
+                "size": size_text,
+                "timeInForce": "GTC",
+            })
 
     except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
         code = str(exc) or "INVALID_LADDER_REQUEST"
@@ -2652,6 +2752,8 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     # on the canonical model — see the comment on ``_safe_int_id``.
     batches: List[Dict[str, Any]] = []
     accepted = 0
+    accepted_volume = Decimal("0")
+    volume_uncertain = False
     child_order_ids: List[int] = []
     raw_child_order_ids: List[str] = []
     failed_orders: List[Dict[str, Any]] = []
@@ -2673,6 +2775,18 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             break
         added = response.get("addedOrders") if isinstance(response, dict) else None
         failed = response.get("failedOrders") if isinstance(response, dict) else None
+        if (
+            isinstance(added, list)
+            and len(added) == len(chunk)
+            and not failed
+        ):
+            accepted_volume += sum(
+                (Decimal(order["size"]) for order in chunk),
+                Decimal("0"),
+            )
+        elif added:
+            volume_uncertain = True
+
         if isinstance(added, list):
             for entry in added:
                 raw_id = str(entry.get("orderId") or "").strip() if isinstance(entry, dict) else ""
@@ -2705,7 +2819,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         batches.append({"submitted": len(chunk), "accepted": len(added) if isinstance(added, list) else 0, "ok": True})
 
     verified = False
-    if raw_child_order_ids:
+    if (
+        accepted == order_count
+        and len(set(raw_child_order_ids)) == order_count
+        and not failed_orders
+        and not volume_uncertain
+    ):
         target_set = set(raw_child_order_ids)
         fetch = lambda: _fetch_orders_for_verification(credentials)
         verified = _verify_snapshot_with_backoff(
@@ -2721,7 +2840,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         requested_order_count=order_count,
         submitted_order_count=accepted,
         requested_volume=_decimal_text(total_volume),
-        submitted_volume=_decimal_text(kept_volume),
+        submitted_volume=_decimal_text(accepted_volume),
+        exchange_reason=(
+            "Reported volume is a known lower bound; "
+            "partial batch quantities are unavailable."
+            if volume_uncertain else None
+        ),
         batch_count=len(batches),
         verified=verified,
         partial=(accepted > 0 and accepted < order_count) or bool(failed_orders),

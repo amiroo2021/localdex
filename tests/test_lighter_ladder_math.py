@@ -9,6 +9,74 @@ from plugins.trade.ladder_math import (
 )
 
 
+
+def _central_lighter_children(
+    *,
+    side,
+    distribution,
+    order_count,
+    total_volume,
+    start_price,
+    end_price,
+    size_decimals,
+    price_decimals,
+    min_base_amount,
+    min_quote_amount=None,
+):
+    from decimal import Decimal
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    market = {
+        "market_id": 1,
+        "size_decimals": size_decimals,
+        "price_decimals": price_decimals,
+        "min_base_amount": min_base_amount,
+        "min_quote_amount": min_quote_amount,
+    }
+
+    credentials = {
+        "base_url": "https://offline.invalid",
+        "account_index": 1,
+    }
+
+    snapshot = L._lighter_ladder_constraint_snapshot(
+        market, credentials, "SOL"
+    )
+
+    request = {
+        "exchange": "lighter",
+        "account": "offline-test",
+        "symbol": "SOL",
+        "side": side,
+        "distribution": distribution,
+        "order_count": order_count,
+        "total_volume": total_volume,
+        "start_price": start_price,
+        "end_price": end_price,
+    }
+
+    plan = prepare_futures_ladder_plan(
+        request, snapshot
+    )
+
+    children = [
+        {
+            "price": Decimal(child["price"]),
+            "size": Decimal(child["size"]),
+        }
+        for child in plan["children"]
+    ]
+
+    submitted_volume = sum(
+        (child["size"] for child in children),
+        Decimal("0"),
+    )
+
+    return children, submitted_volume, 0
+
+
 def plan(**overrides):
     args = dict(
         side="buy",
@@ -22,7 +90,7 @@ def plan(**overrides):
         min_base_amount=D("0.001"),
     )
     args.update(overrides)
-    return L._build_lighter_ladder_children(**args)
+    return _central_lighter_children(**args)
 
 
 @pytest.mark.parametrize(

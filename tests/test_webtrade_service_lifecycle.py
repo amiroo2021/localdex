@@ -32,6 +32,23 @@ def make_installation(tmp_path, name, port):
     for filename in ("webtrade.py", "paths.py", "webtrade_tls.py"):
         shutil.copy2(ROOT / filename, root / filename)
 
+    shutil.copytree(
+        ROOT / 'plugins',
+        root / 'plugins',
+        ignore=lambda directory, names: [
+            name for name in names
+            if not (
+                (Path(directory) / name).is_dir()
+                and name not in {
+                    '__pycache__', '.git', '.venv',
+                    'cache', 'caches', 'data',
+                    'outputs', 'jobs', 'logs',
+                }
+                or name.endswith('.py')
+            )
+        ],
+    )
+
     scripts = root / "scripts"
     scripts.mkdir()
 

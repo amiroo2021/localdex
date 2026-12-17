@@ -1791,7 +1791,7 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             return _positions_orders(account)
         if operation == "new_order":
             return _new_order(request)
-        if operation == "ladder":
+        if operation in {"ladder", "plan_ladder"}:
             return _execute_ladder(request)
         if operation == "cancel_order_group":
             return _cancel_order_group(request)
@@ -4267,61 +4267,6 @@ _APEX_LADDER_BATCH_SIZE = 10
 _APEX_LADDER_MIN_NOTIONAL_USD = Decimal("10")
 
 
-def _apex_build_ladder_children(
-    *,
-    symbol: str,
-    side: str,
-    distribution: str,
-    order_count: int,
-    total_volume: Decimal,
-    start_price: Decimal,
-    end_price: Decimal,
-    size_increment: Decimal,
-    price_increment: Decimal,
-    min_order_size: Decimal,
-    max_order_size: Decimal = Decimal("0"),
-    min_notional: Decimal = _APEX_LADDER_MIN_NOTIONAL_USD,
-) -> Tuple[List[Dict[str, Any]], Decimal, int, int]:
-    """Plan with shared mathematics and format ApeX child orders."""
-    from ..ladder_math import (
-        build_ladder_prices,
-        allocate_constrained_ladder_sizes,
-    )
-
-    prices = build_ladder_prices(
-        start_price=start_price,
-        end_price=end_price,
-        order_count=order_count,
-        price_increment=price_increment,
-        allow_duplicate_prices=True,
-        rounding="nearest",
-        single_order="midpoint",
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=size_increment,
-        distribution=distribution,
-        min_qty=min_order_size,
-        max_qty=max_order_size,
-        min_notional=min_notional,
-    )
-
-    children = [
-        {
-            "symbol": symbol,
-            "side": side,
-            "size": _format_apex_decimal(size),
-            "price": _format_apex_decimal(price),
-            "client_id": (
-                f"apex-ladder-{uuid.uuid4().hex[:10]}-{index:02d}"
-            ),
-        }
-        for index, (price, size) in enumerate(zip(prices, sizes))
-    ]
-
-    return children, sum(sizes, Decimal("0")), 0, len(children)
 
 
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
@@ -4340,9 +4285,11 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     """
     from plugins.trade.ladder_progress import emit_progress
     account = str(request.get("account") or "").strip()
+    operation = str(request.get("operation") or "ladder")
+    planning = operation == "plan_ladder"
     credentials, error = _resolve_credentials(account)
     if error:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code=error["code"], message=error["message"])
     assert credentials is not None
 
@@ -4358,30 +4305,30 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     end_price = _safe_decimal(request.get("end_price"))
 
     if not requested_symbol:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="MISSING_SYMBOL", message="Symbol is required.")
     if requested_side not in {"buy", "sell"}:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_SIDE", message="Side must be buy or sell.")
     if distribution not in {"uniform", "half_gaussian", "gaussian"}:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_DISTRIBUTION",
                             message="Distribution must be uniform, half_gaussian or gaussian.")
     if order_count <= 0:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_ORDER_COUNT", message="Order count must be positive.")
     if total_volume <= 0:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_VOLUME", message="Total volume must be positive.")
     if start_price <= 0 or end_price <= 0:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_PRICE", message="Start and end price must be positive.")
     if requested_side == "buy" and end_price >= start_price:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_LADDER_DIRECTION",
                             message="BUY ladders require end price below start price.")
     if requested_side == "sell" and end_price <= start_price:
-        return make_failure(operation="ladder", exchange=name, account=account,
+        return make_failure(operation=operation, exchange=name, account=account,
                             code="INVALID_LADDER_DIRECTION",
                             message="SELL ladders require end price above start price.")
 
@@ -4394,8 +4341,8 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         all_contracts = _apex_fetch_supported_markets(client)
         meta = _apex_resolve_symbol(requested_symbol, all_contracts)
         if meta is None:
-            return make_failure(operation="ladder", exchange=name,
-                                account=credentials["account"],
+            return make_failure(operation=operation, exchange=name,
+                                account=account if planning else credentials["account"],
                                 code="INSTRUMENT_NOT_FOUND",
                                 message=f"Apex symbol '{requested_symbol}' is not available.")
         symbol = meta["symbol"]
@@ -4419,15 +4366,85 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         )
 
         if tick_size <= 0:
-            return make_failure(operation="ladder", exchange=name,
-                                account=credentials["account"],
+            return make_failure(operation=operation, exchange=name,
+                                account=account if planning else credentials["account"],
                                 code="INSTRUMENT_NOT_FOUND",
                                 message=f"Apex market '{requested_symbol}' has no tickSize; cannot ladder.")
         if step_size <= 0:
-            return make_failure(operation="ladder", exchange=name,
-                                account=credentials["account"],
+            return make_failure(operation=operation, exchange=name,
+                                account=account if planning else credentials["account"],
                                 code="INSTRUMENT_NOT_FOUND",
                                 message=f"Apex market '{requested_symbol}' has no stepSize; cannot ladder.")
+    except Exception as exc:  # noqa: BLE001
+        return make_failure(operation=operation, exchange=name,
+                            account=account if planning else credentials["account"],
+                            code="APEX_ERROR", message=sanitize_error_message(str(exc)))
+
+    from ..ladder_math import (
+        prepare_futures_ladder_plan,
+        confirmed_futures_children,
+    )
+
+    try:
+        instrument = _apex_ladder_constraint_snapshot(meta, credentials)
+
+        routed = dict(request, exchange=name, account=account)
+
+        if planning:
+            plan = prepare_futures_ladder_plan(
+                routed, instrument
+            )
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError("CONFIRMED_LADDER_PLAN_REQUIRED")
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, instrument
+        )
+
+        children = [
+            {
+                "symbol": symbol,
+                "side": requested_side,
+                "size": _format_apex_decimal(size),
+                "price": _format_apex_decimal(price),
+                "client_id": (
+                    f"apex-ladder-{uuid.uuid4().hex[:10]}-{index:02d}"
+                ),
+            }
+            for index, (price, size)
+            in enumerate(zip(prices, sizes))
+        ]
+
+        for child, price, size in zip(children, prices, sizes):
+            if (
+                Decimal(child["price"]) != price
+                or Decimal(child["size"]) != size
+            ):
+                raise ValueError("NATIVE_ENCODING_NOT_EXACT")
+
+        kept_volume = sum(sizes, Decimal("0"))
+        kept_count = len(children)
+        omitted_below_minimum = 0
+
+    except Exception as exc:
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code="INVALID_LADDER_PLAN",
+            message=sanitize_error_message(str(exc)),
+        )
+
+    try:
         # TradFi/stock (XAU, CL, …) must sign under the RWA/stock account.
         # Crypto perps stay on primary. apexomni create_batch_orders_v3 also
         # omits stockContract lookup — stock ladders must use create_order_v3.
@@ -4435,63 +4452,22 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             account_type = _apex_prepare_trading_context(client, symbol=str(symbol))
         except Exception as exc:  # noqa: BLE001
             return make_failure(
-                operation="ladder",
+                operation=operation,
                 exchange=name,
-                account=credentials["account"],
+                account=account if planning else credentials["account"],
                 code="APEX_ACCOUNT_TYPE_ERROR",
                 message=sanitize_error_message(str(exc)),
             )
         is_stock_ladder = bool(_apex_is_stock_symbol(client, str(symbol))) or (
             str(account_type).lower() not in {"", "primary"}
         )
-    except Exception as exc:  # noqa: BLE001
-        return make_failure(operation="ladder", exchange=name,
-                            account=credentials["account"],
-                            code="APEX_ERROR", message=sanitize_error_message(str(exc)))
-
-    try:
-        children, kept_volume, omitted_below_minimum, kept_count = (
-            _apex_build_ladder_children(
-                symbol=symbol,
-                side=requested_side,
-                distribution=distribution,
-                order_count=order_count,
-                total_volume=total_volume,
-                start_price=start_price,
-                end_price=end_price,
-                size_increment=step_size,
-                price_increment=tick_size,
-                min_order_size=min_order_size,
-                max_order_size=max_order_size,
-                min_notional=min_notional,
-            )
-        )
-    except (ValueError, ArithmeticError) as exc:
+    except Exception as exc:
         return make_failure(
-            operation="ladder",
+            operation=operation,
             exchange=name,
-            account=credentials["account"],
-            code="LADDER_PLAN_INVALID",
+            account=account,
+            code="APEX_ACCOUNT_TYPE_ERROR",
             message=sanitize_error_message(str(exc)),
-        )
-
-    if kept_count < 2:
-        ladder = CanonicalLadderResult(
-            symbol=symbol, side=requested_side, distribution=distribution,
-            requested_order_count=order_count, submitted_order_count=0,
-            requested_volume=_format_decimal(total_volume),
-            submitted_volume="0",
-            batch_count=0, verified=False, partial=False, status="failed",
-            accepted_child_count=0,
-            omitted_order_count=order_count - kept_count,
-            omitted_below_minimum=omitted_below_minimum,
-            child_order_ids=[], batches=[],
-        )
-        return make_failure(
-            operation="ladder", exchange=name, account=credentials["account"],
-            code="LADDER_TOO_FEW_VALID_CHILDREN",
-            message="A ladder requires at least two valid children.",
-            ladder=ladder,
         )
 
     # Submit children.
@@ -5560,3 +5536,74 @@ def _first_decimal_field(mapping: Mapping[str, Any], *candidates: str) -> Decima
             continue
         return dec
     return Decimal("0")
+
+
+def _apex_ladder_constraint_snapshot(meta, credentials):
+    tick = _safe_decimal(meta.get("tickSize"))
+    step = _safe_decimal(
+        meta.get("stepSize") or meta.get("lotSize")
+    )
+    minimum_size = _safe_decimal(
+        meta.get("minOrderSize") or "0"
+    )
+    maximum_size = _safe_decimal(
+        meta.get("maxOrderSize") or "0"
+    )
+
+    raw_minimum = meta.get("minOrderNotional")
+
+    if raw_minimum in (None, ""):
+        raw_minimum = meta.get("minNotional")
+
+    minimum_notional = (
+        _APEX_LADDER_MIN_NOTIONAL_USD
+        if raw_minimum in (None, "")
+        else Decimal(str(raw_minimum))
+    )
+
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    if not step.is_finite() or step <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    return {
+        "symbol": str(meta["symbol"]),
+        "account": str(credentials["account"]),
+        "price_increment": str(tick),
+        "size_increment": str(step),
+        "minimum_size": str(minimum_size),
+        "maximum_size": str(maximum_size),
+        "minimum_notional": str(minimum_notional),
+        "price_rounding": "nearest",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+        "minimum_orders": 2,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "").strip()
+    credentials, error = _resolve_credentials(account)
+
+    if error or credentials is None:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    client = _client_for_credentials(credentials)
+    client.set_default_account_type("primary")
+    client.configs_v3()
+    client.get_account_v3()
+
+    markets = _apex_fetch_supported_markets(client)
+
+    meta = _apex_resolve_symbol(
+        str(request.get("symbol") or "").strip(),
+        markets,
+    )
+
+    if meta is None:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    return _apex_ladder_constraint_snapshot(
+        meta, credentials
+    )

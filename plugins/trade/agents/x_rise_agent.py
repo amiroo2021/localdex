@@ -1752,20 +1752,29 @@ def _build_rise_ladder_children(
 
     min_qty = max(step_size, min_order_size)
 
-    prices = _build_ladder_prices(
-        start_price,
-        end_price,
-        order_count,
-        step_price,
+    from ..ladder_math import compute_futures_ladder
+
+    plan = compute_futures_ladder(
+        side=side,
+        distribution=distribution,
+        start_price=start_price,
+        end_price=end_price,
+        order_count=order_count,
+        total_volume=total_volume,
+        instrument={
+            "price_increment": step_price,
+            "size_increment": step_size,
+            "minimum_size": min_qty,
+            "minimum_notional": Decimal("0"),
+            "maximum_size": Decimal("0"),
+            "price_rounding": 'down',
+            "single_order": 'midpoint',
+            "allow_duplicate_prices": True,
+        },
     )
 
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total_volume,
-        size_increment=step_size,
-        distribution=distribution,
-        min_qty=min_qty,
-    )
+    prices = [child.price for child in plan.children]
+    sizes = [child.size for child in plan.children]
 
     if len(prices) != order_count:
         raise ValueError("LADDER_PRICE_COUNT_MISMATCH")
@@ -4024,6 +4033,71 @@ def _execute_new_order(account: str, request: Dict[str, Any]) -> CanonicalRespon
         )
 
 
+def _rise_ladder_constraint_snapshot(market, symbol):
+    tick = Decimal(str(market.get("step_price")))
+    lot = Decimal(str(market.get("step_size")))
+
+    raw_minimum = market.get("min_order_size")
+
+    minimum = (
+        Decimal("0")
+        if raw_minimum is None or raw_minimum == ""
+        else Decimal(str(raw_minimum))
+    )
+
+    if not all(
+        value.is_finite() and value > 0
+        for value in (tick, lot)
+    ):
+        raise ValueError("INVALID_MARKET_INCREMENT")
+
+    if not minimum.is_finite() or minimum < 0:
+        raise ValueError("INVALID_MINIMUM_ORDER_SIZE")
+
+    return {
+        "symbol": str(symbol).strip().upper(),
+        "market_id": str(
+            market.get("market_id")
+            or market.get("id")
+            or market.get("marketId")
+            or ""
+        ),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(max(lot, minimum)),
+        "minimum_notional": "0",
+        "maximum_size": "0",
+        "price_rounding": "down",
+        "single_order": "midpoint",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "")
+    wallet, signer_private = _lookup_credentials(account)
+
+    if not wallet or not signer_private:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    symbol = str(
+        request.get("symbol") or ""
+    ).strip().upper()
+
+    cache = _market_cache(
+        _fetch_markets_payload(), {}
+    )
+
+    market = _resolve_market_by_symbol(symbol, cache)
+
+    if market is None:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    return _rise_ladder_constraint_snapshot(
+        market, symbol
+    )
+
+
 def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
     wallet, signer_private = _lookup_credentials(account)
@@ -4118,17 +4192,44 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
 
         try:
-            children, planned_submitted_volume, omitted_below_minimum = _build_rise_ladder_children(
-                side=requested_side,
-                distribution=distribution,
-                order_count=order_count,
-                total_volume=total_volume,
-                start_price=start_price,
-                end_price=end_price,
-                step_size=step_size,
-                step_price=step_price,
-                min_order_size=min_order_size,
+            from ..ladder_math import confirmed_futures_children
+
+            instrument = _rise_ladder_constraint_snapshot(
+                market, requested_symbol
             )
+
+            routed = dict(request)
+            routed.setdefault("exchange", name)
+            routed.setdefault("account", account)
+
+            prices, sizes = confirmed_futures_children(
+                request.get("confirmed_plan"),
+                routed,
+                instrument,
+            )
+
+            children = []
+
+            for price, size in zip(prices, sizes):
+                price_ticks = _rise_steps(price, step_price)
+                size_steps = _rise_steps(size, step_size)
+
+                if (
+                    price_ticks <= 0
+                    or size_steps <= 0
+                    or Decimal(price_ticks) * step_price != price
+                    or Decimal(size_steps) * step_size != size
+                ):
+                    raise ValueError("RISE_WIRE_PRECISION_MISMATCH")
+
+                children.append({
+                    "side": requested_side,
+                    "price": price,
+                    "size": size,
+                })
+
+            planned_submitted_volume = sum(sizes, Decimal("0"))
+            omitted_below_minimum = 0
         except (ValueError, ArithmeticError, TypeError) as exc:
             return make_failure(
                 operation="ladder",

@@ -43,6 +43,35 @@ def setup_wizard(monkeypatch):
         "end_price": "50000",
     }
 
+
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    request = {
+        **state.ladder,
+        "operation": "ladder",
+        "exchange": state.exchange,
+        "account": state.account,
+    }
+
+    instrument = {
+        "symbol": "BTC",
+        "price_increment": "0.1",
+        "size_increment": "0.001",
+        "minimum_size": "0.001",
+        "maximum_size": "0",
+        "minimum_notional": "0",
+        "price_rounding": "nearest",
+        "allow_duplicate_prices": True,
+    }
+
+    state.ladder["confirmed_plan"] = (
+        prepare_futures_ladder_plan(
+            request, instrument
+        )
+    )
+
     return wizard, desk, state
 
 
@@ -173,6 +202,8 @@ def test_rendering(
     assert req["dry_run"] is False
     assert req["order_count"] == 100
     assert req["execution_id"]
+    assert isinstance(req["confirmed_plan"], dict)
+    assert len(req["confirmed_plan"]["children"]) == 100
 
     buttons = [
         button["text"].lower()

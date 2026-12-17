@@ -820,9 +820,17 @@ def _ensure_contracts(credentials: Mapping[str, str]) -> Dict[str, Any]:
     return dict(out)
 
 
-def _ensure_symbols(credentials: Mapping[str, str]) -> Tuple[Dict[str, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+def _ensure_symbols(
+    credentials: Mapping[str, str],
+    *,
+    force_refresh: bool = False,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
     now = time.time()
-    if _symbols_cache["by_symbol"] and now - float(_symbols_cache["ts"]) < _CACHE_TTL:
+    if (
+        not force_refresh
+        and _symbols_cache["by_symbol"]
+        and now - float(_symbols_cache["ts"]) < _CACHE_TTL
+    ):
         return dict(_symbols_cache["by_symbol"]), dict(_symbols_cache["by_pid"])
     payload = _gateway_query(credentials, {"type": "symbols"})
     if str(payload.get("status") or "").lower() != "success":
@@ -850,6 +858,14 @@ def _ensure_symbols(credentials: Mapping[str, str]) -> Tuple[Dict[str, Dict[str,
                 "qty_step": Decimal(str(row.get("size_increment") or "1")) / X18,
                 "min_notional": _x18_to_decimal(row.get("min_size")),
                 "trading_status": str(row.get("trading_status") or ""),
+                "ladder_constraints_complete": all(
+                    key in row and row[key] not in (None, "")
+                    for key in (
+                        "price_increment_x18",
+                        "size_increment",
+                        "min_size",
+                    )
+                ),
             }
             by_symbol[sym.upper()] = meta
             # bare base for perps: BTC-PERP -> BTC
@@ -863,8 +879,18 @@ def _ensure_symbols(credentials: Mapping[str, str]) -> Tuple[Dict[str, Dict[str,
     return dict(by_symbol), dict(by_pid)
 
 
-def _resolve_symbol_meta(credentials: Mapping[str, str], requested: str) -> Dict[str, Any]:
-    by_symbol, by_pid = _ensure_symbols(credentials)
+def _resolve_symbol_meta(
+    credentials: Mapping[str, str],
+    requested: str,
+    *,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    if force_refresh:
+        by_symbol, by_pid = _ensure_symbols(
+            credentials, force_refresh=True
+        )
+    else:
+        by_symbol, by_pid = _ensure_symbols(credentials)
     raw = str(requested or "").strip()
     if not raw:
         raise ValueError("INSTRUMENT_NOT_FOUND")
@@ -1689,209 +1715,10 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
 # ---------------------------------------------------------------------------
 
 
-def _ladder_prices(
-    start: Decimal,
-    end: Decimal,
-    count: int,
-    tick: Decimal,
-) -> List[Decimal]:
-    """Build in-range prices using shared ladder mathematics."""
-    from ..ladder_math import build_ladder_prices
-
-    if count <= 0:
-        return []
-
-    if not tick.is_finite() or tick <= 0:
-        raise ValueError("Invalid Nado price increment")
-
-    return build_ladder_prices(
-        start_price=start,
-        end_price=end,
-        order_count=count,
-        price_increment=tick,
-        rounding="nearest",
-        single_order="start",
-        allow_duplicate_prices=True,
-    )
 
 
-def _ladder_sizes(
-    total: Decimal,
-    count: int,
-    increment: Decimal,
-    distribution: str,
-    min_size: Decimal = Decimal("0"),
-) -> List[Decimal]:
-    """Compatibility wrapper for shared quantity allocation."""
-    from ..ladder_math import allocate_constrained_ladder_sizes
-
-    if count < 1:
-        raise ValueError("Invalid order count")
-
-    key = str(distribution or "").strip().lower().replace(" ", "_")
-
-    return allocate_constrained_ladder_sizes(
-        prices=[Decimal("1")] * count,
-        total_volume=total,
-        size_increment=increment,
-        distribution=key,
-        min_qty=min_size,
-    )
 
 
-def _build_nado_ladder_plan(
-    *,
-    start: Decimal,
-    end: Decimal,
-    count: int,
-    total: Decimal,
-    side: str,
-    distribution: str,
-    meta: Mapping[str, Any],
-) -> Tuple[List[Decimal], List[Decimal]]:
-    """Validate the entire ladder against Nado's x18 wire format."""
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        validate_ladder_child_math,
-    )
-
-    if not 1 <= count <= LADDER_ABSOLUTE_MAX_ORDERS:
-        raise ValueError("Invalid Nado ladder order count")
-
-    if not all(
-        value.is_finite() and value > 0
-        for value in (start, end, total)
-    ):
-        raise ValueError("Invalid Nado ladder price or volume")
-
-    if side not in {"buy", "sell"}:
-        raise ValueError("Invalid Nado ladder side")
-
-    if side == "buy" and end >= start:
-        raise ValueError("Invalid BUY ladder direction")
-
-    if side == "sell" and end <= start:
-        raise ValueError("Invalid SELL ladder direction")
-
-    # Use the same integer metadata as _place_limit_child.
-    def integer_constraint(key):
-        value = Decimal(str(meta[key]))
-
-        if not value.is_finite():
-            raise ValueError("Non-finite Nado market constraint")
-
-        if value != value.to_integral_value():
-            raise ValueError("Non-integer Nado x18 constraint")
-
-        return int(value)
-
-    try:
-        tick_x18 = integer_constraint("price_increment_x18")
-        step_x18 = integer_constraint("size_increment")
-        min_notional_x18 = integer_constraint("min_size")
-
-    except (KeyError, TypeError, ArithmeticError, ValueError) as exc:
-        raise ValueError(
-            "Missing or invalid Nado x18 market constraints"
-        ) from exc
-
-    if (
-        tick_x18 <= 0
-        or step_x18 <= 0
-        or min_notional_x18 < 0
-    ):
-        raise ValueError("Invalid Nado x18 market constraints")
-
-    tick = Decimal(tick_x18) / X18
-    step = Decimal(step_x18) / X18
-    min_notional = Decimal(min_notional_x18) / X18
-
-    # Reject inconsistent decimal and integer metadata.
-    for key, expected in (
-        ("tick_size", tick),
-        ("qty_step", step),
-        ("min_notional", min_notional),
-    ):
-        if key in meta:
-            try:
-                actual = Decimal(str(meta[key]))
-            except (ArithmeticError, TypeError, ValueError) as exc:
-                raise ValueError(
-                    "Invalid Nado decimal market constraint"
-                ) from exc
-
-            if not actual.is_finite() or actual != expected:
-                raise ValueError(
-                    "Inconsistent Nado market constraints"
-                )
-
-    prices = _ladder_prices(
-        start, end, count, tick
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total,
-        size_increment=step,
-        distribution=distribution,
-        min_qty=step,
-        min_notional=min_notional,
-    )
-
-    if len(prices) != count or len(sizes) != count:
-        raise ValueError("Nado ladder child count mismatch")
-
-    if sum(sizes, Decimal("0")) > total:
-        raise ValueError("Nado ladder exceeds volume budget")
-
-    # Nado signs price and amount as int128.
-    int128_max = (1 << 127) - 1
-
-    for price, size in zip(prices, sizes):
-        if not min(start, end) <= price <= max(start, end):
-            raise ValueError("Nado ladder price outside requested range")
-
-        error = validate_ladder_child_math(
-            price,
-            size,
-            price_increment=tick,
-            size_increment=step,
-            min_qty=step,
-            min_notional=min_notional,
-        )
-
-        if error:
-            raise ValueError(error)
-
-        px = _quantize_price_x18(price, tick_x18)
-
-        qty = _quantize_size_x18(
-            size,
-            step_x18,
-            rounding=ROUND_DOWN,
-        )
-
-        if not (
-            0 < px <= int128_max
-            and 0 < qty <= int128_max
-        ):
-            raise ValueError("Nado child outside int128 bounds")
-
-        if Decimal(px) / X18 != price:
-            raise ValueError("Nado x18 price mismatch")
-
-        if Decimal(qty) / X18 != size:
-            raise ValueError("Nado x18 quantity mismatch")
-
-        if px % tick_x18 or qty % step_x18:
-            raise ValueError("Nado x18 increment mismatch")
-
-        notional_x18 = (qty * px) // X18_INT
-
-        if notional_x18 < min_notional_x18:
-            raise ValueError("Nado child below minimum notional")
-
-    return prices, sizes
 
 
 def _place_limit_child(
@@ -2302,6 +2129,101 @@ def _place_limit_batch(
     return reconcile(reports)
 
 
+
+
+
+
+
+def _validate_ladder_metadata(meta):
+    """Reject missing or invalid exchange ladder constraints."""
+    if meta.get("ladder_constraints_complete") is False:
+        raise ValueError("INCOMPLETE_INSTRUMENT_CONSTRAINTS")
+
+    if str(meta.get("type") or "").lower() != "perp":
+        raise ValueError("INVALID_LADDER_INSTRUMENT")
+
+    for key in ("tick_size", "qty_step", "min_notional"):
+        if key not in meta or meta[key] is None:
+            raise ValueError("INCOMPLETE_INSTRUMENT_CONSTRAINTS")
+
+        value = Decimal(str(meta[key]))
+
+        if not value.is_finite() or value < 0:
+            raise ValueError("INVALID_INSTRUMENT_CONSTRAINTS")
+
+        if key != "min_notional" and value == 0:
+            raise ValueError("INVALID_INSTRUMENT_CONSTRAINTS")
+
+
+
+def _nado_ladder_constraint_snapshot(meta):
+    """Capture instrument identity and execution constraints."""
+    _validate_ladder_metadata(meta)
+
+    snapshot = {
+        "symbol": str(meta["symbol"]),
+        "product_id": meta["product_id"],
+        "price_increment": format(meta["tick_size"], "f"),
+        "size_increment": format(meta["qty_step"], "f"),
+        "minimum_size": format(meta["qty_step"], "f"),
+        "minimum_notional": format(meta["min_notional"], "f"),
+        "maximum_size": "0",
+        "maximum_orders": LADDER_ABSOLUTE_MAX_ORDERS,
+        "price_rounding": "nearest",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+        "wire_scale": str(X18_INT),
+        "wire_maximum": str((1 << 127) - 1),
+        "trading_status": str(meta.get("trading_status") or ""),
+    }
+
+    for key in ("price_increment_x18", "size_increment", "min_size"):
+        try:
+            value = Decimal(str(meta[key]))
+        except (KeyError, TypeError, ArithmeticError, ValueError) as exc:
+            raise ValueError(
+                "Missing or invalid Nado x18 market constraints"
+            ) from exc
+
+        if not value.is_finite() or value != value.to_integral_value():
+            raise ValueError("Invalid Nado wire constraint")
+
+        snapshot["wire_" + key] = str(int(value))
+
+    return snapshot
+
+
+
+
+def ladder_constraints(request):
+    """Return instrument constraints without forming child orders."""
+    account = str(request.get("account") or "")
+    credentials = _lookup_credentials(account)
+
+    if credentials is None:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    try:
+        symbol = str(request.get("symbol") or "").strip()
+
+        meta = _resolve_symbol_meta(
+            credentials,
+            symbol,
+            force_refresh=True,
+        )
+
+        return _nado_ladder_constraint_snapshot(meta)
+
+    except Exception as exc:
+        raise ValueError(
+            _redact(
+                sanitize_error_message(str(exc)),
+                credentials,
+            )
+        ) from None
+
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
     credentials = _lookup_credentials(account)
@@ -2312,16 +2234,6 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             account=account,
             code="ACCOUNT_NOT_FOUND",
             message="Set NADO_<ACCOUNT>_SUBACCOUNT_OWNER and PRIVATE_KEY.",
-        )
-    try:
-        pk = _require_signer(credentials)
-    except ValueError:
-        return make_failure(
-            operation="ladder",
-            exchange=name,
-            account=credentials["account"],
-            code="MISSING_PRIVATE_KEY",
-            message="Set NADO_<ACCOUNT>_PRIVATE_KEY (owner or linked signer).",
         )
     requested_symbol = str(request.get("symbol") or "").strip()
     side_in = str(request.get("side") or "").strip().lower()
@@ -2399,17 +2311,40 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             message="distribution must be uniform, half_gaussian or gaussian.",
         )
     try:
-        meta = _resolve_symbol_meta(credentials, requested_symbol)
-        contracts = _ensure_contracts(credentials)
-        prices, sizes = _build_nado_ladder_plan(
-            start=start,
-            end=end,
-            count=count,
-            total=total,
-            side=side_in,
-            distribution=distribution,
-            meta=meta,
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError(
+                "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                "Prepare and confirm a ladder first."
+            )
+
+        meta = _resolve_symbol_meta(
+            credentials,
+            requested_symbol,
+            force_refresh=True,
         )
+
+        from ..ladder_math import confirmed_futures_children
+
+        prices, sizes = confirmed_futures_children(
+            confirmed,
+            dict(request, exchange=name, account=account),
+            _nado_ladder_constraint_snapshot(meta),
+        )
+
+        try:
+            pk = _require_signer(credentials)
+        except ValueError:
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=credentials["account"],
+                code="MISSING_PRIVATE_KEY",
+                message="Set NADO_<ACCOUNT>_PRIVATE_KEY (owner or linked signer).",
+            )
+
+        contracts = _ensure_contracts(credentials)
 
         submitted_children: List[Dict[str, Any]] = []
         batches: List[Dict[str, Any]] = [None] * count  # type: ignore[list-item]
@@ -2900,6 +2835,7 @@ def _resolve_instrument(account: str, request: Mapping[str, Any]) -> CanonicalRe
             price_increment=_format_decimal(meta["tick_size"]),
             size_increment=_format_decimal(meta["qty_step"]),
             minimum_size=_format_decimal(meta["qty_step"]),
+            minimum_notional=str(meta["min_notional"]),
         )
         return make_success(
             operation="resolve_instrument",
@@ -2962,6 +2898,7 @@ def _list_instruments(account: str, request: Mapping[str, Any]) -> CanonicalResp
                     price_increment=_format_decimal(meta["tick_size"]),
                     size_increment=_format_decimal(meta["qty_step"]),
                     minimum_size=_format_decimal(meta["qty_step"]),
+                    minimum_notional=str(meta["min_notional"]),
                 )
             )
             if len(out) >= 50:
@@ -4151,6 +4088,41 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             return _positions_orders(account)
         if operation == "new_order":
             return _new_order(account, request)
+        if operation == "plan_ladder":
+            # Compatibility entry point: all formation is centralized.
+            from ..ladder_math import prepare_futures_ladder_plan
+
+            routed = dict(
+                request, exchange=name, account=account
+            )
+
+            try:
+                instrument = ladder_constraints(routed)
+                plan = prepare_futures_ladder_plan(
+                    routed, instrument
+                )
+
+                return make_success(
+                    operation="plan_ladder",
+                    exchange=name,
+                    account=account,
+                    data={"plan": plan},
+                )
+
+            except Exception as exc:
+                message = sanitize_error_message(str(exc))
+
+                return make_failure(
+                    operation="plan_ladder",
+                    exchange=name,
+                    account=account,
+                    code=(
+                        "ACCOUNT_NOT_FOUND"
+                        if message == "ACCOUNT_NOT_FOUND"
+                        else "INVALID_LADDER_PLAN"
+                    ),
+                    message=message,
+                )
         if operation == "ladder":
             return _ladder(account, request)
         if operation == "cancel_order_group":

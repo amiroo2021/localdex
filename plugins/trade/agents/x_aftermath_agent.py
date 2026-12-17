@@ -2302,86 +2302,67 @@ def _ladder_distribution_weights(
     )
 
 
-def _build_aftermath_ladder_children(
-    count: int,
-    total: Decimal,
-    start: Decimal,
-    end: Decimal,
-    side: str,
-    distribution: str,
-    tick: Decimal,
-    lot: Decimal,
-    min_notional: Decimal,
-) -> Tuple[List[Decimal], List[Decimal]]:
-    """Construct a complete constraint-aware Aftermath ladder."""
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        ladder_distribution_weights,
-    )
 
-    if count <= 0:
-        raise ValueError("INVALID_ORDER_COUNT")
+def _aftermath_ladder_constraint_snapshot(
+    market, credentials, requested_symbol
+):
+    tick = Decimal(str(_price_increment(market)))
+    lot = Decimal(str(_size_increment(market)))
+    minimum = Decimal(str(
+        _market_params(market).get(
+            "minOrderUsdValue", "1.0"
+        )
+    ))
 
     if not all(
         value.is_finite() and value > 0
-        for value in (total, start, end, tick, lot)
+        for value in (tick, lot)
     ):
-        raise ValueError("INVALID_LADDER_REQUEST")
+        raise ValueError("INVALID_INSTRUMENT_CONSTRAINTS")
 
-    if not min_notional.is_finite() or min_notional < 0:
+    if not minimum.is_finite() or minimum < 0:
         raise ValueError("INVALID_MIN_NOTIONAL")
 
-    if side not in {"buy", "sell"}:
-        raise ValueError("INVALID_SIDE")
+    return {
+        "symbol": str(requested_symbol),
+        "market_id": str(
+            _ch_id(market)
+            or _market_id(market)
+            or requested_symbol
+        ),
+        "trading_account": str(
+            _resolve_cap_id(credentials)
+        ),
+        "price_increment": str(tick),
+        "size_increment": str(lot),
+        "minimum_size": str(lot),
+        "minimum_notional": str(minimum),
+        "maximum_size": "0",
+        "price_rounding": "down",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+        "legacy_floor_prices": True,
+    }
 
-    if count > 1:
-        if side == "buy" and end >= start:
-            raise ValueError("INVALID_LADDER_DIRECTION")
-        if side == "sell" and end <= start:
-            raise ValueError("INVALID_LADDER_DIRECTION")
 
-    ladder_distribution_weights(count, distribution)
+def ladder_constraints(request):
+    credentials = _lookup_credentials(
+        str(request.get("account") or "").strip()
+    )
+    if credentials is None:
+        raise ValueError("UNKNOWN_ACCOUNT")
 
-    # Preserve Aftermath's existing floor-price semantics.
-    # Duplicate prices remain distinct children.
-    step = (end - start) / Decimal(max(count - 1, 1))
+    symbol = str(
+        request.get("symbol") or ""
+    ).strip()
 
-    prices = [
-        _quantize_floor(
-            end if count > 1 and i == count - 1
-            else start + step * Decimal(i),
-            tick,
-        )
-        for i in range(count)
-    ]
+    market = _find_market(credentials, symbol)
 
-    if any(price <= 0 for price in prices):
-        raise ValueError("INVALID_QUANTIZED_PRICE")
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total,
-        size_increment=lot,
-        distribution=distribution,
-        min_qty=lot,
-        min_notional=min_notional,
+    return _aftermath_ladder_constraint_snapshot(
+        market, credentials, symbol
     )
 
-    if len(prices) != count or len(sizes) != count:
-        raise ValueError("INVALID_LADDER_CHILD_COUNT")
 
-    if sum(sizes, Decimal("0")) > total:
-        raise ValueError("LADDER_VOLUME_EXCEEDED")
-
-    for price, size in zip(prices, sizes):
-        if size <= 0 or size % lot != 0:
-            raise ValueError("INVALID_CHILD_SIZE")
-        if price % tick != 0:
-            raise ValueError("INVALID_CHILD_PRICE")
-        if price * size < min_notional:
-            raise ValueError("CHILD_BELOW_MIN_NOTIONAL")
-
-    return prices, sizes
 
 
 def _aftermath_resume_plan_matches(
@@ -2753,19 +2734,44 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             params.get("minOrderUsdValue", "1.0")
         ))
 
+        from ..ladder_math import (
+            confirmed_futures_children,
+        )
+
+        instrument = _aftermath_ladder_constraint_snapshot(
+            market, credentials, symbol
+        )
+
+        routed = dict(
+            request,
+            exchange=name,
+            account=credentials["account"],
+        )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError(
+                "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                "Prepare and confirm a ladder first."
+            )
+
         child_prices_q, child_sizes_q = (
-            _build_aftermath_ladder_children(
-                count=count,
-                total=Decimal(str(total_volume)),
-                start=Decimal(str(start_price)),
-                end=Decimal(str(end_price)),
-                side=side,
-                distribution=distribution,
-                tick=tick_inc,
-                lot=lot_inc,
-                min_notional=min_order_usd_value,
+            confirmed_futures_children(
+                confirmed, routed, instrument
             )
         )
+
+        for price, size in zip(
+            child_prices_q, child_sizes_q
+        ):
+            if (
+                Decimal(str(float(price))) != price
+                or Decimal(str(float(size))) != size
+            ):
+                raise ValueError(
+                    "NATIVE_ENCODING_NOT_EXACT"
+                )
 
     except (ArithmeticError, TypeError, ValueError) as exc:
         return make_failure(
@@ -5570,6 +5576,29 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
             return _positions_orders(credentials, operation)
         if operation == "new_order":
             return _new_order(credentials, request)
+        if operation == "plan_ladder":
+            from ..ladder_math import (
+                prepare_futures_ladder_plan,
+            )
+
+            routed = dict(
+                request,
+                exchange=name,
+                account=credentials["account"],
+            )
+
+            instrument = ladder_constraints(routed)
+            plan = prepare_futures_ladder_plan(
+                routed, instrument
+            )
+
+            return make_success(
+                operation="plan_ladder",
+                exchange=name,
+                account=credentials["account"],
+                data={"plan": plan},
+            )
+
         if operation == "ladder":
             return _ladder(credentials, request)
         if operation in {"cancel_orders", "cancel_order_group"}:

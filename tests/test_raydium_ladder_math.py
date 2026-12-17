@@ -388,6 +388,26 @@ def test_zero_decimal_precision():
     assert constraints["price_increment"] == D("1")
 
 
+def confirmed_test_request(**overrides):
+    """Simulate central preparation and user confirmation."""
+    from plugins.trade.ladder_math import (
+        prepare_futures_ladder_plan,
+    )
+
+    req = request(**overrides)
+    req.setdefault("account", "offline-test")
+    req.setdefault("exchange", R.name)
+    req["operation"] = "ladder"
+
+    instrument = R._raydium_ladder_constraint_snapshot(metadata())
+
+    req["confirmed_plan"] = prepare_futures_ladder_plan(
+        req, instrument
+    )
+
+    return req
+
+
 def request(**overrides):
     args = {
         "account": "offline-test",
@@ -485,7 +505,7 @@ def test_successful_submission(
     row, orders, submit, fetch, verify = offline_agent
 
     result = R._execute_ladder(
-        request(
+        confirmed_test_request(
             distribution=distribution,
             total_volume="10.0009",
         )
@@ -517,7 +537,7 @@ def test_duplicate_children_have_unique_ids(offline_agent):
     row, orders, submit, fetch, verify = offline_agent
 
     result = R._execute_ladder(
-        request(
+        confirmed_test_request(
             order_count=100,
             start_price="100.01",
             end_price="100",
@@ -538,7 +558,7 @@ def test_missing_duplicate_child_not_verified(offline_agent):
     fetch.side_effect = lambda credentials: orders[:1]
 
     result = R._execute_ladder(
-        request(
+        confirmed_test_request(
             order_count=3,
             total_volume="3",
             start_price="100.009",
@@ -566,7 +586,7 @@ def test_duplicate_submitted_ids_rejected(offline_agent):
     submit.side_effect = duplicate_id
 
     result = R._execute_ladder(
-        request(order_count=3, total_volume="3")
+        confirmed_test_request(order_count=3, total_volume="3")
     )
 
     assert result.error is not None
@@ -586,7 +606,7 @@ def test_missing_submission_id_not_verified(offline_agent):
     submit.side_effect = missing_id
 
     result = R._execute_ladder(
-        request(order_count=3, total_volume="3")
+        confirmed_test_request(order_count=3, total_volume="3")
     )
 
     assert result.error is not None
@@ -602,7 +622,7 @@ def test_verification_exception_preserves_ids(offline_agent):
     )
 
     result = R._execute_ladder(
-        request(order_count=3, total_volume="3")
+        confirmed_test_request(order_count=3, total_volume="3")
     )
 
     assert result.error is not None
@@ -626,7 +646,7 @@ def test_stops_after_first_submission_failure(offline_agent):
     submit.side_effect = fail_second
 
     result = R._execute_ladder(
-        request(order_count=3, total_volume="3")
+        confirmed_test_request(order_count=3, total_volume="3")
     )
 
     assert result.error is not None
@@ -711,7 +731,7 @@ def test_single_child_submission(offline_agent):
     row, orders, submit, fetch, verify = offline_agent
 
     result = R._execute_ladder(
-        request(
+        confirmed_test_request(
             order_count=1,
             total_volume="1",
             distribution="gaussian",
@@ -776,7 +796,7 @@ def test_native_batch_default(native_batch_agent, count):
     post, submit, orders = native_batch_agent
     frames = []
 
-    req = request(
+    req = confirmed_test_request(
         order_count=count,
         total_volume=str(count),
         on_progress=frames.append,
@@ -801,7 +821,7 @@ def test_native_batch_timeout_never_replayed(native_batch_agent):
 
     post.side_effect = TimeoutError("Offline timeout")
 
-    result = R._execute_ladder(request(
+    result = R._execute_ladder(confirmed_test_request(
         order_count=20,
         submission_mode="batch",
     ))
@@ -828,7 +848,7 @@ def test_native_batch_partial_rejection(native_batch_agent):
 
     post.side_effect = partial
 
-    result = R._execute_ladder(request(
+    result = R._execute_ladder(confirmed_test_request(
         order_count=20,
         submission_mode="batch",
     ))
@@ -852,7 +872,7 @@ def test_native_batch_missing_acknowledgement(native_batch_agent):
 
     post.side_effect = incomplete
 
-    result = R._execute_ladder(request(
+    result = R._execute_ladder(confirmed_test_request(
         order_count=20,
         submission_mode="batch",
     ))
@@ -875,7 +895,7 @@ def test_native_batch_duplicate_exchange_ids(native_batch_agent):
 
     post.side_effect = duplicate
 
-    result = R._execute_ladder(request(
+    result = R._execute_ladder(confirmed_test_request(
         order_count=20,
         submission_mode="batch",
     ))
@@ -884,3 +904,12 @@ def test_native_batch_duplicate_exchange_ids(native_batch_agent):
     assert result.ladder.accepted_child_count == 8
     assert result.ladder.uncertain_child_count == 2
     assert post.call_count == 1
+
+
+def test_unconfirmed_ladder_never_submits(offline_agent):
+    row, orders, submit, fetch, verify = offline_agent
+
+    result = R._execute_ladder(request())
+
+    assert result.error is not None
+    submit.assert_not_called()

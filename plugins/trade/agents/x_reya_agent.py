@@ -1286,6 +1286,61 @@ def _resting_counts(creds: Mapping[str, str], native: str) -> Tuple[int, int]:
     return market, total
 
 
+
+def _reya_ladder_constraint_snapshot(
+    market, creds, requested
+):
+    if market.get("tickSize") in (None, ""):
+        raise ValueError("MISSING_PRICE_INCREMENT")
+
+    if market.get("qtyStepSize") in (None, ""):
+        raise ValueError("MISSING_SIZE_INCREMENT")
+
+    tick = Decimal(str(market["tickSize"]))
+    step = Decimal(str(market["qtyStepSize"]))
+    minimum = _min_order_qty(market)
+
+    if any(
+        not value.is_finite() or value <= 0
+        for value in (tick, step)
+    ):
+        raise ValueError("INVALID_INSTRUMENT_CONSTRAINTS")
+
+    return {
+        "exchange": name,
+        "account": str(creds["account"]),
+        "symbol": str(requested),
+        "native_symbol": str(market["symbol"]),
+        "market_id": str(market["marketId"]),
+        "price_increment": format(tick, "f"),
+        "size_increment": format(step, "f"),
+        "minimum_size": format(minimum, "f"),
+        "minimum_notional": "0",
+        "maximum_size": "0",
+        "price_rounding": "nearest",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "")
+    creds, err = _need_creds(account, "plan_ladder")
+
+    if err or creds is None:
+        raise ValueError("ACCOUNT_NOT_FOUND")
+
+    requested = str(request.get("symbol") or "")
+    market = _resolve_market(requested)
+
+    if not market:
+        raise ValueError("UNKNOWN_INSTRUMENT")
+
+    return _reya_ladder_constraint_snapshot(
+        market, creds, requested
+    )
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
     creds, err = _need_creds(account, "ladder")
@@ -1310,35 +1365,38 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST", message="Valid symbol, buy/sell side and order_count >= 1 required.",
         )
     try:
-        tick = Decimal(str(market.get("tickSize") or "0.001"))
-        step = Decimal(str(market.get("qtyStepSize") or "0.001"))
-        min_qty = _min_order_qty(market)
-        distribution = str(request.get("distribution") or "uniform")
-        prices = build_ladder_prices_linear(start, end, count, tick)
+        from ..ladder_math import confirmed_futures_children
+
+        distribution = str(
+            request.get("distribution") or "uniform"
+        )
+
         try:
-            sizes, _allocated = allocate_ladder_sizes(total, count, step, distribution)
-        except ValueError as exc:
-            return make_failure(
-                operation="ladder", exchange=name, account=creds["account"],
-                code="LADDER_MIN_SIZE",
-                message=f"Cannot allocate {count} children from {total} with increment {step} ({exc}).",
+            instrument = _reya_ladder_constraint_snapshot(
+                market,
+                creds,
+                str(request.get("symbol") or ""),
             )
-        undersized = [s for s in sizes if s < min_qty]
-        if undersized:
-            need = _min_volume_for_count(count, step, min_qty, distribution)
-            max_n = _max_count_for_volume(total, step, min_qty, distribution, count)
-            return make_failure(
-                operation="ladder", exchange=name, account=creds["account"],
-                code="LADDER_MIN_SIZE",
-                message=(
-                    f"Every child must be ≥ {min_qty} (minOrderQty); step {step}. "
-                    f"Smallest planned child is {min(undersized)}. "
-                    f"Minimum volume for {count} {distribution} orders: {need}. "
-                    f"Maximum orders for volume {total}: {max_n}."
-                ),
-                data={"min_order_qty": str(min_qty), "qty_step": str(step),
-                      "min_volume": str(need or ""), "max_order_count": max_n},
+
+            routed = dict(request)
+            routed.setdefault("exchange", name)
+            routed.setdefault("account", account)
+
+            prices, sizes = confirmed_futures_children(
+                request.get("confirmed_plan"),
+                routed,
+                instrument,
             )
+
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            return make_failure(
+                operation="ladder",
+                exchange=name,
+                account=creds["account"],
+                code="INVALID_LADDER_PLAN",
+                message=str(exc),
+            )
+
         native = str(market["symbol"])
         market_resting, account_resting = _resting_counts(creds, native)
         market_room = max(0, STANDARD_RESTING_PER_MARKET - market_resting)

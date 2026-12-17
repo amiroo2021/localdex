@@ -67,6 +67,11 @@ class WebLadderJobs:
                     pass
 
             def run():
+                # Wait until job initialization releases its lock.
+                # Otherwise the first progress frame may be lost.
+                with self._lock:
+                    pass
+
                 result = None
 
                 try:

@@ -1136,111 +1136,7 @@ def _position_action(request: Dict[str, Any]) -> CanonicalResponse:
 # Ladder
 # ---------------------------------------------------------------------------
 
-def _ladder_children(
-    request: Mapping[str, Any],
-    tick: Decimal,
-    increment: Decimal,
-    min_size: Decimal,
-) -> List[Tuple[Decimal, Decimal]]:
-    """Build EdgeX children using centralized ladder mathematics."""
-    from ..ladder_math import (
-        allocate_constrained_ladder_sizes,
-        build_ladder_prices,
-    )
 
-    try:
-        raw_count = Decimal(str(request.get("order_count")))
-        total = Decimal(str(request.get("total_volume")))
-        start = Decimal(str(request.get("start_price")))
-        end = Decimal(str(request.get("end_price")))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise ValueError("INVALID_LADDER_REQUEST") from exc
-
-    if not all(
-        value.is_finite() and value > 0
-        for value in (raw_count, total, start, end)
-    ):
-        raise ValueError("INVALID_LADDER_REQUEST")
-
-    if raw_count != raw_count.to_integral_value():
-        raise ValueError("INVALID_ORDER_COUNT")
-
-    count = int(raw_count)
-
-    if count > _EDGEX_MAX_ACTIVE_ORDERS_PER_ACCOUNT:
-        raise ValueError("LADDER_OPEN_ORDER_CAP")
-
-    side = str(request.get("side") or "").strip().lower()
-
-    if side not in {"buy", "sell"}:
-        raise ValueError("INVALID_SIDE")
-
-    if count > 1:
-        if side == "buy" and end >= start:
-            raise ValueError("INVALID_LADDER_DIRECTION")
-        if side == "sell" and end <= start:
-            raise ValueError("INVALID_LADDER_DIRECTION")
-
-    distribution = str(
-        request.get("distribution") or "uniform"
-    ).strip().lower().replace(" ", "_")
-
-    if distribution not in {
-        "uniform", "half_gaussian", "gaussian"
-    }:
-        raise ValueError("UNSUPPORTED_DISTRIBUTION")
-
-    if not tick.is_finite() or tick <= 0:
-        raise ValueError("INVALID_PRICE_INCREMENT")
-
-    if not increment.is_finite() or increment <= 0:
-        raise ValueError("INVALID_SIZE_INCREMENT")
-
-    if not min_size.is_finite() or min_size < 0:
-        raise ValueError("INVALID_MINIMUM_SIZE")
-
-    minimum = max(min_size, increment)
-
-    prices = build_ladder_prices(
-        start_price=start,
-        end_price=end,
-        order_count=count,
-        price_increment=tick,
-        rounding="nearest",
-        single_order="start",
-        allow_duplicate_prices=True,
-    )
-
-    sizes = allocate_constrained_ladder_sizes(
-        prices=prices,
-        total_volume=total,
-        size_increment=increment,
-        distribution=distribution,
-        min_qty=minimum,
-    )
-
-    if len(prices) != count or len(sizes) != count:
-        raise ValueError("INVALID_LADDER_CHILD_COUNT")
-
-    if sum(sizes) > total:
-        raise ValueError("LADDER_VOLUME_EXCEEDED")
-
-    children = list(zip(prices, sizes))
-
-    for price, size in children:
-        if price <= 0 or size <= 0:
-            raise ValueError("INVALID_LADDER_CHILD")
-
-        if price % tick != 0:
-            raise ValueError("INVALID_CHILD_PRICE_INCREMENT")
-
-        if size % increment != 0:
-            raise ValueError("INVALID_CHILD_SIZE_INCREMENT")
-
-        if size < minimum:
-            raise ValueError("CHILD_BELOW_MINIMUM_SIZE")
-
-    return children
 
 
 def _canonical_order_id(row: Mapping[str, Any]) -> str:
@@ -1301,18 +1197,35 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
         cid, symbol = resolved
         tick, size_increment, min_size = _contract_rules(cid)
 
-        children = _ladder_children(
-            request, tick, size_increment, min_size
+        from ..ladder_math import confirmed_futures_children
+
+        snapshot = _edgex_ladder_constraint_snapshot(
+            cid, symbol, tick, size_increment, min_size, creds
         )
 
+        routed = dict(
+            request, exchange=name, account=account
+        )
+
+        confirmed = request.get("confirmed_plan")
+
+        if not isinstance(confirmed, dict):
+            raise ValueError(
+                "CONFIRMED_LADDER_PLAN_REQUIRED: "
+                "Prepare and confirm a ladder first."
+            )
+
+        prices, sizes = confirmed_futures_children(
+            confirmed, routed, snapshot
+        )
+
+        children = list(zip(prices, sizes))
         count = len(children)
         total = Decimal(str(request.get("total_volume")))
+
         distribution = str(
             request.get("distribution") or "uniform"
         ).strip().lower().replace(" ", "_")
-
-        prices = [price for price, size in children]
-        sizes = [size for price, size in children]
 
         # Preflight: account-wide open-order cap (EdgeX hard limit 200).
         try:
@@ -1872,6 +1785,34 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         return _positions_orders(account)
     if operation == "new_order":
         return _new_order(request)
+    if operation == "plan_ladder":
+        try:
+            from ..ladder_math import prepare_futures_ladder_plan
+
+            routed = dict(
+                request, exchange=name, account=account
+            )
+
+            plan = prepare_futures_ladder_plan(
+                routed, ladder_constraints(routed)
+            )
+
+            return make_success(
+                operation=operation,
+                exchange=name,
+                account=account,
+                data={"plan": plan},
+            )
+
+        except Exception as exc:
+            return make_failure(
+                operation=operation,
+                exchange=name,
+                account=account,
+                code="INVALID_LADDER_PLAN",
+                message=sanitize_error_message(str(exc)),
+            )
+
     if operation == "ladder":
         return _ladder(request)
     if operation in ("cancel_orders", "cancel_order_group"):
@@ -2437,4 +2378,52 @@ def _execute_get_tickers(account: str, request: Dict[str, Any]) -> CanonicalResp
         exchange=name,
         account=account,
         tickers_batch=batch,
+    )
+
+
+def _edgex_ladder_constraint_snapshot(
+    cid, symbol, tick, increment, min_size, creds
+):
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("INVALID_PRICE_INCREMENT")
+
+    if not increment.is_finite() or increment <= 0:
+        raise ValueError("INVALID_SIZE_INCREMENT")
+
+    if not min_size.is_finite() or min_size < 0:
+        raise ValueError("INVALID_MINIMUM_SIZE")
+
+    return {
+        "symbol": str(symbol),
+        "contract_id": str(cid),
+        "account": str(creds["account"]),
+        "price_increment": str(tick),
+        "size_increment": str(increment),
+        "minimum_size": str(max(min_size, increment)),
+        "minimum_notional": "0",
+        "maximum_size": "0",
+        "maximum_orders": _EDGEX_MAX_ACTIVE_ORDERS_PER_ACCOUNT,
+        "price_rounding": "nearest",
+        "single_order": "start",
+        "allow_duplicate_prices": True,
+    }
+
+
+def ladder_constraints(request):
+    account = str(request.get("account") or "")
+    creds = _credentials(account)
+
+    if not creds or not creds.get("signer_key"):
+        raise ValueError("UNKNOWN_ACCOUNT")
+
+    resolved = _resolve_contract(request.get("symbol"))
+
+    if not resolved:
+        raise ValueError("INSTRUMENT_NOT_FOUND")
+
+    cid, symbol = resolved
+    tick, increment, min_size = _contract_rules(cid)
+
+    return _edgex_ladder_constraint_snapshot(
+        cid, symbol, tick, increment, min_size, creds
     )

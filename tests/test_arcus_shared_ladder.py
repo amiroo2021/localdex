@@ -1,4 +1,5 @@
 from decimal import Decimal as D
+from confirmed_ladder_helper import central_test_children
 
 import pytest
 
@@ -41,25 +42,25 @@ def build(
         else (D(low), D(high))
     )
 
-    return agent._build_arcus_ladder_children(
-        credentials={},
-        market_id=123,
-        price_increment=BASE,
-        size_increment=STEP,
-        side=side,
-        distribution=distribution,
-        order_count=count,
-        total_volume=D(volume),
-        start_price=start,
-        end_price=end,
-        size_precision=6,
-        price_precision=3,
-        min_notional=min_notional,
-        batch_id_prefix="arcus-test",
-        min_order_size=min_qty,
-        max_order_size=max_qty,
-        price_tick_tiers=TIERS,
+    prices, sizes, allocated = central_test_children(
+        "arcus", "SOL-USD", side, distribution,
+        count, volume, start, end,
+        {
+            "price_increment": str(BASE),
+            "size_increment": str(STEP),
+            "minimum_size": str(min_qty),
+            "maximum_size": str(max_qty),
+            "minimum_notional": str(min_notional),
+            "price_tick_tiers": TIERS,
+            "price_rounding": "nearest",
+            "allow_duplicate_prices": True,
+        },
     )
+    children = [
+        {"price": price, "size": size}
+        for price, size in zip(prices, sizes)
+    ]
+    return children, allocated, 0, len(children)
 
 
 @pytest.mark.parametrize("distribution", [
@@ -90,9 +91,6 @@ def test_arcus_shared_ladder(
     prices = [c["price"] for c in children]
     sizes = [c["size"] for c in children]
 
-    assert len({
-        c["client_id"] for c in children
-    }) == count
 
     assert prices == sorted(
         prices, reverse=side == "buy"

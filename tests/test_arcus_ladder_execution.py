@@ -3,6 +3,7 @@ from decimal import Decimal as D
 from unittest.mock import Mock, patch
 
 import pytest
+from confirmed_ladder_helper import confirmed_request
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -180,7 +181,7 @@ def test_complete_signed_ladder(distribution, side):
             side_effect=fake_post
         ),
     ):
-        result = agent._execute_ladder(request)
+        result = agent._execute_ladder(confirmed_request(agent, request))
 
     assert len(batches) == 5
     assert len(signed_messages) == 500
@@ -333,7 +334,7 @@ def test_impossible_ladder_never_submitted(distribution):
 
     assert result.success is False
     assert result.error is not None
-    assert result.error.code == "LADDER_PLAN_INVALID"
+    assert result.error.code == "INVALID_LADDER_PLAN"
     assert result.ladder is None
 
     print("Canonical rejection result verified.")
@@ -421,7 +422,7 @@ def test_partial_ladder_accounting(
             )
         ),
     ):
-        result = agent._execute_ladder(request)
+        result = agent._execute_ladder(confirmed_request(agent, request))
 
     ladder = result.ladder
 

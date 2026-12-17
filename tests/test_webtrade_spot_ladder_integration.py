@@ -607,6 +607,20 @@ def test_webtrade_confirm_actual_adapter(
 
         assert len(live["children"]) == 5
 
+        assert [
+            (
+                Decimal(str(child["price"])),
+                Decimal(str(child["quantity"])),
+            )
+            for child in live["children"]
+        ] == [
+            (
+                Decimal(str(child["price"])),
+                Decimal(str(child["size"])),
+            )
+            for child in preview["children"]
+        ]
+
         assert all(
             child["instrument"] == instrument
             for child in live["children"]
@@ -620,6 +634,52 @@ def test_webtrade_confirm_actual_adapter(
     desk = Mock()
     desk.execute.side_effect = execute
 
+    if venue.module is HL:
+        desk.capabilities.return_value = [
+            "new_order",
+            "resolve_instrument",
+            "balance",
+            "ladder",
+        ]
+
+        resolve = Mock(
+            return_value=deepcopy(instrument)
+        )
+
+        monkeypatch.setattr(
+            W, "resolve_spot_instrument", resolve
+        )
+
+        balance_read = Mock(
+            return_value=SimpleNamespace(
+                success=True,
+                operation="balance",
+                exchange=venue.module.name,
+                account=venue.account,
+                data={
+                    "assets": [{
+                        "asset": instrument["quote"],
+                        "free": "1000000",
+                    }]
+                },
+            )
+        )
+
+        monkeypatch.setattr(
+            W, "spot_checked_read", balance_read
+        )
+
+        planner = Mock(
+            side_effect=AssertionError(
+                "Confirmed Hyperliquid ladder "
+                "must not be recalculated"
+            )
+        )
+
+        monkeypatch.setattr(
+            W, "prepare_spot_ladder", planner
+        )
+
     outcome, result, execution_id = (
         W.execute_confirmed_spot_ladder(
             desk,
@@ -628,6 +688,16 @@ def test_webtrade_confirm_actual_adapter(
     )
 
     desk.execute.assert_called_once()
+
+    if venue.module is HL:
+        planner.assert_not_called()
+        resolve.assert_called_once()
+        balance_read.assert_called_once()
+
+        assert (
+            balance_read.call_args.args[1]["operation"]
+            == "balance"
+        )
 
     assert execution_id == venue.execution_id
     assert result is not None
@@ -710,3 +780,108 @@ def test_webtrade_confirm_actual_adapter(
 
     # Rendering must not trigger another submission.
     desk.execute.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["changed_constraints", "insufficient_balance"],
+)
+def test_confirmed_hyperliquid_spot_rejects_changes(
+    venue, monkeypatch, scenario
+):
+    if venue.module is not HL:
+        pytest.skip("Hyperliquid-specific confirmation")
+
+    instrument = deepcopy(venue.request["instrument"])
+
+    request = {
+        "operation": "spot_ladder",
+        "exchange": venue.module.name,
+        "account": venue.account,
+        "chain": "",
+        "symbol": instrument["symbol"],
+        "side": "BUY",
+        "distribution": "uniform",
+        "start_price": "40000",
+        "end_price": "39600",
+        "total_amount": "1990",
+        "order_count": "5",
+    }
+
+    preview = {
+        "instrument": deepcopy(instrument),
+        "children": [
+            {
+                "price": child["price"],
+                "size": child["quantity"],
+            }
+            for child in venue.request["children"]
+        ],
+        "base": instrument["base"],
+        "quote": instrument["quote"],
+        "required_asset": instrument["quote"],
+        "required": "1990",
+        "available": "1000000",
+        "unused_amount": "0",
+        "total_size": "0.05",
+        "total_notional": "1990",
+        "vwap": "39800",
+    }
+
+    stored = {
+        "operation": "spot_ladder",
+        "_web_spot_ladder_request": deepcopy(request),
+        "_web_spot_ladder_preview": deepcopy(preview),
+    }
+
+    fresh = deepcopy(instrument)
+
+    if scenario == "changed_constraints":
+        fresh["price_tick"] = "1"
+
+    desk = Mock()
+
+    desk.capabilities.return_value = [
+        "new_order",
+        "resolve_instrument",
+        "balance",
+        "ladder",
+    ]
+
+    monkeypatch.setattr(
+        W,
+        "resolve_spot_instrument",
+        Mock(return_value=fresh),
+    )
+
+    monkeypatch.setattr(
+        W,
+        "spot_checked_read",
+        Mock(return_value=SimpleNamespace(
+            success=True,
+            operation="balance",
+            exchange=venue.module.name,
+            account=venue.account,
+            data={
+                "assets": [{
+                    "asset": instrument["quote"],
+                    "free": "1",
+                }]
+            },
+        )),
+    )
+
+    planner = Mock(
+        side_effect=AssertionError(
+            "Confirmation must not recalculate"
+        )
+    )
+
+    monkeypatch.setattr(
+        W, "prepare_spot_ladder", planner
+    )
+
+    W.execute_confirmed_spot_ladder(desk, stored)
+
+    desk.execute.assert_not_called()
+    planner.assert_not_called()

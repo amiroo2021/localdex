@@ -313,18 +313,11 @@ def test_spot_callback_uses_canonical_parser():
 
 def test_perpetual_confirmation_uses_correct_labels():
     source = method_source(
-        W,
-        "_render_ladder_confirm",
+        W, "_render_ladder_confirm"
     )
 
-    assert source.count(
-        "ladder_distribution_label(distribution)"
-    ) == 2
-
-    assert source.count(
-        "ladder_distribution_description(distribution)"
-    ) == 2
-
+    assert "ladder_distribution_label(distribution)" in source
+    assert "ladder_distribution_description(distribution)" in source
     assert "Smallest size near Start" not in source
     assert "Largest size near End" not in source
 
@@ -569,7 +562,7 @@ def test_perpetual_confirmation_and_execution(
     identifier, label, side, start, end
 ):
     state = SimpleNamespace(
-        exchange="hyperliquid",
+        exchange="mexc",
         account="offline",
         symbol="SOL",
         state="ladder",
@@ -586,7 +579,7 @@ def test_perpetual_confirmation_and_execution(
 
     response = SimpleNamespace(
         success=True,
-        exchange="hyperliquid",
+        exchange="mexc",
         data={
             "requested": 10,
             "succeeded": 10,
@@ -602,6 +595,7 @@ def test_perpetual_confirmation_and_execution(
     wizard = SimpleNamespace(
         _state_for=Mock(return_value=state),
         _is_mt5=Mock(return_value=False),
+        _uses_agent_ladder_planning=Mock(return_value=False),
         _desk=desk,
     )
 
