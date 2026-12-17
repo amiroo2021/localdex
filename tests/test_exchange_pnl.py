@@ -47,12 +47,12 @@ class Desk:
         )
 
 
-def snapshot_for(rows):
+def snapshot_for(rows, exchange="bulk"):
     accounts = [Account(a, a) for a in rows]
     desk = Desk(rows)
 
     snapshot = collect_positions_orders(
-        desk, "bulk", accounts
+        desk, exchange, accounts
     )
 
     assert len(desk.requests) == len(accounts)
@@ -93,14 +93,14 @@ def test_aggregate_pnl():
     )
 
 
-def test_separate_currencies():
+def test_combined_usd_stablecoins():
     snap = snapshot_for({
         "a": ("100", "USDC"),
         "b": ("-25", "USDT"),
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+100.00 USDC / -25.00 USDT"
+        "+100.00 USDC -25.00 USDT; Total: +75.00 USD"
     )
 
 
@@ -159,3 +159,98 @@ def test_pnl_does_not_change_confirmation():
     assert "-250.00 USDC" in position_group_label(
         group, 1
     )
+
+
+def test_multiple_usd_equivalent_units():
+    snap = snapshot_for({
+        "a": ("100", "USDC"),
+        "b": ("-25", "usdt"),
+        "c": ("50", "USDG"),
+        "d": ("-10", "USD"),
+        "e": ("5", "DAI"),
+    })
+
+    assert position_pnl_text(snap.positions[0]) == (
+        "+100.00 USDC -25.00 USDT +50.00 USDG -10.00 USD +5.00 DAI; Total: +120.00 USD"
+    )
+
+
+def test_lighter_missing_pnl_units():
+    snap = snapshot_for({
+        "a": ("100", None),
+        "b": ("-25", None),
+        "c": ("50", None),
+    }, exchange="lighter")
+
+    assert position_pnl_text(snap.positions[0]) == (
+        "+125.00 USD"
+    )
+
+
+def test_non_usd_currency_remains_separate():
+    snap = snapshot_for({
+        "a": ("100", "USDC"),
+        "b": ("0.25", "BTC"),
+    })
+
+    assert position_pnl_text(snap.positions[0]) == (
+        "+0.25 BTC / +100.00 USDC"
+    )
+
+
+def test_lighter_explicit_currency_has_priority():
+    snap = snapshot_for({
+        "a": ("0.25", "BTC"),
+        "b": ("100", None),
+    }, exchange="lighter")
+
+    assert position_pnl_text(snap.positions[0]) == (
+        "+0.25 BTC / +100.00 USD"
+    )
+
+
+def test_lighter_failed_account_remains_partial():
+    snap = snapshot_for({
+        "a": ("100", None),
+        "b": None,
+    }, exchange="lighter")
+
+    assert position_pnl_text(
+        snap.positions[0], snap.position_failures
+    ) == "+100.00 USD [partial]"
+
+
+def test_usdc_usdg_signed_total():
+    snap = snapshot_for({
+        "a": ("34", "USDC"),
+        "b": ("-11", "USDG"),
+    })
+
+    assert position_pnl_text(snap.positions[0]) == (
+        "+34.00 USDC -11.00 USDG; Total: +23.00 USD"
+    )
+
+
+def test_stablecoin_zero_net_total():
+    snap = snapshot_for({
+        "a": ("34", "USDC"),
+        "b": ("-34", "USDT"),
+    })
+
+    assert position_pnl_text(snap.positions[0]) == (
+        "+34.00 USDC -34.00 USDT; Total: +0.00 USD"
+    )
+
+
+def test_mixed_stablecoins_with_unknown_currency():
+    snap = snapshot_for({
+        "a": ("34", "USDC"),
+        "b": ("-11", "USDG"),
+        "c": ("100", None),
+    })
+
+    text = position_pnl_text(snap.positions[0])
+
+    assert "Total: +23.00 USD" in text
+    assert "unit unconfirmed" in text
+    assert "[partial]" in text

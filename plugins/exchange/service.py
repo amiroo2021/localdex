@@ -275,8 +275,15 @@ class PositionGroup:
         )
 
 
-def position_pnl_unit(response, row):
-    """Use existing response metadata; never guess a currency."""
+_USD_EQUIVALENT_PNL_UNITS = frozenset({
+    "USD", "USDC", "USDT", "USDG", "USDE",
+    "USDS", "DAI", "FDUSD", "PYUSD", "USDP",
+    "TUSD", "GUSD", "USDD", "RLUSD",
+})
+
+
+def position_pnl_unit(response, row, exchange=""):
+    """Resolve PnL denomination from metadata or known venue semantics."""
     data = field_value(response, "data") or {}
 
     candidates = (
@@ -302,6 +309,11 @@ def position_pnl_unit(response, row):
         if unit and unit not in {"?", "UNKNOWN", "NONE"}:
             return unit
 
+    # Lighter perpetual PnL is USD-denominated.
+    # Its positions response may omit currency metadata.
+    if str(exchange or "").strip().lower() == "lighter":
+        return "USD"
+
     return ""
 
 
@@ -321,6 +333,7 @@ def position_pnl_text(group, failures=(), account=None):
     )
 
     totals = defaultdict(Decimal)
+    usd_components = defaultdict(Decimal)
     unknown = []
     missing = 0
 
@@ -342,16 +355,45 @@ def position_pnl_text(group, failures=(), account=None):
             unknown.append(value)
             continue
 
-        normalized, factor = _monetary_normalization(
-            "", unit
-        )
+        unit = str(unit).strip().upper()
+
+        if unit in _USD_EQUIVALENT_PNL_UNITS:
+            # Preserve original currency subtotals.
+            # Nominal USD-equivalent reporting, not live FX.
+            usd_components[unit] += value
+            normalized, factor = "USD", Decimal("1")
+        else:
+            normalized, factor = _monetary_normalization(
+                "", unit
+            )
 
         totals[normalized] += value * factor
 
-    parts = [
-        f"{value:+,.2f} {unit}"
-        for unit, value in sorted(totals.items())
-    ]
+    parts = []
+
+    for unit, value in sorted(totals.items()):
+        if unit == "USD" and usd_components:
+            if len(usd_components) == 1:
+                original_unit, subtotal = next(
+                    iter(usd_components.items())
+                )
+                if subtotal == value:
+                    parts.append(
+                        f"{subtotal:+,.2f} {original_unit}"
+                    )
+                else:
+                    parts.append(f"{value:+,.2f} USD")
+            else:
+                breakdown = " ".join(
+                    f"{subtotal:+,.2f} {currency}"
+                    for currency, subtotal
+                    in usd_components.items()
+                )
+                parts.append(
+                    f"{breakdown}; Total: {value:+,.2f} USD"
+                )
+        else:
+            parts.append(f"{value:+,.2f} {unit}")
 
     # Unknown currencies must not be silently combined.
     if len(unknown) == 1:
@@ -451,7 +493,7 @@ def collect_positions_orders(desk, exchange, accounts):
 
             positions[key].members.append((account, row))
             positions[key].pnl_units[(account, id(row))] = (
-                position_pnl_unit(response, row)
+                position_pnl_unit(response, row, exchange)
             )
 
         for row in response.order_groups or []:
