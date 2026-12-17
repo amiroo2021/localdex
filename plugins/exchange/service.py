@@ -171,6 +171,35 @@ def display_number(value):
     return text
 
 
+def display_price(value):
+    """Format weighted prices for display without changing calculations."""
+    number = decimal_value(value)
+
+    if number is None or not number.is_finite():
+        return display_number(None)
+
+    magnitude = abs(number)
+
+    if magnitude == 0:
+        return "0"
+
+    if magnitude >= Decimal("100"):
+        places = 2
+    elif magnitude >= Decimal("1"):
+        places = 4
+    elif magnitude >= Decimal("0.1"):
+        places = 6
+    else:
+        places = 5 - magnitude.adjusted()
+
+    text = format(number, f".{places}f")
+
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+
+    return text
+
+
 def weighted_statistics(members, size_field, price_field):
     size = Decimal("0")
     notional = Decimal("0")
@@ -592,7 +621,7 @@ def render_positions_orders(snapshot):
             f"Accounts: "
             f"{len(group.accounts)}/{total_accounts}",
             f"Size: {display_number(size)} "
-            f"Entry: {display_number(entry)}",
+            f"Entry: {display_price(entry)}",
             "PnL: " + position_pnl_text(
                 group, snapshot.position_failures
             ),
@@ -619,7 +648,7 @@ def render_positions_orders(snapshot):
         lines.extend([
             order_group_label(group, total_accounts),
             f"Size: {display_number(size)} "
-            f"VWAP: {display_number(vwap)}",
+            f"VWAP: {display_price(vwap)}",
             f"Range: {display_number(low)}"
             f"-{display_number(high)}",
             "",
@@ -642,9 +671,7 @@ def render_cancel_confirmation(snapshot, group):
     size, vwap = group.statistics
     low, high = group.price_range
 
-    vwap_text = (
-        f"{vwap:,.2f}" if vwap is not None else "—"
-    )
+    vwap_text = display_price(vwap)
 
     size_text = (
         f"{size:,.8f}".rstrip("0").rstrip(".")
@@ -1362,7 +1389,7 @@ def render_position_detail(snapshot, group):
         f"{group.symbol} {side}",
         "",
         f"Total size: {display_number(size)}",
-        f"Average entry: {display_number(entry)}",
+        f"Average entry: {display_price(entry)}",
         "Aggregated PnL: " + position_pnl_text(
             group, snapshot.position_failures
         ),
