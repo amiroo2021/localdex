@@ -60,6 +60,7 @@ logger = logging.getLogger(__name__)
 name = "qfex"
 DEFAULT_API_BASE = "https://api.qfex.com"
 API_TIMEOUT_SECONDS = 20
+LADDER_ABSOLUTE_MAX_ORDERS = 200
 DEFAULT_UNIT = "USDT"
 
 _PATH_SUBACCOUNT_BALANCE = "/user/subaccounts/balance"
@@ -483,6 +484,137 @@ def _ws_auth_payload(credentials: Mapping[str, str]) -> dict[str, Any]:
     if account_id:
         params["account_id"] = account_id
     return {"type": "auth", "params": params}
+
+
+
+def _ws_open_authenticated(credentials):
+    import websocket
+
+    ws_url = str(credentials.get("ws_url") or DEFAULT_WS_URL)
+    public_key = str(credentials.get("public_key") or "")
+
+    if public_key and "api_key=" not in ws_url:
+        sep = "&" if "?" in ws_url else "?"
+        ws_url = (
+            f"{ws_url}{sep}"
+            + urllib.parse.urlencode({"api_key": public_key})
+        )
+
+    ws = websocket.create_connection(
+        ws_url, timeout=API_TIMEOUT_SECONDS
+    )
+
+    try:
+        ws.settimeout(API_TIMEOUT_SECONDS)
+        ws.send(json.dumps(
+            _ws_auth_payload(credentials),
+            separators=(",", ":"),
+        ))
+
+        deadline = time.monotonic() + API_TIMEOUT_SECONDS
+
+        while time.monotonic() < deadline:
+            msg = json.loads(ws.recv())
+
+            if not isinstance(msg, dict):
+                continue
+
+            if "err" in msg:
+                err = msg.get("err") or {}
+                raise RuntimeError(
+                    str(err.get("message") or err.get("error_code") or err)
+                )
+
+            if msg.get("authenticated") is False:
+                raise RuntimeError("QFEX authentication rejected")
+
+            if msg.get("authenticated") is True:
+                ws.send(json.dumps({
+                    "type": "subscribe",
+                    "params": {
+                        "channels": ["order_responses"],
+                    },
+                }, separators=(",", ":")))
+
+                subscription_deadline = (
+                    time.monotonic() + API_TIMEOUT_SECONDS
+                )
+
+                while time.monotonic() < subscription_deadline:
+                    ws.settimeout(max(
+                        0.1,
+                        subscription_deadline - time.monotonic(),
+                    ))
+
+                    reply = json.loads(ws.recv())
+
+                    if not isinstance(reply, Mapping):
+                        continue
+
+                    if "err" in reply:
+                        raise RuntimeError(
+                            "QFEX order response subscription rejected"
+                        )
+
+                    if reply.get("subscribed") == "order_responses":
+                        ws.settimeout(API_TIMEOUT_SECONDS)
+                        return ws
+
+                raise RuntimeError(
+                    "QFEX order response subscription timed out"
+                )
+
+        raise RuntimeError("QFEX authentication timed out")
+
+    except BaseException:
+        try:
+            ws.close()
+        except Exception:
+            pass
+        raise
+
+
+def _ws_cancel_on_session(ws, command):
+    target_id = str(command["params"]["order_id"])
+
+    ws.send(json.dumps(
+        dict(command), separators=(",", ":")
+    ))
+
+    deadline = time.monotonic() + API_TIMEOUT_SECONDS
+
+    while time.monotonic() < deadline:
+        ws.settimeout(max(
+            0.1, deadline - time.monotonic()
+        ))
+        msg = json.loads(ws.recv())
+
+        if not isinstance(msg, dict):
+            continue
+
+        if "err" in msg:
+            err = msg.get("err") or {}
+            raise RuntimeError(
+                str(err.get("message") or err.get("error_code") or err)
+            )
+
+        row = msg.get("order_response")
+
+        if isinstance(row, Mapping):
+            response_id = str(row.get("order_id") or "")
+
+            if response_id == target_id:
+                return msg
+
+            if response_id:
+                continue
+
+        if "ack" in msg:
+            # ACK is provisional. Final order retrieval
+            # determines whether cancellation succeeded.
+            return msg
+
+    raise RuntimeError("QFEX cancellation response timed out")
 
 
 def _ws_command(credentials: Mapping[str, str], command: Mapping[str, Any], expect: Optional[set[str]] = None) -> Dict[str, Any]:
@@ -996,7 +1128,7 @@ def _build_qfex_ladder_plan(
         validate_ladder_child_math,
     )
 
-    if not 1 <= count <= 100:
+    if not 1 <= count <= LADDER_ABSOLUTE_MAX_ORDERS:
         raise ValueError("Invalid QFEX ladder order count")
 
     if not all(
@@ -1144,6 +1276,179 @@ def _build_qfex_ladder_plan(
     return prices, sizes
 
 
+
+def _qfex_ladder_recv(ws, expected, client_id=None):
+    """Read a correlated response without replaying writes."""
+    deadline = time.monotonic() + API_TIMEOUT_SECONDS
+
+    while time.monotonic() < deadline:
+        ws.settimeout(max(
+            0.1, deadline - time.monotonic()
+        ))
+        msg = json.loads(ws.recv())
+
+        if not isinstance(msg, Mapping):
+            continue
+
+        if "err" in msg:
+            err = msg.get("err") or {}
+            code = (
+                err.get("error_code")
+                if isinstance(err, Mapping)
+                else None
+            )
+            raise RuntimeError(
+                f"QFEX command rejected: {code or 'UNKNOWN'}"
+            )
+
+        if expected not in msg:
+            continue
+
+        row = msg[expected]
+
+        if client_id is not None:
+            if not isinstance(row, Mapping):
+                continue
+
+            if str(row.get("client_order_id") or "") != client_id:
+                continue
+
+        return row
+
+    raise RuntimeError(
+        f"QFEX timeout waiting for {expected}"
+    )
+
+
+class _QfexLadderSession:
+    """One authenticated connection for a complete ladder."""
+
+    def __init__(self, credentials):
+        self.credentials = credentials
+        self.ws = None
+        self.broken = False
+
+    def __enter__(self):
+        self.ws = _ws_open_authenticated(self.credentials)
+
+        try:
+            self.ws.send(json.dumps({
+                "type": "cancel_on_disconnect",
+                "params": {
+                    "cancel_on_disconnect": False,
+                },
+            }, separators=(",", ":")))
+
+            _qfex_ladder_recv(self.ws, "ack")
+
+            return self
+
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *args):
+        if self.ws is not None:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+            finally:
+                self.ws = None
+
+    def submit(self, account, request):
+        native = _native_symbol(request["symbol"])
+        side = _qfex_side(request["side"])
+        volume = Decimal(request["volume"])
+        price = Decimal(request["price"])
+        client_id = request["client_order_id"]
+
+        if self.broken:
+            return make_failure(
+                operation="new_order",
+                exchange=name,
+                account=account,
+                code="NOT_SUBMITTED",
+                message="QFEX session stopped after uncertain submission.",
+            )
+
+        command = {
+            "type": "add_order",
+            "params": {
+                "symbol": native,
+                "side": side,
+                "order_type": "LIMIT",
+                "order_time_in_force": "GTC",
+                "quantity": float(volume),
+                "price": float(price),
+                "client_order_id": client_id,
+            },
+        }
+
+        try:
+            self.ws.send(json.dumps(
+                command, separators=(",", ":")
+            ))
+
+            row = _qfex_ladder_recv(
+                self.ws,
+                "order_response",
+                client_id,
+            )
+
+            status = str(row.get("status") or "").upper()
+
+            accepted = status in {
+                "ACK",
+                "OPEN",
+                "NEW",
+                "PARTIALLY_FILLED",
+                "FILLED",
+            }
+
+            result = CanonicalOrderResult(
+                symbol=_display_symbol(native),
+                side=request["side"],
+                order_type="limit",
+                requested_volume=_format_decimal(volume),
+                requested_price=_format_decimal(price),
+                submitted_volume=_format_decimal(volume),
+                submitted_price=_format_decimal(price),
+                verified=accepted,
+                status="success" if accepted else "failed",
+                exchange_order_id=row.get("order_id"),
+                client_order_id=client_id,
+            )
+
+            if accepted:
+                return make_success(
+                    operation="new_order",
+                    exchange=name,
+                    account=account,
+                    order=result,
+                )
+
+            return make_failure(
+                operation="new_order",
+                exchange=name,
+                account=account,
+                code="ORDER_FAILED",
+                message=status or "Unknown QFEX order status",
+                order=result,
+            )
+
+        except Exception as exc:
+            self.broken = True
+
+            return make_failure(
+                operation="new_order",
+                exchange=name,
+                account=account,
+                code="SUBMISSION_UNCERTAIN",
+                message=_redact(exc, self.credentials),
+            )
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -1171,8 +1476,8 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         )
     ):
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="symbol, side, order_count, total_volume, start_price and end_price must be valid positive values.")
-    if count > 100:
-        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="order_count exceeds safety cap (100).")
+    if count > LADDER_ABSOLUTE_MAX_ORDERS:
+        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message=f"order_count exceeds safety cap ({LADDER_ABSOLUTE_MAX_ORDERS}).")
     if count > 1 and side_in == "buy" and not (end < start):
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="INVALID_REQUEST", message="For a BUY ladder, end_price must be lower than start_price.")
     if count > 1 and side_in == "sell" and not (end > start):
@@ -1196,49 +1501,159 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         child_ids: list[str | int] = []
         submitted_volume = Decimal("0")
         first_error = ""
-        for idx, (price, size) in enumerate(zip(prices, sizes)):
-            child_client_id = uuid.uuid4().hex[:32]
-            resp = _new_order(
-                credentials["account"],
-                {
-                    "symbol": native,
-                    "side": side_in,
-                    "volume": _format_decimal(size),
-                    "price": _format_decimal(price),
-                    "client_order_id": child_client_id,
-                },
-            )
-            ok = bool(resp.success and resp.order is not None and resp.order.verified)
-            order_id = resp.order.exchange_order_id if resp.order is not None else None
-            if ok:
-                if order_id is not None:
-                    child_ids.append(order_id)
-                submitted_volume += size
-            elif not first_error:
-                first_error = resp.error.message if resp.error else "child order failed"
-            batches.append(
-                {
-                    "index": idx,
-                    "price": _format_decimal(price),
-                    "size": _format_decimal(size),
-                    "ok": ok,
-                    "order_id": order_id,
-                    "client_order_id": child_client_id,
-                    "error": None if ok else (resp.error.message if resp.error else "failed"),
-                }
-            )
-            from plugins.trade.ladder_progress import emit_progress
-            try:
-                emit_progress(
-                    request.get("on_progress"),
-                    status="submitting",
-                    placed=sum(1 for b in batches if b.get("ok")),
-                    total=count,
+        with _QfexLadderSession(credentials) as session:
+            for idx, (price, size) in enumerate(zip(prices, sizes)):
+                child_client_id = uuid.uuid4().hex[:32]
+                resp = session.submit(
+                    credentials["account"],
+                    {
+                        "symbol": native,
+                        "side": side_in,
+                        "volume": _format_decimal(size),
+                        "price": _format_decimal(price),
+                        "client_order_id": child_client_id,
+                    },
                 )
-            except Exception:
-                # Progress is observational only.
-                pass
+                ok = bool(resp.success and resp.order is not None and resp.order.verified)
+                order_id = resp.order.exchange_order_id if resp.order is not None else None
+                if ok:
+                    if order_id is not None:
+                        child_ids.append(order_id)
+                    submitted_volume += size
+                elif not first_error:
+                    first_error = resp.error.message if resp.error else "child order failed"
+                batches.append(
+                    {
+                        "index": idx,
+                        "price": _format_decimal(price),
+                        "size": _format_decimal(size),
+                        "ok": ok,
+                        "order_id": order_id,
+                        "client_order_id": child_client_id,
+                        "error": None if ok else (resp.error.message if resp.error else "failed"),
+                    }
+                )
+                from plugins.trade.ladder_progress import emit_progress
+                try:
+                    emit_progress(
+                        request.get("on_progress"),
+                        status="submitting",
+                        placed=sum(1 for b in batches if b.get("ok")),
+                        total=count,
+                    )
+                except Exception:
+                    # Progress is observational only.
+                    pass
+
+        # ACK is provisional. Independently reconcile submitted
+        # children by their unique client order IDs.
+        try:
+            time.sleep(1.0)
+
+            verify_payload = _ws_command(
+                credentials,
+                {
+                    "type": "get_user_orders",
+                    "params": {
+                        "limit": 500,
+                        "offset": 0,
+                        "symbol": native,
+                    },
+                },
+                expect={"all_orders_response"},
+            )
+
+            container = verify_payload.get("all_orders_response")
+
+            if not isinstance(container, Mapping):
+                raise RuntimeError("Invalid QFEX order snapshot")
+
+            rows = container.get("orders")
+
+            if not isinstance(rows, list):
+                raise RuntimeError("Missing QFEX order rows")
+
+            by_client = {
+                str(row.get("client_order_id") or ""): row
+                for row in rows
+                if isinstance(row, Mapping)
+                and str(row.get("symbol") or "").upper() == native
+                and str(row.get("side") or "").upper() == side_q
+            }
+
+            child_ids = []
+            submitted_volume = Decimal("0")
+
+            for batch in batches:
+                row = by_client.get(batch["client_order_id"])
+                status = (
+                    str(row.get("status") or "").upper()
+                    if row is not None else ""
+                )
+
+                confirmed = (
+                    row is not None
+                    and (
+                        _is_open_order(row)
+                        or status == "FILLED"
+                    )
+                    and status not in {
+                        "REJECTED",
+                        "CANCELLED",
+                        "EXPIRED",
+                        "IOC_CANCELLED",
+                        "NOT_FOUND",
+                        "NO_SUCH_ORDER",
+                    }
+                )
+
+                batch["ok"] = confirmed
+
+                if confirmed:
+                    batch["error"] = None
+                    batch["order_id"] = row.get("order_id")
+
+                    if batch["order_id"] is not None:
+                        child_ids.append(batch["order_id"])
+
+                    submitted_volume += Decimal(batch["size"])
+
+                else:
+                    batch["error"] = (
+                        batch.get("error")
+                        or status
+                        or "Order acceptance not independently verified"
+                    )
+
+        except Exception as exc:
+            first_error = (
+                "QFEX ladder verification pending: "
+                + _redact(exc, credentials)
+            )
+
+            child_ids = []
+            submitted_volume = Decimal("0")
+
+            for batch in batches:
+                batch["ok"] = False
+                batch["error"] = (
+                    batch.get("error") or first_error
+                )
+
         submitted = sum(1 for b in batches if b.get("ok"))
+
+        unverified = [
+            b for b in batches if not b.get("ok")
+        ]
+
+        if unverified:
+            first_error = (
+                f"Verified {submitted}/{count} QFEX orders. "
+                "Some orders may already exist on the exchange. "
+                "Refresh open orders before submitting again. "
+                + (first_error or "")
+            )
+
         verified = submitted == count
         partial = submitted not in {0, count}
         result = CanonicalLadderResult(
@@ -1280,40 +1695,120 @@ def _cancel_order_group(account: str, request: Mapping[str, Any]) -> CanonicalRe
         targets = [r for r in _extract_order_rows(orders_payload) if str(r.get("symbol") or "").upper() == native and str(r.get("side") or "").upper() == side_q and _is_open_order(r)]
         batches: list[dict[str, Any]] = []
         cancelled_ids: set[str] = set()
-        uncertain_ids: set[str] = set()
-        for row in targets:
-            order_id = str(row.get("order_id") or "").strip()
-            if not order_id:
-                continue
-            command = {"type": "cancel_order", "params": {"symbol": native, "order_id": order_id, "cancel_order_id_type": "order_id"}}
-            status = ""
-            ok = False
-            try:
-                response = _ws_command(credentials, command, expect={"order_response", "ack"})
-                if isinstance(response.get("order_response"), Mapping):
-                    status = str(response["order_response"].get("status") or "").upper()
-                ok = status in {"CANCELLED", "ACK", "NO_SUCH_ORDER", "NOT_FOUND"} or "ack" in response
-            except Exception as exc:  # noqa: BLE001
-                status = f"VERIFY_AFTER_ERROR: {_redact(exc, credentials)}"
-                uncertain_ids.add(order_id)
-            if ok:
-                cancelled_ids.add(order_id)
-            batches.append({"order_id": order_id, "ok": ok, "status": status or ("ACK" if ok else "")})
 
-        if uncertain_ids:
-            verify_payload = _ws_command(credentials, {"type": "get_user_orders", "params": {"limit": 500, "offset": 0, "symbol": native}}, expect={"all_orders_response"})
-            still_open = {
-                str(r.get("order_id") or "").strip()
-                for r in _extract_order_rows(verify_payload)
-                if str(r.get("symbol") or "").upper() == native
-                and str(r.get("side") or "").upper() == side_q
-                and _is_open_order(r)
+        target_ids = [
+            str(row.get("order_id") or "").strip()
+            for row in targets
+        ]
+
+        if any(not oid for oid in target_ids):
+            raise RuntimeError("QFEX target order ID missing")
+
+        if len(set(target_ids)) != len(target_ids):
+            raise RuntimeError("Duplicate QFEX target order IDs")
+
+        # A full page may indicate incomplete order discovery.
+        if len(_extract_order_rows(orders_payload)) >= 500:
+            raise RuntimeError(
+                "QFEX order snapshot may be truncated"
+            )
+
+        ws = None
+        stopped = False
+
+        try:
+            if target_ids:
+                ws = _ws_open_authenticated(credentials)
+
+            for order_id in target_ids:
+                if stopped:
+                    batches.append({
+                        "order_id": order_id,
+                        "ok": False,
+                        "status": "NOT_SUBMITTED",
+                    })
+                    continue
+
+                command = {
+                    "type": "cancel_order",
+                    "params": {
+                        "symbol": native,
+                        "order_id": order_id,
+                        "cancel_order_id_type": "order_id",
+                    },
+                }
+
+                try:
+                    response = _ws_cancel_on_session(ws, command)
+                    row = response.get("order_response")
+
+                    status = (
+                        str(row.get("status") or "").upper()
+                        if isinstance(row, Mapping)
+                        else "ACK"
+                    )
+
+                except Exception as exc:
+                    status = (
+                        "VERIFY_AFTER_ERROR: "
+                        + _redact(exc, credentials)
+                    )
+                    stopped = True
+
+                batches.append({
+                    "order_id": order_id,
+                    "ok": False,
+                    "status": status,
+                })
+
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+        # Independently verify every original target.
+        if target_ids:
+            verify_payload = _ws_command(
+                credentials,
+                {
+                    "type": "get_user_orders",
+                    "params": {
+                        "limit": 500,
+                        "offset": 0,
+                        "symbol": native,
+                    },
+                },
+                expect={"all_orders_response"},
+            )
+
+            verify_rows = _extract_order_rows(verify_payload)
+
+            if len(verify_rows) >= 500:
+                raise RuntimeError(
+                    "QFEX verification snapshot may be truncated"
+                )
+
+            # Require positive terminal-state evidence.
+            # Do not assume an omitted order was cancelled.
+            terminal_ids = {
+                str(row.get("order_id") or "").strip()
+                for row in verify_rows
+                if str(row.get("symbol") or "").upper() == native
+                and str(row.get("side") or "").upper() == side_q
+                and str(row.get("status") or "").upper()
+                in {
+                    "CANCELLED", "IOC_CANCELLED",
+                }
             }
+
             for batch in batches:
-                order_id = str(batch.get("order_id") or "")
-                if order_id in uncertain_ids and order_id not in still_open:
+                order_id = batch["order_id"]
+
+                if order_id in terminal_ids:
                     batch["ok"] = True
-                    batch["status"] = "CONFIRMED_ABSENT"
+                    batch["status"] = "CONFIRMED_TERMINAL"
                     cancelled_ids.add(order_id)
 
         cancelled = len(cancelled_ids)

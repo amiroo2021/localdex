@@ -46,7 +46,7 @@ def plan(**overrides):
 
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
 @pytest.mark.parametrize("side", ["buy", "sell"])
-@pytest.mark.parametrize("count", [1, 2, 10, 50, 100])
+@pytest.mark.parametrize("count", [1, 2, 10, 50, 100, 200])
 def test_complete_ladder(distribution, side, count):
     start, end = (
         (D("100"), D("90"))
@@ -231,7 +231,7 @@ def test_compatibility_allocator():
 
 @pytest.mark.parametrize("overrides", [
     {"count": 0},
-    {"count": 101},
+    {"count": 201},
     {"total": D("0")},
     {"total": D("NaN")},
     {"total": D("Infinity")},
@@ -414,10 +414,58 @@ def offline_agent(monkeypatch):
 
     submit = Mock(side_effect=fake_order)
 
+    confirmed_rows = []
+
+    class OfflineSession:
+        def __init__(self, credentials):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, account, payload):
+            result = submit(account, payload)
+
+            if (
+                result.success
+                and result.order is not None
+                and result.order.verified
+            ):
+                confirmed_rows.append({
+                    "symbol": payload["symbol"],
+                    "side": payload["side"].upper(),
+                    "client_order_id": payload["client_order_id"],
+                    "order_id": result.order.exchange_order_id,
+                    "status": "ACK",
+                    "quantity": payload["volume"],
+                    "quantity_remaining": payload["volume"],
+                })
+
+            return result
+
     monkeypatch.setattr(
         Q,
-        "_new_order",
-        submit,
+        "_QfexLadderSession",
+        OfflineSession,
+    )
+
+    monkeypatch.setattr(
+        Q,
+        "_ws_command",
+        lambda *args, **kwargs: {
+            "all_orders_response": {
+                "orders": confirmed_rows,
+            },
+        },
+    )
+
+    monkeypatch.setattr(
+        Q.time,
+        "sleep",
+        lambda seconds: None,
     )
 
     return row, metadata, submit
@@ -567,7 +615,7 @@ def test_unverified_child_not_counted(offline_agent):
     {"start_price": "NaN"},
     {"end_price": "Infinity"},
     {"end_price": "110"},
-    {"order_count": 101},
+    {"order_count": 201},
     {"order_count": "1.5"},
     {"side": "invalid"},
     {"distribution": "unsupported"},
@@ -669,3 +717,48 @@ def test_single_child_submission(offline_agent):
 
     assert D(payload["price"]) == D("100")
     assert D(payload["volume"]) == D("1")
+
+
+def test_200_child_execution(offline_agent):
+    _, _, submit = offline_agent
+
+    result = Q._ladder(
+        "offline-test",
+        request(
+            order_count=200,
+            total_volume="200",
+        ),
+    )
+
+    assert result.error is None
+    assert result.ladder.verified
+    assert result.ladder.submitted_order_count == 200
+    assert submit.call_count == 200
+
+    ids = {
+        call.args[1]["client_order_id"]
+        for call in submit.call_args_list
+    }
+
+    assert len(ids) == 200
+
+
+def test_reconciliation_failure_warns_against_replay(
+    offline_agent, monkeypatch
+):
+    _, _, submit = offline_agent
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("snapshot unavailable")
+
+    monkeypatch.setattr(Q, "_ws_command", unavailable)
+
+    result = Q._ladder(
+        "offline-test",
+        request(order_count=3, total_volume="3"),
+    )
+
+    assert result.error is not None
+    assert not result.ladder.verified
+    assert submit.call_count == 3
+    assert "may already exist" in result.error.message
