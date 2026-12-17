@@ -3459,7 +3459,7 @@ class TradeWizard:
                 "",
                 "☑ Ladder Successfully Placed",
                 f"Requested: {data.get('requested_order_count', ladder_obj.requested_order_count)} orders / {requested_volume}",
-                f"Confirmed: {data.get('confirmed_order_count', ladder_obj.accepted_child_count or 0)} orders / {confirmed_volume}",
+                f"Confirmed: {data.get('confirmed_order_count', (ladder_obj.accepted_child_count or 0) if ladder_obj is not None else 'unknown')} orders / {confirmed_volume}",
                 f"Unknown: {data.get('unknown_order_count', 0)}",
                 f"Failed: {data.get('failed_order_count', 0)}",
                 f"Unsubmitted: {data.get('unsubmitted_order_count', 0)}",
@@ -3473,7 +3473,7 @@ class TradeWizard:
                 "",
                 "⚠️ Ladder Partially Placed",
                 f"Requested: {requested} orders / {data.get('requested_volume') or ladder_obj.requested_volume}",
-                f"Confirmed placed: {data.get('confirmed_order_count', ladder_obj.accepted_child_count or 0)} orders / {data.get('confirmed_volume', ladder_obj.submitted_volume)}",
+                f"Confirmed placed: {data.get('confirmed_order_count', (ladder_obj.accepted_child_count or 0) if ladder_obj is not None else 'unknown')} orders / {data.get('confirmed_volume', ladder_obj.submitted_volume)}",
                 f"Unsubmitted: {data.get('unsubmitted_order_count', ladder_obj.not_attempted_child_count or 0)} orders / {data.get('unsubmitted_volume', '0')}",
                 f"Unknown: {data.get('unknown_order_count', ladder_obj.uncertain_child_count or 0)} orders / {data.get('unknown_volume', '0')}",
                 f"Failed: {data.get('failed_order_count', ladder_obj.rejected_child_count or 0)} orders / {data.get('failed_volume', '0')}",
@@ -3511,12 +3511,12 @@ class TradeWizard:
             lines.extend([
                 "",
                 headline,
-                f"Requested: {requested} orders / {data.get('requested_volume') or (ladder_obj.requested_volume if ladder_obj else '')}",
-                f"Confirmed placed: {data.get('confirmed_order_count', ladder_obj.accepted_child_count or 0)} orders / {data.get('confirmed_volume', ladder_obj.submitted_volume if ladder_obj is not None else '0')}",
-                f"Submitted but unverified: {data.get('unknown_order_count', ladder_obj.uncertain_child_count or 0)} orders / {data.get('unknown_volume', '0')}",
-                f"Definitively failed: {data.get('failed_order_count', ladder_obj.rejected_child_count or 0)} orders / {data.get('failed_volume', '0')}",
-                f"Unsubmitted: {data.get('unsubmitted_order_count', ladder_obj.not_attempted_child_count or 0)} orders / {data.get('unsubmitted_volume', '0')}",
-                f"Failed stage: {data.get('failed_stage') or 'verify'}",
+                f"Requested: {data.get('requested_order_count') or requested or request.get('order_count') or 'unknown'} orders / {data.get('requested_volume') or (ladder_obj.requested_volume if ladder_obj else None) or request.get('total_volume') or 'unknown'}",
+                f"Confirmed placed: {data.get('confirmed_order_count', (ladder_obj.accepted_child_count or 0) if ladder_obj is not None else 'unknown')} orders / {data.get('confirmed_volume', ladder_obj.submitted_volume if ladder_obj is not None else 'unknown')}",
+                f"Submitted but unverified: {data.get('unknown_order_count', (ladder_obj.uncertain_child_count or 0) if ladder_obj is not None else 'unknown')} orders / {data.get('unknown_volume', 'unknown')}",
+                f"Definitively failed: {data.get('failed_order_count', (ladder_obj.rejected_child_count or 0) if ladder_obj is not None else 'unknown')} orders / {data.get('failed_volume', 'unknown')}",
+                f"Unsubmitted: {data.get('unsubmitted_order_count', (ladder_obj.not_attempted_child_count or 0) if ladder_obj is not None else 'unknown')} orders / {data.get('unsubmitted_volume', 'unknown')}",
+                f"Failed stage: {data.get('failed_stage') or 'unknown'}",
             ])
             if data.get("verify_attempts") is not None:
                 lines.append(f"Verification attempts: {data.get('verify_attempts')}")
@@ -3537,6 +3537,18 @@ class TradeWizard:
                 lines.append(f"Code: {data.get('failure_code')}")
             if data.get("first_error"):
                 lines.append(f"Detail: {data.get('first_error')}")
+            if response.error is not None:
+                lines.extend(
+                    _render_error_lines(
+                        response.error,
+                        "Ladder submission failed.",
+                    )
+                )
+            if ladder_obj is None:
+                lines.append(
+                    "Execution outcome is not confirmed. "
+                    "Check existing orders and fills before retrying."
+                )
             failures = data.get("failures") if isinstance(data, dict) else None
             if isinstance(failures, list) and failures:
                 shown = failures[:5]
@@ -6414,6 +6426,53 @@ async def _dispatch_aftermath_ladder_in_background(
         screen: Optional[Screen] = None
 
         try:
+            # Show preflight immediately, before exchange calls.
+            # Resume must not imply that previous orders are absent.
+            try:
+                incomplete = ladder.get("incomplete")
+                if not isinstance(incomplete, dict):
+                    incomplete = {}
+
+                count = (
+                    ladder.get("order_count")
+                    or incomplete.get("order_count")
+                    or incomplete.get("requested_order_count")
+                    or "unknown"
+                )
+                volume = (
+                    ladder.get("total_volume")
+                    or incomplete.get("requested_volume")
+                    or "unknown"
+                )
+                symbol = (
+                    ladder.get("symbol")
+                    or incomplete.get("symbol")
+                    or state.symbol
+                    or ""
+                )
+
+                if suffix.rsplit(":", 1)[-1] == "resume":
+                    initial_text = (
+                        "Resuming Aftermath ladder…\n"
+                        "Checking previous execution and remaining orders…"
+                    )
+                else:
+                    initial_text = (
+                        f"Placing ladder: 0/{count} (0%)\n"
+                        "[░░░░░░░░░░]\n"
+                        f"Target volume: {volume} {symbol}\n"
+                        "Status: Checking market capacity and preparing orders…\n"
+                        "Elapsed: 0s"
+                    )
+
+                await asyncio.wait_for(
+                    _edit_query_text(query, initial_text, None),
+                    timeout=1.0,
+                )
+            except Exception:
+                # Telegram progress must never prevent execution.
+                pass
+
             screen = await observe_telegram_ladder(
                 query,
                 lambda: _WIZARD.handle_callback(chat_key, suffix),
