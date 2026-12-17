@@ -1054,7 +1054,16 @@ class TradeSpotWizard:
         state = self._state_for(chat_key)
         token = suffix[len("ladder_confirm:") :].strip() if suffix.startswith("ladder_confirm:") else ""
         if not token or token != (state.ladder_confirm_token or ""):
-            # Invalid token; re-render the preview untouched.
+            if str(state.exchange or "").lower() in {
+                "hyperliquid", "hyperliquid_spot"
+            }:
+                return Screen(
+                    "This ladder confirmation has expired. "
+                    "No orders were submitted by this confirmation. "
+                    "Return to the ladder preview before continuing.",
+                    [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)]],
+                    state.state,
+                )
             return self._render_ladder_preview(chat_key)
         if state.ladder_confirm_consumed:
             # Single-use: a second Confirm tap must NOT submit again.

@@ -2014,6 +2014,84 @@ def _payload_ok(payload: Any) -> bool:
     return status == "ok" or '"status": "ok"' in text or "resting" in text or "working" in text or "filled" in text
 
 
+
+def _bulk_ladder_acknowledgements(payload, count):
+    """Classify explicit child responses without assuming batch success."""
+    candidates = []
+
+    def visit(value):
+        if isinstance(value, Mapping):
+            for key, inner in value.items():
+                if key == "statuses" and isinstance(inner, list):
+                    candidates.append(inner)
+                elif isinstance(inner, (Mapping, list)):
+                    visit(inner)
+        elif isinstance(value, list):
+            for inner in value:
+                visit(inner)
+
+    visit(payload)
+
+    accepted = []
+    rejected = []
+    uncertain = []
+    order_ids = []
+
+    if len(candidates) != 1 or len(candidates[0]) != count:
+        return accepted, rejected, list(range(count)), order_ids
+
+    for index, child in enumerate(candidates[0]):
+        if not isinstance(child, Mapping):
+            uncertain.append(index)
+            continue
+
+        positive = [
+            key for key in ("resting", "working", "filled")
+            if key in child
+        ]
+        negative = [
+            key for key in ("error", "rejected", "failed")
+            if key in child
+        ]
+
+        if negative and not positive:
+            rejected.append(index)
+            continue
+
+        if len(positive) != 1 or negative:
+            uncertain.append(index)
+            continue
+
+        detail = child[positive[0]]
+
+        if not isinstance(detail, Mapping):
+            uncertain.append(index)
+            continue
+
+        ids = [
+            detail[key]
+            for key in ("orderId", "order_id", "oid", "id")
+            if isinstance(detail.get(key), (str, int))
+            and not isinstance(detail.get(key), bool)
+            and str(detail[key]).strip()
+        ]
+
+        if len(set(map(str, ids))) != 1:
+            uncertain.append(index)
+            continue
+
+        order_id = ids[0]
+
+        if str(order_id) in set(map(str, order_ids)):
+            uncertain.append(index)
+            continue
+
+        accepted.append(index)
+        order_ids.append(order_id)
+
+    return accepted, rejected, uncertain, order_ids
+
+
 def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     from plugins.trade.ladder_progress import emit_progress
     row = _find_market(credentials, request.get("symbol"))
@@ -2142,30 +2220,60 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             except Exception:
                 pass
 
-            ok = _payload_ok(payload)
-            batch_meta["ok"] = ok
-            batch_meta["bulk_status"] = _extract_status(payload) if isinstance(payload, Mapping) else None
-            if ok:
-                order_ids = _bulk_order_ids_from_payload(payload)
-                accepted_order_ids.extend(order_ids)
-                accepted_actions += len(batch_actions)
-                accepted_volume += sum((sz for _p, sz in batch_children), Decimal("0"))
-                try:
-                    emit_progress(
-                        request.get("on_progress"),
-                        status="submitting",
-                        placed=accepted_actions,
-                        total=requested,
-                    )
-                except Exception:
-                    # Progress is observational only.
-                    pass
-                batch_meta["accepted"] = len(batch_actions)
-                if order_ids:
-                    batch_meta["order_ids"] = order_ids
-            else:
-                text = json.dumps(payload, sort_keys=True)[:300]
-                batch_meta["error"] = _redact(text, credentials)
+            accepted, rejected, uncertain, order_ids = (
+                _bulk_ladder_acknowledgements(
+                    payload, len(batch_actions)
+                )
+            )
+
+            accepted_actions += len(accepted)
+            accepted_volume += sum(
+                (batch_children[index][1] for index in accepted),
+                Decimal("0"),
+            )
+            accepted_order_ids.extend(order_ids)
+
+            batch_meta.update({
+                "ok": len(accepted) == len(batch_actions),
+                "accepted": len(accepted),
+                "rejected": len(rejected),
+                "uncertain": len(uncertain),
+                "order_ids": order_ids,
+                "accepted_volume": _plain_decimal(sum(
+                    (batch_children[index][1] for index in accepted),
+                    Decimal("0"),
+                )),
+            })
+
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=accepted_actions,
+                total=requested,
+            )
+
+            if uncertain:
+                batch_meta["status_unknown"] = True
+                batches.append(batch_meta)
+
+                return _non_retry_safe_ladder_failure(
+                    account,
+                    reason=(
+                        "Bulk returned incomplete or ambiguous "
+                        "child acknowledgements. Check existing "
+                        "orders before submitting another ladder."
+                    ),
+                    accepted_count=accepted_actions,
+                    requested_count=requested,
+                    accepted_order_ids=accepted_order_ids,
+                    batch_plan=batch_plan,
+                    batches=batches,
+                )
+
+            if rejected:
+                batch_meta["error"] = (
+                    f"Bulk explicitly rejected {len(rejected)} children."
+                )
                 if first_error is None:
                     first_error = batch_meta["error"]
         except Exception as exc:  # noqa: BLE001

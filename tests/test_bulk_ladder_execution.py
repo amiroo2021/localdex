@@ -29,6 +29,21 @@ def request(count=100, distribution="uniform"):
     }
 
 
+
+def acknowledged(count, offset=0):
+    return {
+        "status": "ok",
+        "response": {
+            "data": {
+                "statuses": [
+                    {"resting": {"oid": f"order-{offset + i}"}}
+                    for i in range(count)
+                ]
+            }
+        },
+    }
+
+
 @pytest.fixture
 def offline(monkeypatch):
     def blocked(*args, **kwargs):
@@ -41,7 +56,11 @@ def offline(monkeypatch):
         bulk, "_find_market", Mock(return_value=MARKET)
     )
 
-    submit = Mock(return_value={"status": "ok"})
+    sequence = iter(range(0, 100000, 1000))
+    submit = Mock(
+        side_effect=lambda credentials, actions:
+            acknowledged(len(actions), next(sequence))
+    )
     sleep = Mock()
     live = Mock(return_value={})
     orders = Mock(return_value=[])
@@ -208,8 +227,11 @@ def test_non_rate_limit_not_retried(offline):
 
 def test_partial_batch_failure(offline):
     offline["submit"].side_effect = [
-        {"status": "ok"},
-        {"status": "rejected"},
+        acknowledged(50),
+        {
+            "status": "ok",
+            "statuses": [{"error": "rejected"}] * 50,
+        },
     ]
 
     offline["orders"].return_value = [{}] * 50
@@ -224,7 +246,7 @@ def test_partial_batch_failure(offline):
 
 def test_partial_rate_limit(offline):
     offline["submit"].side_effect = [
-        {"status": "ok"},
+        acknowledged(50),
         RuntimeError("HTTP 429"),
         RuntimeError("HTTP 429"),
         RuntimeError("HTTP 429"),
@@ -264,7 +286,7 @@ def test_ambiguous_submission_stops(
     offline, monkeypatch
 ):
     offline["submit"].side_effect = [
-        {"status": "ok", "ids": ["order-1"]},
+        acknowledged(50),
         TimeoutError("submission timed out"),
     ]
 
@@ -284,7 +306,7 @@ def test_ambiguous_submission_stops(
 
     assert details["accepted_count"] == 50
     assert details["requested_count"] == 150
-    assert details["accepted_order_ids"] == ["order-1"]
+    assert len(details["accepted_order_ids"]) == 50
     assert details["batches"][-1]["status_unknown"]
     offline["live"].assert_not_called()
 
@@ -310,3 +332,83 @@ def test_invalid_math_never_submits(offline):
 
     offline["submit"].assert_not_called()
     offline["live"].assert_not_called()
+
+
+def test_mixed_child_acknowledgements(offline):
+    payload = acknowledged(10)
+    statuses = payload["response"]["data"]["statuses"]
+
+    statuses[2] = {"error": "rejected"}
+    statuses[7] = {"error": "rejected"}
+
+    offline["submit"].side_effect = None
+    offline["submit"].return_value = payload
+
+    req = confirmed_request(
+        bulk,
+        dict(request(10, "half_gaussian"), account="test"),
+        bulk._bulk_ladder_constraint_snapshot(MARKET),
+    )
+
+    result = bulk._ladder({}, "test", req)
+
+    assert result.ladder.accepted_child_count == 8
+    assert result.ladder.submitted_order_count == 8
+    assert result.ladder.verified is False
+
+    actions = offline["submit"].call_args.args[1]
+
+    expected = sum(
+        D(str(action["l"]["sz"]))
+        for index, action in enumerate(actions)
+        if index not in {2, 7}
+    )
+
+    assert D(result.ladder.submitted_volume) == expected
+    offline["submit"].assert_called_once()
+
+
+def test_generic_batch_ok_is_not_child_acceptance(offline):
+    offline["submit"].side_effect = None
+    offline["submit"].return_value = {"status": "ok"}
+
+    req = confirmed_request(
+        bulk,
+        dict(request(100), account="test"),
+        bulk._bulk_ladder_constraint_snapshot(MARKET),
+    )
+
+    result = bulk._ladder({}, "test", req)
+
+    assert result.data["status_unknown"] is True
+    assert result.data["retry_safe"] is False
+    assert result.data["accepted_child_count"] == 0
+    offline["submit"].assert_called_once()
+
+
+def test_incomplete_child_acknowledgements():
+    accepted, rejected, uncertain, ids = (
+        bulk._bulk_ladder_acknowledgements(
+            acknowledged(3), 10
+        )
+    )
+
+    assert accepted == []
+    assert rejected == []
+    assert uncertain == list(range(10))
+    assert ids == []
+
+
+def test_duplicate_child_ids_are_uncertain():
+    payload = acknowledged(2)
+    statuses = payload["response"]["data"]["statuses"]
+    statuses[1] = statuses[0]
+
+    accepted, rejected, uncertain, ids = (
+        bulk._bulk_ladder_acknowledgements(payload, 2)
+    )
+
+    assert accepted == [0]
+    assert rejected == []
+    assert uncertain == [1]
+    assert len(ids) == 1
