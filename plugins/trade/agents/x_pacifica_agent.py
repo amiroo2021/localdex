@@ -175,8 +175,9 @@ PACIFICA_CANCEL_VERIFY_DELAY_SECONDS = 0.5
 # are charged per action, NOT per HTTP call: the unidentified-IP floor is
 # 100 credits / 60s, shared with other API traffic. Eight seconds per 10
 # actions budgets 75 credits/minute, leaving a modest reserve for reads.
-# A caller may choose a smaller batch or a *slower* pace, but not faster
-# than this conservative floor. No submitted order is ever replayed.
+# This is the conservative fallback and explicit pacing floor.
+# Adaptive batch submission may proceed faster with reliable headers.
+# No submitted order is ever replayed.
 PACIFICA_LADDER_MIN_NOTIONAL_USD = PACIFICA_MIN_NOTIONAL_USD  # $10 per child
 PACIFICA_LADDER_BATCH_SIZE = 10
 PACIFICA_LADDER_MIN_SECONDS_PER_ACTION = 0.8
@@ -535,6 +536,107 @@ def pacifica_batch_credit_wait_seconds(
             clock, used + budget - cap, window,
         ) or window)
     return max(floor, occupancy_wait)
+
+
+
+def _pacifica_wait_before_batch(
+    credentials, action_count, pace, adaptive,
+    explicit_pace, first_batch,
+):
+    """Bounded quota-aware pacing before signing a new batch."""
+    if not adaptive:
+        if not first_batch:
+            time.sleep(pace)
+        return True
+
+    if explicit_pace and not first_batch:
+        time.sleep(pace)
+
+    for attempt in range(3):
+        snap = pacifica_effective_rate_limit()
+
+        if not snap.get("reliable"):
+            try:
+                _http_get_json(
+                    f"{_api_base()}/orders",
+                    params={"account": credentials["address"]},
+                )
+            except _PacificaHTTPError as exc:
+                if exc.status == 429:
+                    return False
+            except Exception:
+                pass
+            finally:
+                estimate = (
+                    _pacifica_rate_limit.get("get_cost")
+                    or PACIFICA_CREDIT_HEAVY_GET
+                )
+                _record_pacifica_spend_observed_or_estimate(
+                    Decimal(str(estimate))
+                )
+
+            snap = pacifica_effective_rate_limit()
+
+        reliable = (
+            snap.get("reliable")
+            and snap.get("remaining") is not None
+        )
+
+        captured = snap.get("captured_at")
+        age = (
+            time.monotonic() - float(captured)
+            if captured is not None else None
+        )
+
+        wait = pacifica_batch_credit_wait_seconds(
+            action_count=action_count,
+            floor_seconds=0.0,
+            adaptive=True,
+            remaining=snap.get("remaining"),
+            reset_seconds=snap.get("reset_seconds"),
+            quota=snap.get("quota"),
+            header_age_seconds=age,
+            get_cost=snap.get("get_cost"),
+            implied_used=snap.get("implied_used"),
+        )
+
+        if wait <= 0:
+            if not reliable and not (
+                explicit_pace and not first_batch
+            ):
+                time.sleep(pace)
+            return True
+
+        if attempt == 2:
+            return False
+
+        time.sleep(wait + 0.1)
+
+        # Refresh after waiting. Do not rely on an old quota snapshot.
+        try:
+            _http_get_json(
+                f"{_api_base()}/orders",
+                params={"account": credentials["address"]},
+            )
+        except _PacificaHTTPError as exc:
+            if exc.status == 429:
+                return False
+            return False
+        except Exception:
+            return False
+        finally:
+            estimate = (
+                _pacifica_rate_limit.get("get_cost")
+                or PACIFICA_CREDIT_HEAVY_GET
+            )
+            _record_pacifica_spend_observed_or_estimate(
+                Decimal(str(estimate))
+            )
+
+        if not pacifica_effective_rate_limit().get("reliable"):
+            return False
+
+    return False
 
 
 def simulate_pacifica_ladder_pacing(
@@ -2308,8 +2410,12 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         except (TypeError, ValueError) as exc:
             return make_failure(operation="ladder", exchange=name, account=creds["account"],
                                 code="INVALID_BATCH_CONFIG", message=f"Invalid Pacifica batch configuration: {exc}")
-        adaptive_raw = request.get("adaptive_pacing", tuning.get("PACIFICA_LADDER_ADAPTIVE_PACING", False))
+        adaptive_raw = request.get("adaptive_pacing", tuning.get("PACIFICA_LADDER_ADAPTIVE_PACING", True))
         adaptive_pacing = _coerce_bool_safe(adaptive_raw)
+        explicit_pace = (
+            "batch_interval_seconds" in request
+            or "PACIFICA_LADDER_BATCH_INTERVAL_SECONDS" in tuning
+        )
     else:
         adaptive_pacing = False
 
@@ -2348,27 +2454,36 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     else:
         for start in range(0, kept_count, batch_size):
             chunk = children[start:start + batch_size]
-            if request_count:
-                # Credits are per action. Adaptive wait may exceed the
-                # floor when remaining credits cannot cover this batch
-                # plus a verification GET; it never undercuts the floor.
-                wait = pace
-                if adaptive_pacing:
-                    snap = pacifica_effective_rate_limit()
-                    captured = snap.get("captured_at")
-                    age = (time.monotonic() - float(captured)) if captured is not None else None
-                    wait = pacifica_batch_credit_wait_seconds(
-                        action_count=len(chunk),
-                        floor_seconds=pace,
-                        adaptive=True,
-                        remaining=snap.get("remaining"),
-                        reset_seconds=snap.get("reset_seconds"),
-                        quota=snap.get("quota"),
-                        header_age_seconds=age,
-                        get_cost=snap.get("get_cost"),
-                        implied_used=snap.get("implied_used"),
-                    )
-                time.sleep(wait)
+            pacing_ready = _pacifica_wait_before_batch(
+                creds,
+                len(chunk),
+                pace,
+                adaptive_pacing,
+                explicit_pace,
+                first_batch=(request_count == 0),
+            )
+
+            if not pacing_ready:
+                for index in range(start, kept_count):
+                    child = children[index]
+                    batches.append({
+                        "submitted": 0,
+                        "accepted": 0,
+                        "ok": False,
+                        "outcome": "not_attempted",
+                        "client_order_id": str(
+                            child.get("client_order_id") or uuid.uuid4()
+                        ),
+                        "price": child["price"],
+                        "size": child["size"],
+                        "index": index,
+                        "reason": (
+                            "Not attempted: Pacifica API credit "
+                            "availability could not be established"
+                        ),
+                    })
+                break
+
             rows, rate_limited, preflight_failed = _ladder_submit_batch(creds, chunk, start)
             batches.extend(rows)
             try:
