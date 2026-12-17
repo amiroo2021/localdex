@@ -1090,7 +1090,14 @@ class TradeSpotWizard:
                 "ladder_result",
             )
         # Compare stable fields; if anything material changed, refuse to submit.
-        if fresh.get("size_step") != item.get("size_step") or fresh.get("price_tick") != item.get("price_tick"):
+        if (
+            str(state.exchange or "").lower()
+            not in {"hyperliquid", "hyperliquid_spot"}
+            and (
+                fresh.get("size_step") != item.get("size_step")
+                or fresh.get("price_tick") != item.get("price_tick")
+            )
+        ):
             rows = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)]]
             state.state = "ladder_result"
             return Screen(
@@ -1145,41 +1152,18 @@ class TradeSpotWizard:
 
             original = saved["instrument"]
 
-            constraint_keys = (
-                "size_step",
-                "price_tick",
-                "min_notional",
-                "min_qty",
-                "max_qty",
-                "max_significant_figures",
-                "max_decimal_places",
-                "allow_integer_prices",
-                "allow_duplicate_prices",
-                "price_rounding",
-                "size_increment",
-                "price_increment",
-                "minimum_size",
-                "minimum_notional",
-                "asset_id",
-                "coin",
-                "native_symbol",
-                "base",
-                "quote",
+            from plugins.tradespot.instrument_constraints import (
+                same_hyperliquid_spot_constraints,
             )
 
-            for key in constraint_keys:
-                before = original.get(key)
-                after = fresh.get(key)
-
-                if before is None and after is None:
-                    continue
-
-                if str(before) != str(after):
-                    return self._render_ladder_submit_error(
-                        chat_key,
-                        "Instrument constraints changed or are "
-                        "unavailable. Generate a new preview.",
-                    )
+            if not same_hyperliquid_spot_constraints(
+                original, fresh
+            ):
+                return self._render_ladder_submit_error(
+                    chat_key,
+                    "Instrument constraints changed or are "
+                    "unavailable. Generate a new preview.",
+                )
 
             plan = deepcopy(saved["plan"])
         else:
@@ -2161,6 +2145,23 @@ class TradeSpotWizard:
                 inst = data.get("instrument")
                 if isinstance(inst, dict):
                     resolved = {**(resolved or {}), **inst}
+        if str(state.exchange or "").lower() in {
+            "hyperliquid", "hyperliquid_spot"
+        }:
+            from plugins.tradespot.instrument_constraints import (
+                hyperliquid_spot_metadata,
+            )
+
+            if not response.success or not resolved:
+                return None
+
+            fresh = hyperliquid_spot_metadata(resolved, data)
+
+            if not fresh.get("symbol"):
+                return None
+
+            return fresh
+
         if resolved:
             item.update(resolved)
             state.selected_instrument = item

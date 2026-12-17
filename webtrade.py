@@ -4988,6 +4988,15 @@ def resolve_spot_instrument(desk, selection, symbol):
         if data.get("candidates"):
             info["candidates"] = data["candidates"]
 
+    if str(exchange).lower() in {
+        "hyperliquid", "hyperliquid_spot"
+    }:
+        from plugins.tradespot.instrument_constraints import (
+            hyperliquid_spot_metadata,
+        )
+
+        info = hyperliquid_spot_metadata(info, data)
+
     if info.get("candidates"):
         return info
 
@@ -6119,7 +6128,13 @@ def revalidate_confirmed_hyperliquid_spot_ladder(
 
     # Preserve the existing conservative metadata comparison.
     # A changed instrument requires a new user confirmation.
-    if info != preview["instrument"]:
+    from plugins.tradespot.instrument_constraints import (
+        same_hyperliquid_spot_constraints,
+    )
+
+    if not same_hyperliquid_spot_constraints(
+        preview["instrument"], info
+    ):
         return None
 
     side = original["side"]
