@@ -5,6 +5,52 @@ umask 077
 REPOSITORY="https://github.com/amiroo2021/localdex.git"
 DEFAULT_ROOT="/root/portabledex"
 
+# Shared production checkout policy.
+RUNTIME_EXCLUDED_DIRS=(
+    "tests"
+    "archive"
+    "docs"
+    "plugins/backtest/GoldenFib/tests"
+    "plugins/backtest/GoldenFib/reference"
+)
+
+runtime_sparse_patterns() {
+    printf '%s\n' '/*'
+
+    local directory
+    for directory in "${RUNTIME_EXCLUDED_DIRS[@]}"; do
+        printf '!/%s/\n' "$directory"
+    done
+}
+
+configure_runtime_checkout() {
+    runtime_sparse_patterns |
+        git sparse-checkout set --no-cone --stdin
+}
+
+runtime_checkout_is_clean() {
+    [ "$(git config --bool core.sparseCheckout || true)" = true ] ||
+        return 1
+
+    [ "$(git config --bool core.sparseCheckoutCone || true)" = false ] ||
+        return 1
+
+    local actual expected directory
+
+    actual="$(git sparse-checkout list)" || return 1
+    expected="$(runtime_sparse_patterns)" || return 1
+
+    [ "$actual" = "$expected" ] || return 1
+
+    for directory in "${RUNTIME_EXCLUDED_DIRS[@]}"; do
+        [ ! -e "$directory" ] || return 1
+        [ ! -L "$directory" ] || return 1
+    done
+
+    return 0
+}
+
+
 if [ "${EUID}" -ne 0 ]; then
     echo "Run this installer as root or with sudo."
     exit 1
@@ -407,10 +453,7 @@ if [ "$RESUME" -eq 1 ]; then
         echo "Latest revision:  $NEW"
 
         if [ "$OLD" = "$NEW" ] &&
-           [ "$(git config --bool core.sparseCheckout || true)" = true ] &&
-           [ ! -e tests ] &&
-           [ ! -e archive ] &&
-           [ ! -e plugins/backtest/GoldenFib/tests ]; then
+           runtime_checkout_is_clean; then
 
             echo "Installation is already up to date."
             echo "Production checkout is already clean."
@@ -563,12 +606,8 @@ PY_COLLISIONS
             git merge --ff-only --no-overwrite-ignore "$NEW"
         fi
 
-        git sparse-checkout set --no-cone --stdin <<'SPARSE_UPGRADE'
-/*
-!/tests/
-!/archive/
-!/plugins/backtest/GoldenFib/tests/
-SPARSE_UPGRADE
+        configure_runtime_checkout
+        runtime_checkout_is_clean
 
         test "$(git rev-parse HEAD)" = "$NEW"
         test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
@@ -783,12 +822,11 @@ fi
 
 echo "===== CONFIGURE PRODUCTION CHECKOUT ====="
 
-git sparse-checkout set --no-cone --stdin <<'SPARSE_RUNTIME'
-/*
-!/tests/
-!/archive/
-!/plugins/backtest/GoldenFib/tests/
-SPARSE_RUNTIME
+configure_runtime_checkout
+runtime_checkout_is_clean || {
+    echo "STOP: Production checkout policy verification failed."
+    exit 1
+}
 
 test -f localdex_bot.py
 test -f webtrade.py
@@ -801,7 +839,7 @@ test -d plugins/tradespot
 test -d plugins/backtest/GoldenFib/goldenfibo
 
 echo "Production checkout configured."
-echo "Development tests and archives excluded."
+echo "Development tests, archives, documentation and legacy research excluded."
 
 echo "Installed source revision:"
 git log -1 --oneline
