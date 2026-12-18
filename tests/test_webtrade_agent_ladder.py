@@ -74,7 +74,21 @@ def test_shared_migration_policy():
         "bulk", "hyperliquid", "apex", "arcus"
     ):
         assert uses_agent_ladder_planning(exchange)
-    assert w.uses_agent_ladder_planning is uses_agent_ladder_planning
+    # WebTrade delegates through a lazy-import wrapper.
+    # Verify policy equivalence, not Python object identity.
+    for exchange in (
+        "nado", "NADO", "mt5", "bulk",
+        "hyperliquid", "apex", "arcus",
+        "azverse", "pacifica", "lighter",
+        "edgex", "hibachi", "aftermath",
+        "ondoperps", "qfex", "raydium",
+        "reya", "rise", "mexc", "phemex",
+        "vestmarkets", "unknown",
+    ):
+        assert (
+            w.uses_agent_ladder_planning(exchange)
+            == uses_agent_ladder_planning(exchange)
+        )
     assert uses_agent_ladder_planning("azverse")
     assert uses_agent_ladder_planning("pacifica")
     assert uses_agent_ladder_planning("lighter")
@@ -247,3 +261,25 @@ def test_exchange_constraint_change_returns_changed(example):
 
     assert status == "changed"
     desk.execute.assert_called_once()
+
+
+
+def test_webtrade_delegates_to_shared_policy(monkeypatch):
+    from plugins.trade import tradedesk
+
+    policy = Mock(return_value=True)
+
+    monkeypatch.setattr(
+        tradedesk,
+        "uses_agent_ladder_planning",
+        policy,
+    )
+
+    assert w.uses_agent_ladder_planning("test-exchange") is True
+    policy.assert_called_once_with("test-exchange")
+
+    policy.reset_mock()
+    policy.return_value = False
+
+    assert w.uses_agent_ladder_planning("test-exchange") is False
+    policy.assert_called_once_with("test-exchange")

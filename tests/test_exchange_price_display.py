@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     display_price,
     display_number,
     weighted_statistics,

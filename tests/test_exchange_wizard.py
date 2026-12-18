@@ -6,7 +6,7 @@ from plugins.exchange.wizard import (
     Session,
 )
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     Account,
     PositionGroup,
     ExchangeSnapshot,

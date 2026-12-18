@@ -1,7 +1,7 @@
 from decimal import Decimal
 from types import SimpleNamespace
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     discover_accounts,
     discover_exchanges,
     collect_balances,
@@ -108,7 +108,7 @@ from plugins.trade.canonical import (
     CanonicalResponse,
 )
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     Account,
     collect_positions_orders,
     render_positions_orders,
@@ -209,7 +209,7 @@ def test_positions_orders_aggregation():
     assert "Orders incomplete" in text
 
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     render_cancel_confirmation,
     cancellation_fingerprint,
 )
@@ -257,7 +257,7 @@ def test_cancellation_confirmation():
 from dataclasses import replace
 from types import SimpleNamespace
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     cancellation_scope_safe,
     execute_group_cancellation,
 )
@@ -395,7 +395,7 @@ def test_failed_account_stops_remaining_execution():
     assert "Execution stopped" in text
 
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     position_group_label,
     position_fingerprint,
     render_position_detail,
@@ -415,7 +415,7 @@ def test_position_management_detail():
     group = snapshot.positions[0]
 
     assert position_group_label(group, 2) == (
-        "🔵 BTC LONG | 2 PnL values with unknown units [partial] | 2/2 accounts"
+        "🔵 BTC LONG | +20.00 USD | 2/2 accounts"
     )
 
     text = render_position_detail(snapshot, group)
@@ -437,7 +437,7 @@ def test_position_management_detail():
     assert position_fingerprint(group) != original
 
 
-from plugins.exchange.position_execution import (
+from plugins.exchange.exchange_aggregates import (
     parse_position_price,
     build_protection_targets,
     execute_position_operation,
@@ -547,7 +547,7 @@ def test_multi_account_full_close():
 
 import pytest
 
-from plugins.exchange.position_execution import (
+from plugins.exchange.exchange_aggregates import (
     prepare_protection_plan,
 )
 
@@ -806,7 +806,7 @@ def test_exchange_protection_with_coordinated_desk():
 def test_hyperliquid_explicit_id_cancellation():
     from dataclasses import replace
     from types import SimpleNamespace
-    from plugins.exchange.service import (
+    from plugins.exchange.exchange_aggregates import (
         Account,
         OrderGroup,
         ExchangeSnapshot,
@@ -983,7 +983,7 @@ def test_hyperliquid_cancellation_reliability(
 ):
     from dataclasses import replace
     from types import SimpleNamespace
-    from plugins.exchange.service import (
+    from plugins.exchange.exchange_aggregates import (
         discover_accounts,
         collect_positions_orders,
         cancellation_fingerprint,
@@ -1219,12 +1219,12 @@ def test_exchange_close_reliability(
 ):
     from dataclasses import replace
     from types import SimpleNamespace
-    from plugins.exchange.service import (
+    from plugins.exchange.exchange_aggregates import (
         discover_accounts,
         collect_positions_orders,
         position_fingerprint,
     )
-    from plugins.exchange.position_execution import (
+    from plugins.exchange.exchange_aggregates import (
         execute_position_operation,
     )
     from plugins.trade.canonical import CanonicalPosition
@@ -1535,7 +1535,7 @@ def test_lighter_explicit_cancel_scope(
     chain, display, classification,
     reduce_only, ids, allowed,
 ):
-    from plugins.exchange.service import (
+    from plugins.exchange.exchange_aggregates import (
         Account,
         OrderGroup,
         ExchangeSnapshot,
@@ -1578,7 +1578,7 @@ def test_lighter_explicit_cancel_scope(
 
 def test_lighter_multi_chain_cancellation(monkeypatch):
     from types import SimpleNamespace
-    from plugins.exchange.service import (
+    from plugins.exchange.exchange_aggregates import (
         discover_accounts,
         collect_positions_orders,
         cancellation_fingerprint,

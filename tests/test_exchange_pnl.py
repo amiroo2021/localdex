@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from plugins.exchange.service import (
+from plugins.exchange.exchange_aggregates import (
     Account,
     collect_positions_orders,
     position_pnl_text,
@@ -68,17 +68,17 @@ def test_aggregate_pnl():
 
     group = snap.positions[0]
 
-    assert position_pnl_text(group) == "+110.25 USDC"
+    assert position_pnl_text(group) == "+110.25 USD"
 
-    assert "PnL: +110.25 USDC" in (
+    assert "PnL: +110.25 USD" in (
         render_positions_orders(snap)
     )
 
     detail = render_position_detail(snap, group)
 
-    assert "Aggregated PnL: +110.25 USDC" in detail
-    assert "a: +120.50 USDC" in detail
-    assert "b: -20.25 USDC" in detail
+    assert "Aggregated PnL: +110.25 USD" in detail
+    assert "a: +120.50 USD" in detail
+    assert "b: -20.25 USD" in detail
 
     state = Session(
         exchange="bulk",
@@ -88,7 +88,7 @@ def test_aggregate_pnl():
 
     _, markup = ExchangeWizard().management_menu(state)
 
-    assert "+110.25 USDC" in (
+    assert "+110.25 USD" in (
         markup.inline_keyboard[0][0].text
     )
 
@@ -100,7 +100,7 @@ def test_combined_usd_stablecoins():
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+100.00 USDC -25.00 USDT; Total: +75.00 USD"
+        "+75.00 USD"
     )
 
 
@@ -113,14 +113,14 @@ def test_missing_pnl_and_failed_account():
 
     assert position_pnl_text(
         snap.positions[0], snap.position_failures
-    ) == "+100.00 USDC [partial]"
+    ) == "+100.00 USD [partial]"
 
 
 def test_unknown_currency():
     snap = snapshot_for({
         "a": ("100", None),
         "b": ("50", None),
-    })
+    }, exchange="unknown_venue")
 
     text = position_pnl_text(snap.positions[0])
 
@@ -135,7 +135,7 @@ def test_zero_pnl():
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+0.00 USDC"
+        "+0.00 USD"
     )
 
 
@@ -156,7 +156,7 @@ def test_pnl_does_not_change_confirmation():
 
     assert position_fingerprint(group) == before
 
-    assert "-250.00 USDC" in position_group_label(
+    assert "-250.00 USD" in position_group_label(
         group, 1
     )
 
@@ -171,7 +171,7 @@ def test_multiple_usd_equivalent_units():
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+100.00 USDC -25.00 USDT +50.00 USDG -10.00 USD +5.00 DAI; Total: +120.00 USD"
+        "+120.00 USD"
     )
 
 
@@ -194,7 +194,7 @@ def test_non_usd_currency_remains_separate():
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+0.25 BTC / +100.00 USDC"
+        "+100.00 USD / +0.25 BTC [partial]"
     )
 
 
@@ -205,7 +205,7 @@ def test_lighter_explicit_currency_has_priority():
     }, exchange="lighter")
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+0.25 BTC / +100.00 USD"
+        "+100.00 USD / +0.25 BTC [partial]"
     )
 
 
@@ -227,7 +227,7 @@ def test_usdc_usdg_signed_total():
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+34.00 USDC -11.00 USDG; Total: +23.00 USD"
+        "+23.00 USD"
     )
 
 
@@ -238,7 +238,7 @@ def test_stablecoin_zero_net_total():
     })
 
     assert position_pnl_text(snap.positions[0]) == (
-        "+34.00 USDC -34.00 USDT; Total: +0.00 USD"
+        "+0.00 USD"
     )
 
 
@@ -247,10 +247,161 @@ def test_mixed_stablecoins_with_unknown_currency():
         "a": ("34", "USDC"),
         "b": ("-11", "USDG"),
         "c": ("100", None),
-    })
+    }, exchange="unknown_venue")
 
     text = position_pnl_text(snap.positions[0])
 
-    assert "Total: +23.00 USD" in text
+    assert "+23.00 USD" in text
     assert "unit unconfirmed" in text
     assert "[partial]" in text
+
+
+def test_exchange_default_pnl_denominations():
+    from plugins.exchange.exchange_aggregates import (
+        _EXCHANGE_PNL_DEFAULT_UNITS,
+    )
+
+    for exchange in _EXCHANGE_PNL_DEFAULT_UNITS:
+        snap = snapshot_for({
+            "a": ("100", None),
+            "b": ("-25", None),
+        }, exchange=exchange)
+
+        assert position_pnl_text(
+            snap.positions[0]
+        ) == "+75.00 USD", exchange
+
+
+def test_reya_rusd_and_nado_usdt0():
+    snap = snapshot_for({
+        "a": ("100", "RUSD"),
+        "b": ("-25", "USDT0"),
+    })
+
+    assert position_pnl_text(
+        snap.positions[0]
+    ) == "+75.00 USD"
+
+
+def test_explicit_cent_denomination():
+    snap = snapshot_for({
+        "a": ("12345", "USC"),
+    }, exchange="mt5")
+
+    assert position_pnl_text(
+        snap.positions[0]
+    ) == "+123.45 USD"
+
+
+def test_total_exchange_pnl():
+    from decimal import Decimal
+    from plugins.exchange.exchange_aggregates import (
+        exchange_pnl_summary,
+        position_pnl_summary,
+    )
+
+    snap = snapshot_for({
+        "a": ("100", "USDC"),
+        "b": ("-25", "USDT"),
+        "c": ("50", "RUSD"),
+    })
+
+    result = exchange_pnl_summary(snap)
+
+    assert result.usd == Decimal("125")
+    assert result.usd_count == 3
+    assert not result.partial
+
+    group = snap.positions[0]
+
+    assert position_pnl_summary(
+        group, account=snap.accounts[0]
+    ).usd == Decimal("100")
+
+    assert "Total unrealized PnL: +125.00 USD" in (
+        render_positions_orders(snap)
+    )
+
+
+def test_exchange_total_multiple_groups():
+    from copy import deepcopy
+    from decimal import Decimal
+    from plugins.exchange.exchange_aggregates import (
+        exchange_pnl_summary,
+    )
+
+    snap = snapshot_for({
+        "a": ("100", "USDC"),
+    })
+
+    other = deepcopy(snap.positions[0])
+    other.symbol = "ETH"
+    other.instrument = "ETH"
+
+    account, row = other.members[0]
+    row.pnl = "-25"
+
+    other.pnl_units = {
+        (account, id(row)): "USDT"
+    }
+
+    snap.positions.append(other)
+
+    result = exchange_pnl_summary(snap)
+
+    assert result.usd == Decimal("75")
+    assert not result.partial
+
+
+def test_exchange_total_failed_coverage():
+    from plugins.exchange.exchange_aggregates import (
+        exchange_pnl_summary,
+        format_pnl_summary,
+    )
+
+    snap = snapshot_for({
+        "a": ("100", "USDC"),
+        "b": None,
+    })
+
+    result = exchange_pnl_summary(snap)
+
+    assert result.partial
+    assert format_pnl_summary(result) == (
+        "+100.00 USD [partial]"
+    )
+
+
+def test_exchange_total_empty_positions():
+    from plugins.exchange.exchange_aggregates import (
+        ExchangeSnapshot,
+        exchange_pnl_summary,
+        format_pnl_summary,
+    )
+
+    snap = ExchangeSnapshot(
+        "arcus", [], [], [], [], []
+    )
+
+    assert format_pnl_summary(
+        exchange_pnl_summary(snap)
+    ) == "+0.00 USD"
+
+
+def test_explicit_pnl_currency_overrides_default():
+    from types import SimpleNamespace
+    from plugins.exchange.exchange_aggregates import (
+        position_pnl_unit,
+    )
+
+    response = SimpleNamespace(
+        data={},
+        balance=None,
+        portfolio_summary=None,
+    )
+
+    row = SimpleNamespace(pnl_currency="BTC")
+
+    assert position_pnl_unit(
+        response, row, "apex"
+    ) == "BTC"

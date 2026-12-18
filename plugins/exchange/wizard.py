@@ -7,14 +7,14 @@ from dataclasses import dataclass, field
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from plugins.trade.runtime import get_futures_desk
-from .position_execution import (
+from .exchange_aggregates import (
     OPERATIONS,
     parse_position_price,
     validate_group,
     execute_position_operation,
 )
 
-from .service import (
+from .exchange_aggregates import (
     account_name,
     collect_balances,
     collect_positions_orders,

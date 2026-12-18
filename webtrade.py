@@ -321,6 +321,10 @@ MODULES = {
         "Trade Spot",
         "Spot assets, holdings, orders and ladders",
     ),
+    "/exchange": (
+        "Exchange Aggregates",
+        "Multi-account balances, positions, orders and USD PnL",
+    ),
     "/backtest": (
         "Backtest",
         "Historical strategy testing and performance analysis",
@@ -7839,6 +7843,7 @@ def discovery_page(session, path, desk, query):
 from plugins.backtest.web_jobs import WebBacktestJobs
 from plugins.trade.web_ladder_jobs import WebLadderJobs, LadderBusy
 from plugins.backtest import web_routes
+from plugins.exchange import web_routes as exchange_web_routes
 
 
 class WebTradeServer(ThreadingHTTPServer):
@@ -8146,6 +8151,28 @@ class WebTradeHandler(BaseHTTPRequestHandler):
                 self._redirect("/")
             elif path == "/":
                 self._respond(200, home_page(session))
+            elif path == "/exchange":
+                try:
+                    status, content = exchange_web_routes.exchange_page(
+                        session,
+                        self.server.desk("/futures"),
+                        urlsplit(self.path).query,
+                        page=page,
+                        header=header,
+                    )
+                except Exception:
+                    status = 503
+                    content = page(
+                        '<section class="panel">'
+                        + header(session)
+                        + '<a href="/exchange">Exchange Aggregates</a>'
+                        + '<p class="error">'
+                          'Exchange report unavailable. '
+                          'Please try again later.</p></section>'
+                    )
+
+                self._respond(status, content)
+
             elif path in {"/futures", "/spot"}:
                 try:
                     status, content = discovery_page(
@@ -8192,6 +8219,17 @@ class WebTradeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+
+        from plugins.exchange import web_routes as exchange_routes
+
+        if exchange_routes.handle_post(
+            self,
+            page=page,
+            header=header,
+            consume_order_preview=consume_order_preview,
+            preview_ttl=ORDER_PREVIEW_TTL,
+        ):
+            return
 
         if web_routes.handle_post(
             self, page=page, header=header
