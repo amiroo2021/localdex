@@ -1940,6 +1940,13 @@ def _normalize_positions_orders_positions(payload: Any, protection_orders_by_sym
                 size=_positive_decimal_text(size_raw),
                 entry_price=_decimal_text(position.get("entryPx")),
                 pnl=_decimal_text(position.get("unrealizedPnl")),
+                pnl_usd=(
+                    _decimal_text(position.get("unrealizedPnl"))
+                    if _decimal_or_none(
+                        position.get("unrealizedPnl")
+                    ) is not None
+                    else None
+                ),
                 tp=_first_leg_price(tp_orders, "tp"),
                 sl=_first_leg_price(sl_orders, "sl"),
                 tp_count=len(tp_orders) or None,

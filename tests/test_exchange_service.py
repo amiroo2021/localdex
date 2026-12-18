@@ -143,7 +143,7 @@ class PositionDesk:
                     side="long",
                     size="1" if first else "2",
                     entry_price="60000" if first else "63000",
-                    pnl="10",
+                    pnl="10", pnl_usd="10",
                 ),
             ],
             order_groups=[

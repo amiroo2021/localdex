@@ -2263,7 +2263,7 @@ def _positions_orders(account: str) -> CanonicalResponse:
             side=position.side,
             size=position.size,
             entry_price=position.entry_price,
-            pnl=position.pnl,
+            pnl=position.pnl, pnl_usd=getattr(position, 'pnl_usd', None),
             tp=prot.get("tp"),
             sl=prot.get("sl"),
             tp_count=prot.get("tp_count"),
@@ -3290,7 +3290,7 @@ def _apex_enrich_positions_with_mark_pnl(
                 side=position.side,
                 size=position.size,
                 entry_price=position.entry_price,
-                pnl=position.pnl,
+                pnl=position.pnl, pnl_usd=getattr(position, 'pnl_usd', None),
                 tp=position.tp,
                 sl=position.sl,
                 tp_count=position.tp_count,
@@ -3317,7 +3317,7 @@ def _apex_enrich_positions_with_mark_pnl(
                 side=position.side,
                 size=position.size,
                 entry_price=position.entry_price,
-                pnl=_format_decimal(pnl),
+                pnl=_format_decimal(pnl), pnl_usd=_format_decimal(pnl),
                 tp=position.tp,
                 sl=position.sl,
                 tp_count=position.tp_count,
@@ -5038,7 +5038,7 @@ def _normalize_apex_position(raw: Mapping[str, Any]) -> CanonicalPosition:
         side=side,
         size=_format_decimal(size_dec),
         entry_price=_format_decimal(entry),
-        pnl=_format_decimal(_safe_decimal(pnl_text)),
+        pnl=_format_decimal(_safe_decimal(pnl_text)), pnl_usd=_format_decimal(_safe_decimal(pnl_text)),
     )
 
 

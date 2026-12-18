@@ -855,6 +855,12 @@ def _normalize_positions(rows: Any) -> List[CanonicalPosition]:
                 size=_format_decimal(size),
                 entry_price=_format_decimal(entry) if entry > 0 else "0",
                 pnl=_format_decimal(pnl) if pnl is not None else "",
+                pnl_usd=(
+                    _format_decimal(pnl)
+                    if pnl is not None
+                    and settle in {"USD", "USDT", "USDC"}
+                    else None
+                ),
                 mark=_format_decimal(mark) if mark is not None and mark > 0 else None,
                 exchange_instrument=symbol_raw or None,
             )
@@ -894,6 +900,7 @@ def _enrich_positions_with_protections(
                 size=pos.size,
                 entry_price=pos.entry_price,
                 pnl=pos.pnl,
+                pnl_usd=pos.pnl_usd,
                 mark=pos.mark,
                 tp=tp,
                 sl=sl,

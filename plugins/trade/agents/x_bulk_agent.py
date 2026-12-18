@@ -1206,7 +1206,7 @@ def _positions_from_account(full_account: Mapping[str, Any]) -> list[CanonicalPo
                 side=side,
                 size=_plain_decimal(abs(size)),
                 entry_price=_plain_decimal(row.get("price")),
-                pnl=_plain_decimal(row.get("unrealizedPnl")),
+                pnl=_plain_decimal(row.get("unrealizedPnl")), pnl_usd=_plain_decimal(row.get("unrealizedPnl")),
                 tp=prot.get("tp"),
                 sl=prot.get("sl"),
                 tp_count=prot.get("tp_count"),

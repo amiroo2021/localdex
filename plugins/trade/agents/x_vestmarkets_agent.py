@@ -1151,7 +1151,7 @@ def _normalize_positions(summary: Dict[str, Any]) -> List[CanonicalPosition]:
                 side=side,
                 size=_decimal_text(display_size),
                 entry_price=_decimal_text(entry),
-                pnl=_decimal_text(pnl),
+                pnl=_decimal_text(pnl), pnl_usd=_decimal_text(pnl),
                 tp=None,
                 sl=None,
                 tp_count=None,

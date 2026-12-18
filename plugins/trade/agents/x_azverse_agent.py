@@ -796,6 +796,7 @@ def _normalize_positions(payload: Any) -> List[CanonicalPosition]:
                 size=_format_decimal(size),
                 entry_price=_format_decimal(entry),
                 pnl=pnl,
+                pnl_usd=pnl if pnl != "" else None,
                 tp=_format_decimal(take_profit) if take_profit is not None else None,
                 sl=_format_decimal(stop_loss) if stop_loss is not None else None,
                 exchange_instrument=symbol_native,

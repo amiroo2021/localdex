@@ -551,7 +551,7 @@ def _normalize_positions(
                 side=side,
                 size=size_text,
                 entry_price=entry_price_text,
-                pnl=pnl_text,
+                pnl=pnl_text, pnl_usd=pnl_text,
                 mark=mark_text,
                 tp=str(tp_price) if tp_price not in (None, "") else None,
                 sl=str(sl_price) if sl_price not in (None, "") else None,

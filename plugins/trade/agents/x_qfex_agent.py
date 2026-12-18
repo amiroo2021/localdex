@@ -338,6 +338,12 @@ def _normalize_positions(rows: Any) -> list[CanonicalPosition]:
             continue
         symbol = str(row.get("symbol") or "").strip().upper()
         side = "long" if qty > 0 else "short"
+        try:
+            from decimal import Decimal
+            unrealized = Decimal(str(row.get("unrealised_pnl")))
+        except (ArithmeticError, ValueError, TypeError):
+            unrealized = None
+
         pnl = _decimal_or_zero(row.get("unrealised_pnl")) + _decimal_or_zero(row.get("realised_pnl"))
         out.append(
             CanonicalPosition(
@@ -346,6 +352,12 @@ def _normalize_positions(rows: Any) -> list[CanonicalPosition]:
                 size=_format_decimal(abs(qty)),
                 entry_price=_format_decimal(row.get("average_price") or row.get("entry_price") or "0"),
                 pnl=_format_decimal(pnl),
+                pnl_usd=(
+                    str(unrealized)
+                    if unrealized is not None
+                    and unrealized.is_finite()
+                    else None
+                ),
                 exchange_instrument=symbol or None,
             )
         )

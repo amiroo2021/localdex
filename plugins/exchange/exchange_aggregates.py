@@ -303,7 +303,6 @@ class PositionGroup:
     instrument: str
     side: str
     members: list
-    pnl_units: dict = field(default_factory=dict)
 
     @property
     def accounts(self):
@@ -318,92 +317,9 @@ class PositionGroup:
         )
 
 
-_USD_EQUIVALENT_PNL_UNITS = frozenset({
-    "USD", "USDC", "USDT", "USDG", "USDE",
-    "USDS", "DAI", "FDUSD", "PYUSD", "USDP",
-    "TUSD", "GUSD", "USDD", "RLUSD",
-    "RUSD", "USDT0",
-})
-
-
-# Default denomination for the existing supported
-# linear perpetual integrations. Explicit metadata
-# always takes precedence over these defaults.
-_EXCHANGE_PNL_DEFAULT_UNITS = {
-    "aftermath": "USD",
-    "apex": "USD",
-    "arcus": "USD",
-    "bulk": "USDC",
-    "edgex": "USDT",
-    "hibachi": "USDT",
-    "lighter": "USD",
-    "nado": "USDT0",
-    "ondoperps": "USDC",
-    "pacifica": "USDC",
-    "qfex": "USDT",
-    "raydium": "USDC",
-    "reya": "RUSD",
-    "rise": "USDC",
-    "vestmarkets": "USDC",
-}
-
-
-def position_pnl_unit(response, row, exchange=""):
-    """Resolve denomination without additional API calls."""
-    data = field_value(response, "data") or {}
-
-    for source in (row, data):
-        for name in (
-            "pnl_unit",
-            "pnl_currency",
-            "pnl_asset",
-        ):
-            unit = str(
-                field_value(source, name) or ""
-            ).strip().upper()
-
-            if unit and unit not in {
-                "?", "UNKNOWN", "NONE", "N/A"
-            }:
-                return unit
-
-    for source in (row, data):
-        for name in (
-            "settlement_currency",
-            "settlement_asset",
-            "settlement_symbol",
-            "settle_currency",
-        ):
-            unit = str(
-                field_value(source, name) or ""
-            ).strip().upper()
-
-            if unit and unit not in {
-                "?", "UNKNOWN", "NONE", "N/A"
-            }:
-                return unit
-
-    for source in (
-        field_value(response, "portfolio_summary"),
-        field_value(response, "balance"),
-    ):
-        unit = str(
-            field_value(source, "unit") or ""
-        ).strip().upper()
-
-        if unit and unit not in {
-            "?", "UNKNOWN", "NONE", "N/A"
-        }:
-            return unit
-
-    return _EXCHANGE_PNL_DEFAULT_UNITS.get(
-        str(exchange or "").strip().lower(),
-        "",
-    )
-
-
 def position_pnl_value(row):
-    raw = field_value(row, "pnl")
+    """Read adapter-supplied nominal USD-equivalent PnL."""
+    raw = field_value(row, "pnl_usd")
 
     if isinstance(raw, str):
         raw = raw.strip().replace(",", "")
@@ -415,17 +331,13 @@ def position_pnl_value(row):
 class PnlSummary:
     usd: Decimal = field(default_factory=Decimal)
     usd_count: int = 0
-    other_units: dict = field(default_factory=dict)
-    unknown_values: list = field(default_factory=list)
     missing_count: int = 0
     failed_coverage: bool = False
 
     @property
     def partial(self):
         return bool(
-            self.other_units
-            or self.unknown_values
-            or self.missing_count
+            self.missing_count
             or self.failed_coverage
         )
 
@@ -433,24 +345,17 @@ class PnlSummary:
         self.usd += other.usd
         self.usd_count += other.usd_count
         self.missing_count += other.missing_count
-        self.unknown_values.extend(other.unknown_values)
 
         self.failed_coverage = (
             self.failed_coverage
             or other.failed_coverage
         )
 
-        for unit, value in other.other_units.items():
-            self.other_units[unit] = (
-                self.other_units.get(unit, Decimal("0"))
-                + value
-            )
-
         return self
 
 
 def position_pnl_summary(group, failures=(), account=None):
-    """Return numerical PnL for either frontend."""
+    """Aggregate standardized PnL without currency inference."""
     result = PnlSummary(
         failed_coverage=(
             bool(failures)
@@ -469,31 +374,8 @@ def position_pnl_summary(group, failures=(), account=None):
             result.missing_count += 1
             continue
 
-        unit = str(
-            group.pnl_units.get((owner, id(row)), "")
-            or ""
-        ).strip().upper()
-
-        if unit in _USD_EQUIVALENT_PNL_UNITS:
-            result.usd += value
-            result.usd_count += 1
-
-        elif unit in {"USC", "US CENT", "US CENTS"}:
-            # Explicitly identified US-cent denomination.
-            result.usd += value / Decimal("100")
-            result.usd_count += 1
-
-        elif unit and unit not in {
-            "?", "UNKNOWN", "NONE", "N/A"
-        }:
-            result.other_units[unit] = (
-                result.other_units.get(
-                    unit, Decimal("0")
-                ) + value
-            )
-
-        else:
-            result.unknown_values.append(value)
+        result.usd += value
+        result.usd_count += 1
 
     return result
 
@@ -515,26 +397,11 @@ def exchange_pnl_summary(snapshot):
 
 
 def format_pnl_summary(result):
-    parts = []
-
-    if result.usd_count:
-        parts.append(f"{result.usd:+,.2f} USD")
-
-    for unit, value in sorted(result.other_units.items()):
-        parts.append(f"{value:+,.2f} {unit}")
-
-    if len(result.unknown_values) == 1:
-        parts.append(
-            f"{result.unknown_values[0]:+,.2f}"
-            " (unit unconfirmed)"
-        )
-    elif result.unknown_values:
-        parts.append(
-            f"{len(result.unknown_values)}"
-            " PnL values with unknown units"
-        )
-
-    text = " / ".join(parts) or "Unavailable"
+    text = (
+        f"{result.usd:+,.2f} USD"
+        if result.usd_count
+        else "Unavailable"
+    )
 
     if result.partial:
         text += " [partial]"
@@ -617,9 +484,6 @@ def collect_positions_orders(desk, exchange, accounts):
                 )
 
             positions[key].members.append((account, row))
-            positions[key].pnl_units[(account, id(row))] = (
-                position_pnl_unit(response, row, exchange)
-            )
 
         for row in response.order_groups or []:
             symbol = str(field_value(row, "symbol") or "")

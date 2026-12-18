@@ -950,7 +950,7 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
                 side=side,
                 size=format(abs(qty), "f"),
                 entry_price=_display_entry_price(raw_entry, tick),
-                pnl="" if pnl is None else pnl,
+                pnl="" if pnl is None else pnl, pnl_usd="" if pnl is None else pnl,
                 tp=tp, sl=sl,
                 exchange_instrument=native,
                 mark=mark,

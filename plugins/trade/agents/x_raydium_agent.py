@@ -529,7 +529,7 @@ def _normalize_positions(rows: Any, symbol_rules: Optional[Dict[str, Dict[str, A
             side="long" if size > 0 else "short",
             size=_format_decimal_places(abs(size), size_precision),
             entry_price=_format_decimal_places(entry, price_precision) if entry > 0 else "0",
-            pnl=pnl_text,
+            pnl=pnl_text, pnl_usd=pnl_text,
             mark=_format_decimal_places(mark, price_precision) if mark > 0 else None,
             exchange_instrument=orderly_symbol or None,
         ))
@@ -761,7 +761,7 @@ def _overlay_position_protection(positions: List[CanonicalPosition], algo_orders
             side=position.side,
             size=position.size,
             entry_price=position.entry_price,
-            pnl=position.pnl,
+            pnl=position.pnl, pnl_usd=getattr(position, 'pnl_usd', None),
             mark=position.mark,
             exchange_instrument=position.exchange_instrument,
             tp=str(tp_orders[0].get("trigger_price")) if tp_orders and tp_orders[0].get("trigger_price") is not None else None,

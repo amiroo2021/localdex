@@ -1141,7 +1141,7 @@ def _canonical_positions(
                 side=side,
                 size=_display_2(abs(size)),
                 entry_price=_display_2(row.get("entryPrice")),
-                pnl=_money(row.get("unrealizedPnlUsd")),
+                pnl=_money(row.get("unrealizedPnlUsd")), pnl_usd=_money(row.get("unrealizedPnlUsd")),
                 tp=tp,
                 sl=sl,
                 tp_count=tp_count,

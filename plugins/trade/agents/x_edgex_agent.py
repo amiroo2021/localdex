@@ -488,7 +488,7 @@ def _positions_orders(account: str) -> CanonicalResponse:
                 side="long" if size > 0 else "short",
                 size=str(abs(size)),
                 entry_price=str(detail.get("avgEntryPrice") or "0"),
-                pnl=str(detail.get("unrealizePnl") or "0"),
+                pnl=str(detail.get("unrealizePnl") or "0"), pnl_usd=str(detail.get("unrealizePnl") or "0"),
                 tp=tp, sl=sl,
             ))
         groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}

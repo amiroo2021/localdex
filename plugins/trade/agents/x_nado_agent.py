@@ -1273,7 +1273,7 @@ def _normalize_positions(
                 side=side,
                 size=_format_decimal(size),
                 entry_price=_format_decimal(entry) if entry > 0 else "0",
-                pnl=_format_decimal(pnl),
+                pnl=_format_decimal(pnl), pnl_usd=_format_decimal(pnl),
                 exchange_instrument=str(meta.get("symbol") or pid),
                 mark=_format_decimal(mark) if mark > 0 else None,
             )
@@ -3328,7 +3328,7 @@ def _enrich_positions_with_protections(
                     side=pos.side,
                     size=pos.size,
                     entry_price=pos.entry_price,
-                    pnl=pos.pnl,
+                    pnl=pos.pnl, pnl_usd=getattr(pos, 'pnl_usd', None),
                     tp=tp,
                     sl=sl,
                     tp_count=tp_c or None,

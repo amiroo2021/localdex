@@ -121,6 +121,10 @@ class CanonicalPosition:
     max_price: Optional[str] = None
     tickets: Optional[list] = None
 
+    # Nominal USD-equivalent unrealized PnL.
+    # None means the adapter has not supplied it.
+    pnl_usd: str | None = None
+
     def to_dict(self) -> Dict[str, Any]:
         data: Dict[str, Any] = {
             "symbol": self.symbol,
@@ -128,6 +132,7 @@ class CanonicalPosition:
             "size": self.size,
             "entry_price": self.entry_price,
             "pnl": self.pnl,
+            "pnl_usd": self.pnl_usd,
             "tp": self.tp,
             "sl": self.sl,
             "tp_count": self.tp_count,

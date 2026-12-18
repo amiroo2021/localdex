@@ -6806,7 +6806,7 @@ def _normalize_positions(
                 side=side,
                 size=_decimal_text(abs(size_value)),
                 entry_price=_format_decimal_places(entry_price_value, max(0, price_precision)),
-                pnl=pnl_text,
+                pnl=pnl_text, pnl_usd=pnl_text,
             )
         )
     rows.sort(key=lambda item: (item.symbol, item.side))
@@ -6920,7 +6920,7 @@ def _augment_positions_with_protection(
             side=position.side,
             size=position.size,
             entry_price=position.entry_price,
-            pnl=position.pnl,
+            pnl=position.pnl, pnl_usd=getattr(position, 'pnl_usd', None),
             tp=tp_price,
             sl=sl_price,
             tp_count=len(tp_orders) or None,

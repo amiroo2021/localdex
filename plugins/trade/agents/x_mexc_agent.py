@@ -719,6 +719,14 @@ def _normalize_positions(
                 size=_format_decimal(size_coin),
                 entry_price=_format_decimal(entry) if entry > 0 else "0",
                 pnl=_format_decimal(pnl),
+                pnl_usd=(
+                    _format_decimal(pnl)
+                    if str(
+                        (meta.get("raw") or {}).get("settleCoin")
+                        or ""
+                    ).upper() in _STABLE_CURRENCIES
+                    else None
+                ),
                 exchange_instrument=str(meta.get("symbol") or sym),
             )
         )
@@ -2099,6 +2107,7 @@ def _enrich_positions_with_stops(
                 size=pos.size,
                 entry_price=pos.entry_price,
                 pnl=pos.pnl,
+                pnl_usd=pos.pnl_usd,
                 tp=tp_s,
                 sl=sl_s,
                 tp_count=tp_n or None,

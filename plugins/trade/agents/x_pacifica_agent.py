@@ -2833,7 +2833,7 @@ def _attach_pacifica_protection(
                 side=position.side,
                 size=position.size,
                 entry_price=position.entry_price,
-                pnl=position.pnl,
+                pnl=position.pnl, pnl_usd=getattr(position, 'pnl_usd', None),
                 tp=_format_decimal_for_wizard(tp_row.get("stop_price")) if tp_row else position.tp,
                 sl=_format_decimal_for_wizard(sl_row.get("stop_price")) if sl_row else position.sl,
                 tp_count=(1 if tp_row else None) or position.tp_count,
@@ -3068,7 +3068,7 @@ def _execute_positions_management(
                 side=side_canonical,
                 size=format(size_dec, "f"),
                 entry_price=format(entry_dec, "f"),
-                pnl=_format_pnl(pnl),
+                pnl=_format_pnl(pnl), pnl_usd=_format_pnl(pnl),
                 tp=_format_decimal_for_wizard(tp_row.get("stop_price")) if tp_row else None,
                 sl=_format_decimal_for_wizard(sl_row.get("stop_price")) if sl_row else None,
                 tp_count=1 if tp_row else 0,
@@ -4534,7 +4534,7 @@ def _normalize_positions(
                 side=side,
                 size=format(size_dec, "f"),
                 entry_price=format(entry_dec, "f"),
-                pnl=_format_pnl(pnl),
+                pnl=_format_pnl(pnl), pnl_usd=_format_pnl(pnl),
             )
         )
     return out
