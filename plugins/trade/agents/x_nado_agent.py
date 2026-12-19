@@ -736,6 +736,33 @@ def _with_rate_limit(
             )
             limiter.note_retry_after(host, delay)
             time.sleep(max(0.0, float(delay)))
+        except (
+            _nado_pool_requests.exceptions.ConnectionError,
+            _nado_pool_requests.exceptions.Timeout,
+            __import__("urllib3").exceptions.ProtocolError,
+            __import__("http.client", fromlist=["RemoteDisconnected"]).RemoteDisconnected,
+        ) as exc:
+            # Retry only explicitly retryable read requests.
+            # Never replay a potentially accepted write.
+            if kind != "query" or not retry or attempts >= max_attempts:
+                raise
+
+            # Discard the failed thread-local connection pool.
+            session = getattr(_nado_pool_local, "session", None)
+            if session is not None:
+                try:
+                    session.close()
+                finally:
+                    _nado_pool_local.session = None
+
+            delay = limiter.backoff_seconds(attempts)
+
+            logger.warning(
+                "nado read reconnect host=%s attempt=%s error=%s",
+                host, attempts, type(exc).__name__,
+            )
+
+            time.sleep(max(0.0, float(delay)))
         finally:
             elapsed = time.monotonic() - request_started
             if elapsed >= 0.5:
