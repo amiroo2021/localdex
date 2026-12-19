@@ -46,6 +46,7 @@ from eth_account import Account
 from eth_account.messages import encode_typed_data
 
 from . import nado_rate_limit
+from .nado_accounting import position_accounting
 
 from ..canonical import (
     CanonicalCancelGroupResult,
@@ -1196,11 +1197,88 @@ def _balance(account: str) -> CanonicalResponse:
 # ---------------------------------------------------------------------------
 
 
+
+def _indexer_position_events(credentials):
+    """Fetch one read-only accounting snapshot for this account."""
+    sender = _sender_hex(credentials)
+    timestamp = int(time.time())
+
+    payload = {
+        "account_snapshots": {
+            "subaccounts": [sender],
+            "timestamps": [timestamp],
+            "isolated": False,
+            "active": True,
+        }
+    }
+
+    # The archive endpoint does not require signing credentials.
+    archive = {
+        "gateway_url": "https://archive.prod.nado.xyz/v1",
+    }
+
+    try:
+        response = _with_rate_limit(
+            credentials,
+            lambda: _http_json(
+                archive,
+                path="",
+                payload=payload,
+                is_write=False,
+                weight=1,
+            ),
+            kind="query",
+            key="gateway",
+            weight=1,
+            retry=False,
+        )
+
+        snapshots = response.get("snapshots", {})
+        account_rows = snapshots.get(sender, {})
+        rows = account_rows.get(str(timestamp), [])
+
+        events = {}
+        duplicates = set()
+
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+
+            if row.get("isolated") is not False:
+                continue
+
+            if not isinstance(
+                row.get("post_balance", {}).get("perp"),
+                Mapping,
+            ):
+                continue
+
+            pid = int(row["product_id"])
+
+            if pid in events:
+                duplicates.add(pid)
+
+            events[pid] = row
+
+        for pid in duplicates:
+            events.pop(pid, None)
+
+        return events
+
+    except Exception as exc:
+        logger.warning(
+            "nado indexer accounting unavailable: %s",
+            type(exc).__name__,
+        )
+        return {}
+
+
 def _normalize_positions(
     credentials: Mapping[str, str],
     data: Mapping[str, Any],
     *,
     products: Optional[Mapping[int, Mapping[str, Any]]] = None,
+    accounting_events: Optional[Mapping[int, Mapping[str, Any]]] = None,
 ) -> List[CanonicalPosition]:
     """Normalise the venue's raw balances into canonical positions.
 
@@ -1266,14 +1344,35 @@ def _normalize_positions(
             mark = _x18_to_decimal(product.get("oracle_price_x18"))
         # rough uPnL: amount*mark + v_quote
         pnl = amount * mark + v_quote if mark > 0 else Decimal("0")
+
+        # Reporting uses the reconciled indexer cost basis.
+        # Execution callers retain their existing gateway-only path.
+        if accounting_events is not None:
+            result = position_accounting(
+                accounting_events.get(pid, {}),
+                sender=_sender_hex(credentials),
+                product_id=pid,
+                gateway_balance=bal,
+                mark=mark,
+            )
+
+            if result is None:
+                entry, pnl = None, None
+            else:
+                entry, pnl = result
         meta = by_pid.get(pid) or {"symbol": str(pid), "type": "perp", "product_id": pid}
         out.append(
             CanonicalPosition(
                 symbol=_display_symbol(meta),
                 side=side,
                 size=_format_decimal(size),
-                entry_price=_format_decimal(entry) if entry > 0 else "0",
-                pnl=_format_decimal(pnl), pnl_usd=_format_decimal(pnl),
+                entry_price=(
+                    _format_decimal(entry)
+                    if entry is not None and entry > 0
+                    else ""
+                ),
+                pnl=_format_decimal(pnl) if pnl is not None else "",
+                pnl_usd=_format_decimal(pnl) if pnl is not None else None,
                 exchange_instrument=str(meta.get("symbol") or pid),
                 mark=_format_decimal(mark) if mark > 0 else None,
             )
@@ -1484,7 +1583,24 @@ def _positions_orders(account: str) -> CanonicalResponse:
             products = _products_snapshot(credentials)
         except Exception:  # noqa: BLE001
             products = {}
-        positions = _normalize_positions(credentials, data or {}, products=products)
+        has_positions = any(
+            _x18_to_decimal(row.get("balance", {}).get("amount")) != 0
+            for row in (data or {}).get("perp_balances", [])
+            if isinstance(row, Mapping)
+            and isinstance(row.get("balance"), Mapping)
+        )
+
+        accounting_events = (
+            _indexer_position_events(credentials)
+            if has_positions else {}
+        )
+
+        positions = _normalize_positions(
+            credentials,
+            data or {},
+            products=products,
+            accounting_events=accounting_events,
+        )
         positions = _enrich_positions_with_protections(credentials, positions)
         # product ids: open perps + liquid majors for resting orders without position
         by_symbol, by_pid = _ensure_symbols(credentials)
