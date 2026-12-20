@@ -693,26 +693,6 @@ def test_new_confirmations_are_distinct(configured):
     assert first["children"] == second["children"]
 
 
-def test_wallet_lock_shared_between_aliases(
-    configured, tmp_path
-):
-    root = tmp_path / "journals"
-    root.mkdir()
-
-    first = ast._lookup_credentials("alpha")
-    second = ast._lookup_credentials("zzz")
-
-    with patch.object(
-        ast, "_journal_root",
-        return_value=root,
-    ):
-        with ast._account_write_lock(first):
-            with pytest.raises(
-                RuntimeError,
-                match="WRITE_IN_PROGRESS",
-            ):
-                with ast._account_write_lock(second):
-                    pytest.fail("Duplicate lock acquired")
 
 
 def test_journaled_ladder_no_replay(
@@ -787,38 +767,6 @@ def test_journaled_ladder_no_replay(
     assert len(journal["reports"]) == 12
 
 
-def test_unresolved_journal_blocks_new_orders(
-    configured, tmp_path
-):
-    root = tmp_path / "journals"
-    root.mkdir()
-
-    credentials = ast._lookup_credentials(
-        "alpha"
-    )
-
-    with patch.object(
-        ast, "_journal_root",
-        return_value=root,
-    ):
-        with ast._account_write_lock(credentials):
-            ast._journal_begin(
-                credentials,
-                "ladder",
-                "first-confirmation",
-                {"children": []},
-            )
-
-            with pytest.raises(
-                RuntimeError,
-                match="PREVIOUS_WRITE_UNRESOLVED",
-            ):
-                ast._journal_begin(
-                    credentials,
-                    "ladder",
-                    "another-confirmation",
-                    {"children": []},
-                )
 
 
 def market_symbol():
@@ -1455,3 +1403,221 @@ def test_native_batch_live_without_activation_flags(configured):
 
     assert transport.call_args.args[0] == "POST"
     assert transport.call_args.args[1] == "/fapi/v3/batchOrders"
+
+
+def test_independent_confirmations_have_no_account_lock(
+    configured, tmp_path
+):
+    credentials = ast._lookup_credentials("alpha")
+
+    with patch.object(
+        ast, "_journal_root", return_value=tmp_path
+    ):
+        first, _ = ast._journal_begin(
+            credentials,
+            "ladder",
+            "first-confirmation",
+            {"symbol": "ZECUSDT"},
+        )
+
+        second, _ = ast._journal_begin(
+            credentials,
+            "ladder",
+            "second-confirmation",
+            {"symbol": "BTCUSDT"},
+        )
+
+        assert first != second
+        assert first.exists()
+        assert second.exists()
+
+
+def test_unresolved_journal_does_not_block_new_operations(
+    configured, tmp_path
+):
+    credentials = ast._lookup_credentials("alpha")
+
+    with patch.object(
+        ast, "_journal_root", return_value=tmp_path
+    ):
+        path, record = ast._journal_begin(
+            credentials,
+            "ladder",
+            "unresolved-vvv",
+            {"symbol": "VVVUSDT"},
+        )
+
+        ast._journal_finish(
+            path, record, "unresolved", {}
+        )
+
+        for operation in (
+            "ladder",
+            "new_order",
+            "close_position",
+            "set_tp",
+            "set_sl",
+            "cancel",
+        ):
+            new_path, new_record = ast._journal_begin(
+                credentials,
+                operation,
+                "independent-" + operation,
+                {"symbol": "BTCUSDT"},
+            )
+
+            assert new_path.exists()
+            assert new_record["state"] == "pending"
+
+        with pytest.raises(
+            RuntimeError,
+            match="ASTER_CONFIRMATION_ALREADY_EXECUTED",
+        ):
+            ast._journal_begin(
+                credentials,
+                "ladder",
+                "unresolved-vvv",
+                {"symbol": "VVVUSDT"},
+            )
+
+
+def test_atomic_confirmation_claim_without_account_mutex(
+    configured, tmp_path
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    credentials = ast._lookup_credentials("alpha")
+    barrier = Barrier(2)
+
+    def claim():
+        barrier.wait(timeout=5)
+
+        try:
+            ast._journal_begin(
+                credentials,
+                "ladder",
+                "same-confirmation",
+                {"symbol": "BTCUSDT"},
+            )
+        except RuntimeError as exc:
+            assert "ASTER_CONFIRMATION_ALREADY_EXECUTED" in str(exc)
+            return "duplicate"
+
+        return "accepted"
+
+    with patch.object(
+        ast, "_journal_root", return_value=tmp_path
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(
+                lambda _: claim(), range(2)
+            ))
+
+    assert sorted(outcomes) == [
+        "accepted", "duplicate"
+    ]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [-1121, -2018, -2019, -2025, -2027, -4227],
+)
+def test_whole_batch_rejection_is_definitive(
+    configured, code
+):
+    credentials = ast._lookup_credentials("alpha")
+
+    children = [
+        {
+            "symbol": "VVVUSDT",
+            "newClientOrderId": f"test-child-{i}",
+        }
+        for i in range(7)
+    ]
+
+    with patch.object(
+        ast,
+        "_place_native_batch",
+        side_effect=ast.AsterAPIError(
+            code=code, http_status=400
+        ),
+    ) as submit, patch.object(
+        ast, "_query_by_client_id"
+    ) as lookup:
+
+        reports, batches = ast._run_native_batches(
+            credentials,
+            children,
+            pause_seconds=0,
+        )
+
+    assert batches == 1
+    assert submit.call_count == 1
+    lookup.assert_not_called()
+
+    assert [
+        r["status"] for r in reports
+    ] == ["rejected"] * 5 + ["unsubmitted"] * 2
+
+    assert all(
+        r["error_code"] == code
+        for r in reports[:5]
+    )
+
+
+@pytest.mark.parametrize(
+    "code,http_status",
+    [
+        (-1007, 400),
+        (-2019, 503),
+        (-4227, 503),
+    ],
+)
+def test_ambiguous_batch_retains_error_without_replay(
+    configured, code, http_status
+):
+    credentials = ast._lookup_credentials("alpha")
+
+    children = [
+        {
+            "symbol": "VVVUSDT",
+            "newClientOrderId": f"test-child-{i}",
+        }
+        for i in range(7)
+    ]
+
+    with patch.object(
+        ast,
+        "_place_native_batch",
+        side_effect=ast.AsterAPIError(
+            code=code,
+            http_status=http_status,
+        ),
+    ) as submit, patch.object(
+        ast,
+        "_query_by_client_id",
+        side_effect=ast.AsterAPIError(
+            code=-2013, http_status=400
+        ),
+    ) as lookup:
+
+        reports, batches = ast._run_native_batches(
+            credentials,
+            children,
+            pause_seconds=0,
+        )
+
+    assert batches == 1
+    assert submit.call_count == 1
+    assert lookup.call_count == 5
+
+    assert [
+        r["status"] for r in reports
+    ] == ["unknown"] * 5 + ["unsubmitted"] * 2
+
+    assert all(
+        r["error_code"] == code
+        and r["http_status"] == http_status
+        for r in reports[:5]
+    )

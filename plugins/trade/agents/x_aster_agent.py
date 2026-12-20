@@ -13,9 +13,7 @@ from __future__ import annotations
 import json
 import os
 import hashlib
-import fcntl
 
-from contextlib import contextmanager
 import re
 import threading
 import time
@@ -1774,6 +1772,18 @@ def _emit_batch_progress(callback, placed, total):
         pass
 
 
+# Explicit request-level rejection responses.
+# Ambiguous transport/server failures are not included.
+_BATCH_REQUEST_REJECTIONS = {
+    -1121: "Invalid symbol",
+    -2018: "Insufficient balance",
+    -2019: "Insufficient margin",
+    -2025: "Maximum open orders exceeded",
+    -2027: "Maximum allowable position exceeded",
+    -4227: "Request deadline exceeded",
+}
+
+
 def _run_native_batches(
     credentials,
     children,
@@ -1809,6 +1819,7 @@ def _run_native_batches(
 
         raw = None
         rate_limited = False
+        batch_error = None
 
         try:
             raw = _place_native_batch(
@@ -1816,6 +1827,7 @@ def _run_native_batches(
             )
 
         except AsterAPIError as exc:
+            batch_error = exc
             rate_limited = exc.http_status in {
                 403, 418, 429
             }
@@ -1863,6 +1875,23 @@ def _run_native_batches(
                         "error_code": indexed["code"],
                     }
 
+            # Explicit whole-request rejection:
+            # there is no need to query nonexistent children.
+            if (
+                report is None
+                and batch_error is not None
+                and batch_error.http_status in {200, 400}
+                and batch_error.code in _BATCH_REQUEST_REJECTIONS
+            ):
+                report = {
+                    "client_order_id": cid,
+                    "status": "rejected",
+                    "error_code": batch_error.code,
+                    "error": _BATCH_REQUEST_REJECTIONS[
+                        batch_error.code
+                    ],
+                }
+
             # ACK-only or ambiguous response:
             # reconcile through read-only order lookup.
             # Do not send further requests on rate-limiting.
@@ -1893,6 +1922,16 @@ def _run_native_batches(
                         else "unconfirmed_order_status"
                     ),
                 }
+
+            if (
+                report["status"] == "unknown"
+                and batch_error is not None
+            ):
+                if isinstance(batch_error.code, int):
+                    report["error_code"] = batch_error.code
+
+                if isinstance(batch_error.http_status, int):
+                    report["http_status"] = batch_error.http_status
 
             if report["status"] in _ACCEPTED_STATES:
                 order_id = report["order_id"]
@@ -2447,37 +2486,6 @@ def _sync_directory(path):
         os.close(fd)
 
 
-@contextmanager
-def _account_write_lock(credentials):
-    root = _journal_root()
-
-    lock_path = root / (
-        _account_tag(credentials) + ".lock"
-    )
-
-    fd = os.open(
-        str(lock_path),
-        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-        0o600,
-    )
-
-    try:
-        try:
-            fcntl.flock(
-                fd,
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-            )
-
-        except BlockingIOError:
-            raise RuntimeError(
-                "ASTER_ACCOUNT_WRITE_IN_PROGRESS"
-            ) from None
-
-        yield
-
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def _write_json_file(path, record):
@@ -2514,25 +2522,6 @@ def _journal_save(path, record):
     _sync_directory(path.parent)
 
 
-def _check_unresolved_journals(credentials):
-    root = _journal_root()
-    tag = _account_tag(credentials)
-
-    for path in root.glob(tag + "-*.json"):
-        try:
-            record = json.loads(
-                path.read_text(encoding="utf-8")
-            )
-
-        except Exception:
-            raise RuntimeError(
-                "ASTER_JOURNAL_RECONCILIATION_REQUIRED"
-            ) from None
-
-        if record.get("state") != "resolved":
-            raise RuntimeError(
-                "ASTER_PREVIOUS_WRITE_UNRESOLVED"
-            )
 
 
 def _journal_begin(
@@ -2554,11 +2543,6 @@ def _journal_begin(
         raise RuntimeError(
             "ASTER_CONFIRMATION_ALREADY_EXECUTED"
         )
-
-    # Do not place new exposure while a previous
-    # ambiguous request has not been reconciled.
-    if operation != "cancel":
-        _check_unresolved_journals(credentials)
 
     record = {
         "exchange": "aster",
@@ -2599,133 +2583,151 @@ def _handle_ladder_live(account, request):
 
     # Only the native batch route is used.
     # No sequential individual-order fallback.
-    with _account_write_lock(credentials):
-        _check_unresolved_journals(credentials)
 
-        position_mode = _get_position_mode(
-            credentials
+    position_mode = _get_position_mode(
+        credentials
+    )
+
+    children = _confirmed_children(
+        request, position_mode
+    )
+
+    _preflight_confirmed_ladder(
+        credentials,
+        children,
+        request["confirmed_plan"]["instrument"],
+    )
+
+    plan = request.get("confirmed_plan") or {}
+
+    digest = str(
+        plan.get("_confirmation_digest") or ""
+    )
+
+    if not re.fullmatch(
+        r"[0-9a-f]{64}", digest
+    ):
+        raise ValueError(
+            "ASTER_CONFIRMATION_DIGEST_REQUIRED"
         )
 
-        children = _confirmed_children(
-            request, position_mode
+    # Every client order ID is saved before the
+    # first native batch touches the exchange.
+    journal_path, record = _journal_begin(
+        credentials,
+        "ladder",
+        digest,
+        {
+            "symbol": children[0]["symbol"],
+            "children": children,
+            "confirmation_digest": digest,
+        },
+    )
+
+    def checkpoint(reports, batch_count):
+        record["reports"] = list(reports)
+
+        record["batch_count"] = batch_count
+
+        record["updated_at"] = int(
+            time.time()
         )
 
-        _preflight_confirmed_ladder(
-            credentials,
-            children,
-            request["confirmed_plan"]["instrument"],
+        _journal_save(
+            journal_path, record
         )
 
-        plan = request.get("confirmed_plan") or {}
+    reports, batches = _run_native_batches(
+        credentials,
+        children,
+        on_progress=request.get("on_progress"),
+        # Transport now performs dynamic pacing.
+        pause_seconds=0,
+        checkpoint=checkpoint,
+    )
 
-        digest = str(
-            plan.get("_confirmation_digest") or ""
-        )
+    result = _ladder_execution_result(
+        request,
+        children,
+        reports,
+        batches,
+    )
 
-        if not re.fullmatch(
-            r"[0-9a-f]{64}", digest
-        ):
-            raise ValueError(
-                "ASTER_CONFIRMATION_DIGEST_REQUIRED"
+    record["reports"] = reports
+
+    unresolved = bool(
+        result.uncertain_child_count
+    )
+
+    _journal_finish(
+        journal_path,
+        record,
+        (
+            "unresolved"
+            if unresolved
+            else "resolved"
+        ),
+        result.to_dict(),
+    )
+
+    data = {
+        "execution": "batch",
+        "native_batch_size": NATIVE_BATCH_SIZE,
+        "journal_id": journal_path.stem,
+        "requested": len(children),
+        "accepted": result.accepted_child_count,
+        "rejected": result.rejected_child_count,
+        "unknown": result.uncertain_child_count,
+        "unsubmitted":
+            result.not_attempted_child_count,
+    }
+
+    exchange_codes = sorted({
+        report["error_code"]
+        for report in reports
+        if isinstance(report.get("error_code"), int)
+    })
+
+    error_summary = ""
+
+    if exchange_codes:
+        data["exchange_error_codes"] = exchange_codes
+
+        error_summary = " Exchange errors: " + ", ".join(
+            f"{code}: "
+            + _BATCH_REQUEST_REJECTIONS.get(
+                code, "Exchange request error"
             )
+            for code in exchange_codes
+        ) + "."
 
-        # Every client order ID is saved before the
-        # first native batch touches the exchange.
-        journal_path, record = _journal_begin(
-            credentials,
-            "ladder",
-            digest,
-            {
-                "symbol": children[0]["symbol"],
-                "children": children,
-                "confirmation_digest": digest,
-            },
-        )
-
-        def checkpoint(reports, batch_count):
-            record["reports"] = list(reports)
-
-            record["batch_count"] = batch_count
-
-            record["updated_at"] = int(
-                time.time()
-            )
-
-            _journal_save(
-                journal_path, record
-            )
-
-        reports, batches = _run_native_batches(
-            credentials,
-            children,
-            on_progress=request.get("on_progress"),
-            # Transport now performs dynamic pacing.
-            pause_seconds=0,
-            checkpoint=checkpoint,
-        )
-
-        result = _ladder_execution_result(
-            request,
-            children,
-            reports,
-            batches,
-        )
-
-        record["reports"] = reports
-
-        unresolved = bool(
-            result.uncertain_child_count
-        )
-
-        _journal_finish(
-            journal_path,
-            record,
-            (
-                "unresolved"
-                if unresolved
-                else "resolved"
-            ),
-            result.to_dict(),
-        )
-
-        data = {
-            "execution": "batch",
-            "native_batch_size": NATIVE_BATCH_SIZE,
-            "journal_id": journal_path.stem,
-            "requested": len(children),
-            "accepted": result.accepted_child_count,
-            "rejected": result.rejected_child_count,
-            "unknown": result.uncertain_child_count,
-            "unsubmitted":
-                result.not_attempted_child_count,
-        }
-
-        if result.verified:
-            return make_success(
-                "ladder",
-                name,
-                account,
-                ladder=result,
-                data=data,
-            )
-
-        return make_failure(
+    if result.verified:
+        return make_success(
             "ladder",
             name,
             account,
-            (
-                "ASTER_ORDER_STATUS_UNKNOWN"
-                if unresolved
-                else "ASTER_LADDER_INCOMPLETE"
-            ),
-            (
-                "Aster ladder incomplete. "
-                "Review the reported child outcomes. "
-                "Do not blindly retry."
-            ),
             ladder=result,
             data=data,
         )
+
+    return make_failure(
+        "ladder",
+        name,
+        account,
+        (
+            "ASTER_ORDER_STATUS_UNKNOWN"
+            if unresolved
+            else "ASTER_LADDER_INCOMPLETE"
+        ),
+        (
+            "Aster ladder incomplete. "
+            "Review the reported child outcomes. "
+            "Do not blindly retry."
+            + error_summary
+        ),
+        ladder=result,
+        data=data,
+    )
 
 
 def _positive(value, field):
@@ -3101,132 +3103,130 @@ def _handle_new_order(account, request):
         or request.get("reduceOnly")
     )
 
-    with _account_write_lock(credentials):
-        _check_unresolved_journals(credentials)
 
-        row = _find_symbol_row(requested)
-        native = str(row["symbol"])
+    row = _find_symbol_row(requested)
+    native = str(row["symbol"])
 
-        mode = _get_position_mode(credentials)
+    mode = _get_position_mode(credentials)
 
-        if reducing:
-            direction = (
-                "long" if side == "SELL"
-                else "short"
+    if reducing:
+        direction = (
+            "long" if side == "SELL"
+            else "short"
+        )
+
+        position = _target_position(
+            credentials, native, direction
+        )
+
+        if quantity > _position_quantity(position):
+            raise ValueError(
+                "ASTER_REDUCE_QUANTITY_EXCEEDS_POSITION"
             )
 
-            position = _target_position(
-                credentials, native, direction
-            )
+    child = _build_order_wire(
+        row,
+        side,
+        kind,
+        quantity,
+        price,
+        mode,
+        reducing,
+    )
 
-            if quantity > _position_quantity(position):
-                raise ValueError(
-                    "ASTER_REDUCE_QUANTITY_EXCEEDS_POSITION"
-                )
+    if not reducing:
+        reference_price = price
 
-        child = _build_order_wire(
+        if reference_price is None:
+            reference_price, _ = _mark_price(native)
+
+        _validate_entry_notional(
             row,
-            side,
-            kind,
             quantity,
-            price,
-            mode,
-            reducing,
+            reference_price,
         )
 
-        if not reducing:
-            reference_price = price
-
-            if reference_price is None:
-                reference_price, _ = _mark_price(native)
-
-            _validate_entry_notional(
-                row,
-                quantity,
-                reference_price,
-            )
-
-        if kind == "LIMIT":
-            _preflight_ladder(
-                credentials, [child]
-            )
-
-        journal_path, record = _journal_begin(
-            credentials,
-            "new_order",
-            _write_key("new_order", request),
-            {"order": child},
+    if kind == "LIMIT":
+        _preflight_ladder(
+            credentials, [child]
         )
 
-        status, response = _execute_single_order(
-            credentials, child
+    journal_path, record = _journal_begin(
+        credentials,
+        "new_order",
+        _write_key("new_order", request),
+        {"order": child},
+    )
+
+    status, response = _execute_single_order(
+        credentials, child
+    )
+
+    verified = status in _ACCEPTED_STATES
+
+    submitted_price = price or Decimal("0")
+
+    if response and kind == "MARKET":
+        submitted_price = _decimal(
+            response.get("avgPrice") or "0"
         )
 
-        verified = status in _ACCEPTED_STATES
+    result = CanonicalOrderResult(
+        symbol=requested,
+        side=side.lower(),
+        order_type=kind.lower(),
+        requested_volume=_format_decimal(quantity),
+        requested_price=_format_decimal(
+            price or Decimal("0")
+        ),
+        submitted_volume=(
+            _format_decimal(quantity)
+            if verified else "0"
+        ),
+        submitted_price=(
+            _format_decimal(submitted_price)
+            if verified else "0"
+        ),
+        verified=verified,
+        status=status,
+        exchange_order_id=(
+            str(response["orderId"])
+            if response else None
+        ),
+        client_order_id=child["newClientOrderId"],
+    )
 
-        submitted_price = price or Decimal("0")
+    record["reports"] = [
+        _single_report(child, status, response)
+    ]
 
-        if response and kind == "MARKET":
-            submitted_price = _decimal(
-                response.get("avgPrice") or "0"
-            )
+    _journal_finish(
+        journal_path,
+        record,
+        (
+            "unresolved"
+            if status == "unknown"
+            else "resolved"
+        ),
+        result.to_dict(),
+    )
 
-        result = CanonicalOrderResult(
-            symbol=requested,
-            side=side.lower(),
-            order_type=kind.lower(),
-            requested_volume=_format_decimal(quantity),
-            requested_price=_format_decimal(
-                price or Decimal("0")
-            ),
-            submitted_volume=(
-                _format_decimal(quantity)
-                if verified else "0"
-            ),
-            submitted_price=(
-                _format_decimal(submitted_price)
-                if verified else "0"
-            ),
-            verified=verified,
-            status=status,
-            exchange_order_id=(
-                str(response["orderId"])
-                if response else None
-            ),
-            client_order_id=child["newClientOrderId"],
-        )
-
-        record["reports"] = [
-            _single_report(child, status, response)
-        ]
-
-        _journal_finish(
-            journal_path,
-            record,
-            (
-                "unresolved"
-                if status == "unknown"
-                else "resolved"
-            ),
-            result.to_dict(),
-        )
-
-        if verified:
-            return make_success(
-                "new_order",
-                name,
-                account,
-                order=result,
-            )
-
-        return make_failure(
+    if verified:
+        return make_success(
             "new_order",
             name,
             account,
-            "ASTER_ORDER_NOT_VERIFIED",
-            "Order was rejected or remains unconfirmed.",
             order=result,
         )
+
+    return make_failure(
+        "new_order",
+        name,
+        account,
+        "ASTER_ORDER_NOT_VERIFIED",
+        "Order was rejected or remains unconfirmed.",
+        order=result,
+    )
 
 
 def _cancel_exact(credentials, native, targets):
@@ -3389,122 +3389,121 @@ def _handle_cancel_order_group(account, request):
             "ASTER_EXACT_CANCEL_SCOPE_REQUIRED"
         )
 
-    with _account_write_lock(credentials):
-        row = _find_symbol_row(requested)
-        native = row["symbol"]
+    row = _find_symbol_row(requested)
+    native = row["symbol"]
 
-        orders = _fetch_open_orders(
-            credentials, native
+    orders = _fetch_open_orders(
+        credentials, native
+    )
+
+    matches = [
+        order for order in orders
+        if order["symbol"] == native
+        and _cancel_scope_matches(
+            order, side, kind
         )
+    ]
+
+    selected_ids = request.get("order_ids")
+
+    if selected_ids is not None:
+        if not isinstance(
+            selected_ids, (list, tuple)
+        ):
+            raise ValueError(
+                "ASTER_INVALID_CANCEL_ORDER_IDS"
+            )
+
+        selected_ids = {
+            str(value)
+            for value in selected_ids
+        }
 
         matches = [
-            order for order in orders
-            if order["symbol"] == native
-            and _cancel_scope_matches(
-                order, side, kind
-            )
+            order for order in matches
+            if str(order["orderId"])
+            in selected_ids
         ]
 
-        selected_ids = request.get("order_ids")
-
-        if selected_ids is not None:
-            if not isinstance(
-                selected_ids, (list, tuple)
-            ):
-                raise ValueError(
-                    "ASTER_INVALID_CANCEL_ORDER_IDS"
-                )
-
-            selected_ids = {
-                str(value)
-                for value in selected_ids
-            }
-
-            matches = [
-                order for order in matches
-                if str(order["orderId"])
-                in selected_ids
-            ]
-
-        elif kind == "limit":
-            classes = {
-                _order_classification(order)
-                for order in matches
-            }
-
-            if len(classes) > 1:
-                raise ValueError(
-                    "ASTER_AMBIGUOUS_LIMIT_CANCEL_GROUP"
-                )
-
-        ids = [
-            str(order["orderId"])
+    elif kind == "limit":
+        classes = {
+            _order_classification(order)
             for order in matches
-        ]
+        }
 
-        journal_path, record = _journal_begin(
-            credentials,
-            "cancel",
-            _write_key("cancel", request),
-            {
-                "symbol": native,
-                "order_ids": ids,
-            },
-        )
-
-        summary = _cancel_exact(
-            credentials, native, ids
-        )
-
-        verified = summary["verified"]
-
-        result = CanonicalCancelGroupResult(
-            symbol=requested,
-            side=side,
-            targeted_order_count=summary["targeted"],
-            cancelled_order_count=summary["cancelled"],
-            confirmed_absent_count=summary["absent"],
-            remaining_target_count=summary["remaining"],
-            verified=verified,
-            partial=(
-                not verified
-                and summary["absent"] > 0
-            ),
-            status=(
-                "success" if verified
-                else "partial" if summary["absent"]
-                else "unknown"
-            ),
-            batch_count=len(summary["batches"]),
-            batches=summary["batches"],
-            requested_cancel_count=summary["targeted"],
-            verified_cancel_count=summary["absent"],
-            rate_limited=summary["rate_limited"],
-        )
-
-        _journal_finish(
-            journal_path,
-            record,
-            "resolved" if verified else "unresolved",
-            result.to_dict(),
-        )
-
-        if verified:
-            return make_success(
-                "cancel_order_group",
-                name,
-                account,
-                cancel_group=result,
+        if len(classes) > 1:
+            raise ValueError(
+                "ASTER_AMBIGUOUS_LIMIT_CANCEL_GROUP"
             )
 
-        return make_failure(
+    ids = [
+        str(order["orderId"])
+        for order in matches
+    ]
+
+    journal_path, record = _journal_begin(
+        credentials,
+        "cancel",
+        _write_key("cancel", request),
+        {
+            "symbol": native,
+            "order_ids": ids,
+        },
+    )
+
+    summary = _cancel_exact(
+        credentials, native, ids
+    )
+
+    verified = summary["verified"]
+
+    result = CanonicalCancelGroupResult(
+        symbol=requested,
+        side=side,
+        targeted_order_count=summary["targeted"],
+        cancelled_order_count=summary["cancelled"],
+        confirmed_absent_count=summary["absent"],
+        remaining_target_count=summary["remaining"],
+        verified=verified,
+        partial=(
+            not verified
+            and summary["absent"] > 0
+        ),
+        status=(
+            "success" if verified
+            else "partial" if summary["absent"]
+            else "unknown"
+        ),
+        batch_count=len(summary["batches"]),
+        batches=summary["batches"],
+        requested_cancel_count=summary["targeted"],
+        verified_cancel_count=summary["absent"],
+        rate_limited=summary["rate_limited"],
+    )
+
+    _journal_finish(
+        journal_path,
+        record,
+        "resolved" if verified else "unresolved",
+        result.to_dict(),
+    )
+
+    if verified:
+        return make_success(
             "cancel_order_group",
             name,
             account,
-            "ASTER_CANCEL_INCOMPLETE",
-            "Some targeted orders were not confirmed absent.",
             cancel_group=result,
         )
+
+    return make_failure(
+        "cancel_order_group",
+        name,
+        account,
+        "ASTER_CANCEL_INCOMPLETE",
+        "Some targeted orders were not confirmed absent.",
+        cancel_group=result,
+    )
 
 
 def _handle_close_position(account, request):
@@ -3518,114 +3517,112 @@ def _handle_close_position(account, request):
         request.get("side")
     )
 
-    with _account_write_lock(credentials):
-        _check_unresolved_journals(credentials)
 
-        row = _find_symbol_row(requested)
-        native = row["symbol"]
+    row = _find_symbol_row(requested)
+    native = row["symbol"]
 
-        position = _target_position(
-            credentials, native, direction
-        )
+    position = _target_position(
+        credentials, native, direction
+    )
 
-        quantity = _position_quantity(position)
+    quantity = _position_quantity(position)
 
-        child = _build_order_wire(
-            row,
-            "SELL" if direction == "long" else "BUY",
-            "MARKET",
-            quantity,
-            None,
-            _get_position_mode(credentials),
-            reducing=True,
-        )
+    child = _build_order_wire(
+        row,
+        "SELL" if direction == "long" else "BUY",
+        "MARKET",
+        quantity,
+        None,
+        _get_position_mode(credentials),
+        reducing=True,
+    )
 
-        journal_path, record = _journal_begin(
-            credentials,
-            "close_position",
-            _write_key("close_position", request),
-            {"order": child},
-        )
+    journal_path, record = _journal_begin(
+        credentials,
+        "close_position",
+        _write_key("close_position", request),
+        {"order": child},
+    )
 
-        status, response = _execute_single_order(
-            credentials, child
-        )
+    status, response = _execute_single_order(
+        credentials, child
+    )
 
-        verified = False
-        remaining = None
+    verified = False
+    remaining = None
 
-        if status in _ACCEPTED_STATES:
-            try:
-                remaining = sum(
-                    (
-                        _position_quantity(item)
-                        for item in _fetch_positions(
-                            credentials
-                        )
-                        if item["symbol"] == native
-                        and _position_direction(item)
-                        == direction
-                    ),
-                    Decimal("0"),
-                )
-
-                verified = remaining == 0
-
-            except Exception:
-                pass
-
-        result = CanonicalPositionActionResult(
-            operation="close_position",
-            symbol=requested,
-            verified=verified,
-            status=(
-                "success" if verified
-                else "rejected" if status == "rejected"
-                else "unknown"
-            ),
-            exchange_order_id=(
-                str(response["orderId"])
-                if response else None
-            ),
-            current_side=direction,
-            current_size=(
-                _format_decimal(remaining)
-                if remaining is not None
-                else None
-            ),
-        )
-
-        record["reports"] = [
-            _single_report(child, status, response)
-        ]
-
-        _journal_finish(
-            journal_path,
-            record,
-            (
-                "resolved"
-                if verified or status == "rejected"
-                else "unresolved"
-            ),
-            result.to_dict(),
-        )
-
-        if verified:
-            return make_success(
-                "close_position",
-                name,
-                account,
-                position_action=result,
+    if status in _ACCEPTED_STATES:
+        try:
+            remaining = sum(
+                (
+                    _position_quantity(item)
+                    for item in _fetch_positions(
+                        credentials
+                    )
+                    if item["symbol"] == native
+                    and _position_direction(item)
+                    == direction
+                ),
+                Decimal("0"),
             )
 
-        return make_failure(
+            verified = remaining == 0
+
+        except Exception:
+            pass
+
+    result = CanonicalPositionActionResult(
+        operation="close_position",
+        symbol=requested,
+        verified=verified,
+        status=(
+            "success" if verified
+            else "rejected" if status == "rejected"
+            else "unknown"
+        ),
+        exchange_order_id=(
+            str(response["orderId"])
+            if response else None
+        ),
+        current_side=direction,
+        current_size=(
+            _format_decimal(remaining)
+            if remaining is not None
+            else None
+        ),
+    )
+
+    record["reports"] = [
+        _single_report(child, status, response)
+    ]
+
+    _journal_finish(
+        journal_path,
+        record,
+        (
+            "resolved"
+            if verified or status == "rejected"
+            else "unresolved"
+        ),
+        result.to_dict(),
+    )
+
+    if verified:
+        return make_success(
             "close_position",
             name,
             account,
-            "ASTER_CLOSE_NOT_VERIFIED",
-            "The requested position was not confirmed closed.",
             position_action=result,
         )
+
+    return make_failure(
+        "close_position",
+        name,
+        account,
+        "ASTER_CLOSE_NOT_VERIFIED",
+        "The requested position was not confirmed closed.",
+        position_action=result,
+    )
 
 
 def _protection_wire(
@@ -3723,127 +3720,125 @@ def _handle_set_protection(
             "ASTER_INVALID_PROTECTION_PRICE"
         )
 
-    with _account_write_lock(credentials):
-        _check_unresolved_journals(credentials)
 
-        row = _find_symbol_row(requested)
-        native = row["symbol"]
+    row = _find_symbol_row(requested)
+    native = row["symbol"]
 
-        _target_position(
-            credentials, native, direction
-        )
+    _target_position(
+        credentials, native, direction
+    )
 
-        orders = _fetch_open_orders(
-            credentials, native
-        )
+    orders = _fetch_open_orders(
+        credentials, native
+    )
 
-        old_ids = _same_kind_protections(
-            orders, native, direction, operation
-        )
+    old_ids = _same_kind_protections(
+        orders, native, direction, operation
+    )
 
-        child = None
+    child = None
 
-        if price > 0:
-            mark, _ = _mark_price(native)
+    if price > 0:
+        mark, _ = _mark_price(native)
 
-            child = _protection_wire(
-                row,
-                direction,
-                operation,
-                price,
-                _get_position_mode(credentials),
-                mark,
-            )
-
-        journal_path, record = _journal_begin(
-            credentials,
+        child = _protection_wire(
+            row,
+            direction,
             operation,
-            _write_key(operation, request),
-            {
-                "symbol": native,
-                "new_order": child,
-                "previous_order_ids": old_ids,
-            },
+            price,
+            _get_position_mode(credentials),
+            mark,
         )
 
-        response = None
-        status = "accepted"
+    journal_path, record = _journal_begin(
+        credentials,
+        operation,
+        _write_key(operation, request),
+        {
+            "symbol": native,
+            "new_order": child,
+            "previous_order_ids": old_ids,
+        },
+    )
 
-        if child is not None:
-            # Place the replacement before removing
-            # existing protection. Preserve existing
-            # orders if replacement cannot be verified.
-            status, response = _execute_single_order(
-                credentials, child
-            )
+    response = None
+    status = "accepted"
 
-            record["reports"] = [
-                _single_report(child, status, response)
-            ]
-
-            # Persist acknowledgement before cancellation.
-            _journal_save(journal_path, record)
-
-        verified = False
-
-        if child is None or status == "accepted":
-            cancellation = _cancel_exact(
-                credentials, native, old_ids
-            )
-
-            record["previous_order_cancellation"] = (
-                cancellation
-            )
-
-            verified = cancellation["verified"]
-
-        result = CanonicalPositionActionResult(
-            operation=operation,
-            symbol=requested,
-            verified=verified,
-            price=_format_decimal(price),
-            removed=(
-                verified and price == 0
-            ),
-            status=(
-                "success" if verified
-                else "rejected" if status == "rejected"
-                else "unknown"
-            ),
-            exchange_order_id=(
-                str(response["orderId"])
-                if response else None
-            ),
-            current_side=direction,
+    if child is not None:
+        # Place the replacement before removing
+        # existing protection. Preserve existing
+        # orders if replacement cannot be verified.
+        status, response = _execute_single_order(
+            credentials, child
         )
 
-        _journal_finish(
-            journal_path,
-            record,
-            (
-                "resolved"
-                if verified or status == "rejected"
-                else "unresolved"
-            ),
-            result.to_dict(),
+        record["reports"] = [
+            _single_report(child, status, response)
+        ]
+
+        # Persist acknowledgement before cancellation.
+        _journal_save(journal_path, record)
+
+    verified = False
+
+    if child is None or status == "accepted":
+        cancellation = _cancel_exact(
+            credentials, native, old_ids
         )
 
-        if verified:
-            return make_success(
-                operation,
-                name,
-                account,
-                position_action=result,
-            )
+        record["previous_order_cancellation"] = (
+            cancellation
+        )
 
-        return make_failure(
+        verified = cancellation["verified"]
+
+    result = CanonicalPositionActionResult(
+        operation=operation,
+        symbol=requested,
+        verified=verified,
+        price=_format_decimal(price),
+        removed=(
+            verified and price == 0
+        ),
+        status=(
+            "success" if verified
+            else "rejected" if status == "rejected"
+            else "unknown"
+        ),
+        exchange_order_id=(
+            str(response["orderId"])
+            if response else None
+        ),
+        current_side=direction,
+    )
+
+    _journal_finish(
+        journal_path,
+        record,
+        (
+            "resolved"
+            if verified or status == "rejected"
+            else "unresolved"
+        ),
+        result.to_dict(),
+    )
+
+    if verified:
+        return make_success(
             operation,
             name,
             account,
-            "ASTER_PROTECTION_NOT_VERIFIED",
-            "Review the position and existing protection.",
             position_action=result,
         )
+
+    return make_failure(
+        operation,
+        name,
+        account,
+        "ASTER_PROTECTION_NOT_VERIFIED",
+        "Review the position and existing protection.",
+        position_action=result,
+    )
 
 
 
