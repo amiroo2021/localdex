@@ -485,6 +485,7 @@ class WizardState:
     order: Dict[str, Any] = field(default_factory=dict)
     flow: Optional[str] = None
     ladder: Dict[str, Any] = field(default_factory=dict)
+    ladder_input_guidance: Dict[str, Any] = field(default_factory=dict)
     cancel: Dict[str, Any] = field(default_factory=dict)
     positions: List[Dict[str, Any]] = field(default_factory=list)
     position: Dict[str, Any] = field(default_factory=dict)
@@ -2980,6 +2981,7 @@ class TradeWizard:
 
     def _render_ladder(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
+        state.ladder_input_guidance.clear()
         state.state = "ladder"
         state.flow = "ladder"
         state.symbol = None
@@ -3038,6 +3040,7 @@ class TradeWizard:
 
     def _render_ladder_symbol(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
+        state.ladder_input_guidance.clear()
         state.state = "ladder_symbol"
         state.flow = "ladder"
         state.symbol = None
@@ -3058,6 +3061,7 @@ class TradeWizard:
 
     def _render_ladder_awaiting_symbol(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
+        state.ladder_input_guidance.clear()
         state.state = "awaiting_symbol"
         state.flow = "ladder"
         state.symbol = None
@@ -3132,21 +3136,244 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix == "side:buy":
-            state.ladder["side"] = "buy"
-            return self._render_ladder_order_count(chat_key)
-        if suffix == "side:sell":
-            state.ladder["side"] = "sell"
+        if suffix in {"side:buy", "side:sell"}:
+            state.ladder["side"] = suffix.split(":", 1)[1]
+            state.ladder.pop("confirmed_plan", None)
+            state.ladder.pop("plan", None)
+            self._refresh_ladder_input_guidance(state)
             return self._render_ladder_order_count(chat_key)
         return self._render_ladder_side(chat_key)
+
+
+    def _ladder_input_context(self, state):
+        return (
+            state.exchange,
+            state.account,
+            state.symbol or state.ladder.get("symbol"),
+            str(state.ladder.get("side") or "").lower(),
+        )
+
+    def _refresh_ladder_input_guidance(self, state):
+        state.ladder_input_guidance.clear()
+        context = self._ladder_input_context(state)
+        exchange, account, symbol, side = context
+
+        lookup = getattr(
+            self._desk, "ladder_input_constraints", None
+        )
+
+        constraints = {}
+
+        if exchange and account and symbol and callable(lookup):
+            try:
+                result = lookup({
+                    "exchange": exchange,
+                    "account": account,
+                    "symbol": symbol,
+                    "side": side,
+                })
+                if isinstance(result, dict):
+                    constraints = result
+            except Exception:
+                pass
+
+        state.ladder_input_guidance = {
+            "context": context,
+            "constraints": constraints,
+        }
+
+    @staticmethod
+    def _ladder_guidance_decimal(value):
+        try:
+            if value is not None and not isinstance(value, bool):
+                result = Decimal(str(value).replace(",", ""))
+                if result.is_finite() and result > 0:
+                    return result
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _ladder_guidance_format(value):
+        result = format(value, ",f")
+        if "." in result:
+            result = result.rstrip("0").rstrip(".")
+        return result
+
+    def _ladder_input_text(self, state, field):
+        ladder = state.ladder
+        info = state.resolved_instrument or {}
+
+        side = str(ladder.get("side") or "").lower()
+
+        symbol = str(
+            info.get("base")
+            or info.get("display_symbol")
+            or state.symbol
+            or ladder.get("symbol")
+            or ""
+        )
+
+        emoji = "🔵" if side == "buy" else "🔴" if side == "sell" else ""
+
+        title = "Ladder"
+
+        if symbol:
+            title += f" {emoji} {symbol}".replace("  ", " ")
+
+        fields = (
+            "order_count", "total_volume",
+            "start_price", "end_price",
+        )
+
+        index = fields.index(field)
+
+        number = self._ladder_guidance_decimal
+        fmt = self._ladder_guidance_format
+
+        count = number(ladder.get("order_count"))
+        volume = number(ladder.get("total_volume"))
+        start = number(ladder.get("start_price"))
+
+        if index >= 1 and count is not None:
+            title += f" - {fmt(count)} orders"
+
+        if index >= 2 and volume is not None:
+            title += f" - Vol: {fmt(volume)}"
+
+        if index >= 3 and start is not None:
+            title += f" - Start: {fmt(start)}"
+
+        guidance = state.ladder_input_guidance or {}
+
+        constraints = (
+            guidance.get("constraints") or {}
+            if guidance.get("context") == self._ladder_input_context(state)
+            else {}
+        )
+
+        details = []
+
+        if field == "order_count":
+            maximum = number(constraints.get("maximum_orders"))
+            minimum = number(constraints.get("minimum_orders"))
+
+            if maximum is not None:
+                details.append(
+                    f"Max orders for {symbol}: {fmt(maximum)}"
+                )
+
+            if minimum is not None and minimum > 1:
+                details.append(
+                    f"Min orders for {symbol}: {fmt(minimum)}"
+                )
+
+        elif field == "total_volume":
+            maximum = number(
+                constraints.get("maximum_total_volume")
+            )
+            per_order = number(
+                constraints.get("maximum_size")
+            )
+
+            if state.exchange == "mt5":
+                maximum = None
+
+                lots = number(info.get("volume_max"))
+                contract = number(
+                    info.get("contract_size")
+                    or ladder.get("contract_size")
+                )
+
+                per_order = (
+                    lots * contract
+                    if lots is not None and contract is not None
+                    else None
+                )
+
+            if maximum is not None:
+                details.append(
+                    f"Max volume for {symbol}: {fmt(maximum)}"
+                )
+
+            if per_order is not None:
+                details.append(
+                    f"Max per order: {fmt(per_order)}"
+                )
+
+                if count is not None:
+                    upper = per_order * count
+
+                    if maximum is None or upper < maximum:
+                        details.append(
+                            f"Max volume for {symbol} "
+                            f"(size cap): {fmt(upper)}"
+                        )
+
+        elif field == "start_price":
+            for value in (
+                constraints.get("market_price"),
+                constraints.get("mark_price"),
+                constraints.get("price"),
+                info.get("price"),
+                info.get("mark_price"),
+            ):
+                price = number(value)
+                if price is not None:
+                    details.append(
+                        f"Current {symbol} price: {fmt(price)}"
+                    )
+                    break
+
+        if field in {"start_price", "end_price"}:
+            lower = number(
+                constraints.get("minimum_limit_price")
+            )
+            upper = number(
+                constraints.get("maximum_limit_price")
+            )
+
+            lowest = (
+                (field == "end_price" and side == "buy")
+                or (field == "start_price" and side == "sell")
+            )
+
+            bound = lower if lowest else upper
+
+            if bound is not None and side in {"buy", "sell"}:
+                label = (
+                    "Lowest permitted order price"
+                    if lowest
+                    else "Highest permitted order price"
+                )
+                details.append(f"{label}: {fmt(bound)}")
+
+        prompts = {
+            "order_count": "Enter Number of Orders:",
+            "total_volume": "Enter Total Volume:",
+            "start_price": "Enter Start Price:",
+            "end_price": "Enter End Price:",
+        }
+
+        sections = [title]
+
+        if details:
+            sections.append("\n".join(details))
+
+        sections.append(prompts[field])
+
+        return "\n\n".join(sections)
+
 
     def _render_ladder_order_count(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
         state.state = "awaiting_ladder_order_count"
         state.flow = "ladder"
         return Screen(
-            text="Ladder\n\nEnter Number of Orders:",
-            buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            text=self._ladder_input_text(state, "order_count"),
+            buttons=[
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+            ],
             state="awaiting_ladder_order_count",
         )
 
@@ -3155,8 +3382,10 @@ class TradeWizard:
         state.state = "awaiting_ladder_total_volume"
         state.flow = "ladder"
         return Screen(
-            text="Ladder\n\nEnter Total Volume:",
-            buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            text=self._ladder_input_text(state, "total_volume"),
+            buttons=[
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+            ],
             state="awaiting_ladder_total_volume",
         )
 
@@ -3165,8 +3394,10 @@ class TradeWizard:
         state.state = "awaiting_ladder_start_price"
         state.flow = "ladder"
         return Screen(
-            text="Ladder\n\nEnter Start Price:",
-            buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            text=self._ladder_input_text(state, "start_price"),
+            buttons=[
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+            ],
             state="awaiting_ladder_start_price",
         )
 
@@ -3175,8 +3406,10 @@ class TradeWizard:
         state.state = "awaiting_ladder_end_price"
         state.flow = "ladder"
         return Screen(
-            text="Ladder\n\nEnter End Price:",
-            buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            text=self._ladder_input_text(state, "end_price"),
+            buttons=[
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+            ],
             state="awaiting_ladder_end_price",
         )
 
@@ -3383,18 +3616,23 @@ class TradeWizard:
 
     def _render_ladder_text_error(self, chat_key: Tuple[Any, ...], state_name: str, message: str) -> Screen:
         state = self._state_for(chat_key)
-        title = "Ladder"
-        if state_name == "awaiting_ladder_order_count":
-            buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
-            return Screen(text=f"{title}\n\nEnter Number of Orders:\n\n{message}", buttons=buttons, state=state_name)
-        if state_name == "awaiting_ladder_total_volume":
-            buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
-            return Screen(text=f"{title}\n\nEnter Total Volume:\n\n{message}", buttons=buttons, state=state_name)
-        if state_name == "awaiting_ladder_start_price":
-            buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
-            return Screen(text=f"{title}\n\nEnter Start Price:\n\n{message}", buttons=buttons, state=state_name)
-        buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
-        return Screen(text=f"{title}\n\nEnter End Price:\n\n{message}", buttons=buttons, state=state_name)
+
+        fields = {
+            "awaiting_ladder_order_count": "order_count",
+            "awaiting_ladder_total_volume": "total_volume",
+            "awaiting_ladder_start_price": "start_price",
+            "awaiting_ladder_end_price": "end_price",
+        }
+
+        return Screen(
+            text=self._ladder_input_text(
+                state, fields.get(state_name, "end_price")
+            ) + "\n\n" + message,
+            buttons=[
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]
+            ],
+            state=state_name,
+        )
 
     def _handle_ladder_text_callback(self, chat_key: Tuple[Any, ...], suffix: str, field: str) -> Screen:
         if suffix == "back":

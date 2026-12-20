@@ -338,6 +338,63 @@ class TradeDesk:
             return value if value > 0 else None
         return None
 
+
+    @coordinated
+    def ladder_input_constraints(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Return display-only guidance before full ladder planning."""
+        if not isinstance(request, dict):
+            return {}
+
+        exchange = str(request.get("exchange") or "").strip().lower()
+        account = str(request.get("account") or "").strip()
+        symbol = str(request.get("symbol") or "").strip()
+        side = str(request.get("side") or "").strip().lower()
+
+        if not exchange or not account or not symbol or side not in {"buy", "sell"}:
+            return {}
+
+        self._ensure_loaded()
+
+        accessor = getattr(
+            self._agents.get(exchange),
+            "ladder_constraints",
+            None,
+        )
+
+        if not callable(accessor):
+            return {}
+
+        try:
+            snapshot = accessor({
+                "operation": "plan_ladder",
+                "exchange": exchange,
+                "account": account,
+                "symbol": symbol,
+                "side": side,
+            })
+        except Exception:
+            return {}
+
+        if not isinstance(snapshot, dict):
+            return {}
+
+        allowed = {
+            "minimum_orders", "maximum_orders",
+            "minimum_size", "maximum_size",
+            "maximum_total_volume",
+            "size_increment", "price_increment",
+            "minimum_notional",
+            "minimum_limit_price", "maximum_limit_price",
+            "market_price", "mark_price", "price",
+        }
+
+        return {
+            key: value
+            for key, value in snapshot.items()
+            if key in allowed
+        }
+
+
     @coordinated
     def plan_ladder(self, request: Dict[str, Any]) -> CanonicalResponse:
         """Route read-only ladder planning to the selected exchange."""
