@@ -3291,24 +3291,18 @@ class TradeWizard:
                     else None
                 )
 
+            unit = str(info.get("base") or "").strip()
+            suffix = f" {unit}" if unit else ""
+
             if maximum is not None:
                 details.append(
-                    f"Max volume for {symbol}: {fmt(maximum)}"
+                    f"Max total volume: {fmt(maximum)}{suffix}"
                 )
 
             if per_order is not None:
                 details.append(
-                    f"Max per order: {fmt(per_order)}"
+                    f"Exchange max per order: {fmt(per_order)}{suffix}"
                 )
-
-                if count is not None:
-                    upper = per_order * count
-
-                    if maximum is None or upper < maximum:
-                        details.append(
-                            f"Max volume for {symbol} "
-                            f"(size cap): {fmt(upper)}"
-                        )
 
         elif field == "start_price":
             for value in (
@@ -3342,11 +3336,21 @@ class TradeWizard:
 
             if bound is not None and side in {"buy", "sell"}:
                 label = (
-                    "Lowest permitted order price"
+                    "Exchange minimum limit price"
                     if lowest
-                    else "Highest permitted order price"
+                    else "Exchange maximum limit price"
                 )
-                details.append(f"{label}: {fmt(bound)}")
+
+                quote = str(
+                    info.get("quote")
+                    or info.get("quote_asset")
+                    or info.get("quoteAsset")
+                    or ""
+                ).strip()
+
+                suffix = f" {quote}" if quote else ""
+
+                details.append(f"{label}: {fmt(bound)}{suffix}")
 
         prompts = {
             "order_count": "Enter Number of Orders:",

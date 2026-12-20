@@ -55,7 +55,9 @@ def test_progressive_ladder_headers_and_back():
     screen = wizard._render_ladder_total_volume((1,))
 
     assert "50 orders" in screen.text
-    assert "Max volume for BTC (size cap): 38" in screen.text
+    assert "Exchange max per order: 0.76 BTC" in screen.text
+    assert "Max total volume" not in screen.text
+    assert "size cap" not in screen.text
 
     screen = wizard._handle_ladder_text_callback(
         (1,), "back", "total_volume"
@@ -77,7 +79,7 @@ def test_progressive_ladder_headers_and_back():
     screen = wizard._render_ladder_end_price((1,))
 
     assert "Start: 45,000" in screen.text
-    assert "Lowest permitted order price: 21,550" in screen.text
+    assert "Exchange minimum limit price: 21,550" in screen.text
 
     assert len(calls) == 1
     assert calls[0]["side"] == "buy"
@@ -101,7 +103,7 @@ def test_sell_guidance_and_error_screen():
     )
 
     assert "Ladder 🔴 BTC" in screen.text
-    assert "Highest permitted order price: 108,000" in screen.text
+    assert "Exchange maximum limit price: 108,000" in screen.text
     assert "Invalid price" in screen.text
     assert "\n\nInvalid price" in screen.text
     assert len(calls) == 1
@@ -166,3 +168,66 @@ def test_tradedesk_guidance_routes_only_read_only_accessor(monkeypatch):
     assert len(requests) == 1
     assert requests[0]["symbol"] == "BTCUSDT"
     assert requests[0]["side"] == "buy"
+
+
+def test_explicit_total_volume_limit_is_displayed():
+    wizard, state, calls = make_wizard()
+
+    wizard._desk.ladder_input_constraints = lambda request: {
+        "maximum_size": "1000",
+        "maximum_total_volume": "38",
+    }
+
+    wizard._handle_ladder_side((1,), "side:buy")
+    state.ladder["order_count"] = 200
+
+    screen = wizard._render_ladder_total_volume((1,))
+
+    assert "Max total volume: 38 BTC" in screen.text
+    assert "Exchange max per order: 1,000 BTC" in screen.text
+    assert "200,000" not in screen.text
+
+
+def test_unavailable_limits_are_not_displayed():
+    wizard, state, calls = make_wizard()
+
+    wizard._desk.ladder_input_constraints = lambda request: {
+        "maximum_orders": None,
+        "maximum_size": "0",
+        "maximum_total_volume": None,
+        "minimum_limit_price": None,
+        "maximum_limit_price": None,
+    }
+
+    screen = wizard._handle_ladder_side((1,), "side:buy")
+
+    assert "Max orders" not in screen.text
+
+    state.ladder["order_count"] = 100
+
+    screen = wizard._render_ladder_total_volume((1,))
+
+    assert "Max total volume" not in screen.text
+    assert "Exchange max per order" not in screen.text
+
+    screen = wizard._render_ladder_end_price((1,))
+
+    assert "limit price" not in screen.text
+
+
+def test_price_boundary_displays_quote_currency():
+    wizard, state, calls = make_wizard()
+
+    state.resolved_instrument["quote"] = "USDT"
+
+    wizard._handle_ladder_side((1,), "side:buy")
+
+    screen = wizard._render_ladder_end_price((1,))
+
+    assert "Exchange minimum limit price: 21,550 USDT" in screen.text
+
+    wizard._handle_ladder_side((1,), "side:sell")
+
+    screen = wizard._render_ladder_end_price((1,))
+
+    assert "Exchange maximum limit price: 108,000 USDT" in screen.text
