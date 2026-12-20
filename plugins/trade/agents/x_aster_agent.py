@@ -2203,26 +2203,12 @@ def execute(request: Mapping[str, Any]):
 
 
 def _writes_enabled():
-    """Require two explicit installation-local flags.
+    """Live trading uses configured account credentials.
 
-    Never obtain write permission from inherited
-    environment variables or a frontend request.
+    No installation-specific write activation flags
+    are required.
     """
-    values = _combined_aster_env()
-
-    enabled = str(
-        values.get(
-            "ASTER_WRITE_ENABLED", ("", "", "")
-        )[1]
-    ).strip()
-
-    dry_run = str(
-        values.get(
-            "ASTER_DRY_RUN", ("", "1", "")
-        )[1]
-    ).strip()
-
-    return enabled == "1" and dry_run == "0"
+    return True
 
 
 def _assert_writes_enabled():

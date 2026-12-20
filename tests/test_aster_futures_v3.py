@@ -260,15 +260,15 @@ def test_native_cancel_wire(configured):
     ) == list(range(1, 11))
 
 
-def test_live_writes_blocked(configured):
-    credentials = ast._lookup_credentials(
-        "alpha"
-    )
+def test_process_local_write_guard_blocks_transport(configured):
+    credentials = ast._lookup_credentials("alpha")
 
-    with patch.object(ast, "_transport") as http:
+    with patch.object(
+        ast, "_writes_enabled", return_value=False
+    ), patch.object(ast, "_transport") as http:
+
         with pytest.raises(
-            RuntimeError,
-            match="WRITES_DISABLED"
+            RuntimeError, match="WRITES_DISABLED"
         ):
             ast._place_native_batch(
                 credentials,
@@ -528,12 +528,13 @@ def test_rate_limit_stops_reconciliation(configured):
     assert reports[0]["error"] == "rate_limited"
 
 
-def test_live_dispatch_stays_blocked(configured):
+def test_process_local_guard_blocks_dispatch(configured):
     request = ladder_request()
 
     with patch.object(
-        ast, "_transport"
-    ) as transport:
+        ast, "_writes_enabled", return_value=False
+    ), patch.object(ast, "_transport") as transport:
+
         response = ast.execute(request)
 
     assert not response.success
@@ -580,29 +581,31 @@ def test_rate_limit_calculation():
     assert weight_gap == pytest.approx(0.15625)
 
 
-def test_inherited_write_flags_ignored(
+def test_live_by_default_ignores_legacy_environment_flags(
     configured, monkeypatch
 ):
-    monkeypatch.setenv(
-        "ASTER_WRITE_ENABLED", "1"
-    )
+    monkeypatch.delenv("ASTER_WRITE_ENABLED", raising=False)
+    monkeypatch.delenv("ASTER_DRY_RUN", raising=False)
 
-    monkeypatch.setenv(
-        "ASTER_DRY_RUN", "0"
-    )
+    assert ast._writes_enabled()
 
-    assert not ast._writes_enabled()
+    monkeypatch.setenv("ASTER_WRITE_ENABLED", "0")
+    monkeypatch.setenv("ASTER_DRY_RUN", "1")
+
+    assert ast._writes_enabled()
 
 
-def test_write_authorization(
+def test_live_by_default_ignores_legacy_env_file_flags(
     configured, tmp_path
 ):
+    assert ast._writes_enabled()
+
     path = tmp_path / ".env"
 
     with path.open("a") as file:
         file.write(
-            "\nASTER_WRITE_ENABLED=1\n"
-            "ASTER_DRY_RUN=0\n"
+            "\nASTER_WRITE_ENABLED=0\n"
+            "ASTER_DRY_RUN=1\n"
         )
 
     assert ast._writes_enabled()
@@ -1422,3 +1425,33 @@ def test_percent_price_bound_applied_at_planning(
             match="BELOW_MINIMUM_LIMIT_PRICE",
         ):
             ast._plan_ladder(ladder_request())
+
+
+def test_native_batch_live_without_activation_flags(configured):
+    credentials = ast._lookup_credentials("alpha")
+
+    assert credentials is not None
+    assert ast._writes_enabled()
+
+    with patch.object(
+        ast, "_pace_write"
+    ), patch.object(
+        ast, "_transport", return_value=[]
+    ) as transport:
+
+        ast._place_native_batch(
+            credentials,
+            [{
+                "symbol": "ZECUSDT",
+                "side": "BUY",
+                "type": "LIMIT",
+                "quantity": "0.01",
+                "price": "600",
+                "timeInForce": "GTC",
+            }],
+        )
+
+    transport.assert_called_once()
+
+    assert transport.call_args.args[0] == "POST"
+    assert transport.call_args.args[1] == "/fapi/v3/batchOrders"
