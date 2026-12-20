@@ -17,7 +17,6 @@ def test_initial_registry_has_no_unverified_permissions():
 
 
 @pytest.mark.parametrize("exchange", [
-    "aftermath",
     "mexc",
     "hibachi",
     "nado",

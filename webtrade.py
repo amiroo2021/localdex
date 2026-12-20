@@ -2764,7 +2764,7 @@ def non_mt5_position_controls(session, desk, selection):
             if operation == "close_position":
                 content += order_hidden_fields({"price": ""})
             else:
-                if selection["exchange"] in {"aftermath", "mexc"}:
+                if selection["exchange"] == "mexc":
                     content += (
                         '<p>Enter 0 to remove this protection.</p>'
                     )
@@ -2842,7 +2842,7 @@ def prepare_non_mt5_position_action(desk, form):
     else:
         raw_price = form["price"].strip()
         if (
-            exchange in {"aftermath", "mexc"}
+            exchange == "mexc"
             and raw_price == "0"
         ):
             request["price"] = "0"

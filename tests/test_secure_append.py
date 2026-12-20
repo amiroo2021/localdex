@@ -23,7 +23,7 @@ def root(tmp_path, monkeypatch):
 
 def target():
     return paths.journal_path(
-        "aftermath", "events.jsonl"
+        "aster", "events.jsonl"
     )
 
 
@@ -139,13 +139,13 @@ def test_symlink_parent_rejected(root):
     journals = root / "journals"
     journals.mkdir()
 
-    (journals / "aftermath").symlink_to(
+    (journals / "aster").symlink_to(
         external, target_is_directory=True
     )
 
     with pytest.raises((ValueError, OSError)):
         paths.secure_append_text(
-            journals / "aftermath/events.jsonl",
+            journals / "aster/events.jsonl",
             "test\n",
         )
 

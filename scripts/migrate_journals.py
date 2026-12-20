@@ -23,14 +23,6 @@ MAPPINGS = (
         "cache/tradespot/mexc-spot",
         "journals/mexc_spot",
     ),
-    (
-        "cache/aftermath/signed-tx",
-        "journals/aftermath/signed-tx",
-    ),
-    (
-        "cache/aftermath/aftermath-write-diagnostics.jsonl",
-        "journals/aftermath/aftermath-write-diagnostics.jsonl",
-    ),
 )
 
 

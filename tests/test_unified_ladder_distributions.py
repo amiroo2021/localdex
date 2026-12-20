@@ -197,7 +197,7 @@ def test_both_wizards_share_definitions():
 
 
 def test_perpetual_menu_renders_all_distributions():
-    state = SimpleNamespace(
+    state = SimpleNamespace(ladder_input_guidance={},
         ladder={},
     )
 

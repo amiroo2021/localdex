@@ -80,7 +80,7 @@ def test_shared_migration_policy():
         "nado", "NADO", "mt5", "bulk",
         "hyperliquid", "apex", "arcus",
         "azverse", "pacifica", "lighter",
-        "edgex", "hibachi", "aftermath",
+        "edgex", "hibachi",
         "ondoperps", "qfex", "raydium",
         "reya", "rise", "mexc", "phemex",
         "vestmarkets", "unknown",

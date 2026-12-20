@@ -605,7 +605,6 @@ def uses_agent_ladder_planning(exchange):
         "hibachi",
         "mt5",
         "reya",
-        "aftermath",
         "qfex",
         "ondoperps",
         "raydium",

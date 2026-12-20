@@ -78,7 +78,6 @@ def test_case_insensitive_sorting():
         "Vestmarkets",
         "arcus",
         "AZverse",
-        "Aftermath",
         "hyperliquid",
         "ApeX",
     ]
@@ -86,7 +85,6 @@ def test_case_insensitive_sorting():
     rows = render_menu(exchanges)
 
     expected = [
-        "Aftermath",
         "ApeX",
         "arcus",
         "AZverse",

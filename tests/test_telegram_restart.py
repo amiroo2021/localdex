@@ -283,7 +283,7 @@ def test_all_detached_wizard_jobs_are_named():
         and node.args[0].func.id == "_job"
     ]
 
-    assert len(jobs) == 3
+    assert len(jobs) == 2
 
     for job in jobs:
         assert any(

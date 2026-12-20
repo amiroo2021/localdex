@@ -65,10 +65,6 @@ ELIGIBLE_EXCHANGES: Dict[str, str] = {
 #: Exchanges that advertise a protection operation but are excluded, with the
 #: reason shown to the user.  Exclusion is explicit — never silent.
 EXCLUDED_EXCHANGES: Dict[str, str] = {
-    "aftermath": (
-        "native SL/TP ticket carries both legs; the opposite-leg merge "
-        "semantics are not proven"
-    ),
     "ondoperps": (
         "native trigger replacement is not proven to preserve the opposite leg"
     ),

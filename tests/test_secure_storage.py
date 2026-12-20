@@ -33,12 +33,12 @@ def test_private_directory(root):
 
 
 def test_all_new_directories_private(root):
-    target = root / "journals" / "aftermath" / "signed-tx"
+    target = root / "journals" / "aster" / "signed-tx"
 
     paths.private_directory(target)
 
     assert mode(root / "journals") == 0o700
-    assert mode(root / "journals/aftermath") == 0o700
+    assert mode(root / "journals/aster") == 0o700
     assert mode(target) == 0o700
 
 

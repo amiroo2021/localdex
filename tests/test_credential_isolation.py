@@ -6,7 +6,6 @@ import paths
 
 
 TARGETS = [
-    ("aftermath", "_combined_env", "AFTERMATH_", ()),
     ("apex", "_combined_casefold_env", "APEX_", ()),
     ("arcus", "_combined_env", "ARCUS_", ("ARCUS_",)),
     ("aster", "_combined_aster_env", "ASTER_", ()),
@@ -30,7 +29,6 @@ TARGETS = [
 ]
 
 SINGLE_KEY_TARGETS = [
-    ("aftermath", "AFTERMATH_"),
     ("hyperliquid", "HYPERLIQUID_"),
     ("ondoperps", "ONDOPERPS_"),
     ("rise", "RISE_"),

@@ -69,7 +69,7 @@ def normalize_side(side: Any) -> str:
 
 
 # EVM contract addresses: 0x + 40 hex chars (20 bytes) for ERC-20 tokens.
-# Some venues (Aftermath) quote perpetual markets by a 32-byte market id,
+# Some venues identify perpetual markets by a 32-byte market id,
 # so accept 40 *or* 64 hex body chars.
 _CONTRACT_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 
@@ -77,7 +77,7 @@ _CONTRACT_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 def is_opaque_exchange_identifier(value: Any) -> bool:
     """True when an exchange instrument is an opaque id, not a ticker.
 
-    On-chain venues (Aftermath and similar wrappers) identify a market by its
+    Some on-chain venues identify a market by its
     contract address.  An address carries no base/quote/market-type
     information, so it must never become a cross-exchange aggregation key
     when a human-readable canonical symbol exists: doing so splits one

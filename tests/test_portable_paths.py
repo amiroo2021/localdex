@@ -136,7 +136,6 @@ def test_resolution_creates_no_directories(tmp_path):
 
 @pytest.mark.parametrize("exchange", [
     "azverse",
-    "aftermath",
     "hyperliquid",
     "hyperliquid_spot",
     "mexc_spot",

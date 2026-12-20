@@ -187,7 +187,7 @@ def test_journal_file_symlink(root):
 def test_nested_traversal_rejected(root, component):
     with pytest.raises(ValueError):
         paths.journal_path(
-            "aftermath",
+            "aster",
             "signed-tx",
             component,
             "digest.json",
@@ -196,7 +196,7 @@ def test_nested_traversal_rejected(root, component):
 
 def test_valid_nested_journal(root):
     path = paths.journal_path(
-        "aftermath",
+        "aster",
         "signed-tx",
         "execution123",
         "digest123.json",
@@ -204,7 +204,7 @@ def test_valid_nested_journal(root):
 
     assert path == (
         root / "journals"
-        / "aftermath"
+        / "aster"
         / "signed-tx"
         / "execution123"
         / "digest123.json"

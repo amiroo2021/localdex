@@ -28,14 +28,6 @@ RECORDS = [
         "cache/tradespot/mexc-spot/test/execution.json",
         "journals/mexc_spot/test/execution.json",
     ),
-    (
-        "cache/aftermath/signed-tx/test/digest.json",
-        "journals/aftermath/signed-tx/test/digest.json",
-    ),
-    (
-        "cache/aftermath/aftermath-write-diagnostics.jsonl",
-        "journals/aftermath/aftermath-write-diagnostics.jsonl",
-    ),
 ]
 
 PAYLOAD = b'{"synthetic":true,"execution_id":"test"}\n'
@@ -162,7 +154,7 @@ def test_all_mappings(tmp_path):
     result = run_migration(root, "--apply")
 
     assert result.returncode == 0, result.stderr
-    assert "Records copied: 5" in result.stdout
+    assert "Records copied: 3" in result.stdout
 
     for old, new in RECORDS:
         assert (root / old).read_bytes() == PAYLOAD
