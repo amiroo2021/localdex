@@ -2120,6 +2120,36 @@ def prepare_futures_ladder_plan(request, instrument):
         prices, sizes, instrument
     )
 
+    # Optional exchange-supplied planning-time price bounds.
+    # Reject invalid anatomy rather than silently clipping
+    # previously requested endpoints.
+    lower = Decimal(str(
+        instrument.get("minimum_limit_price") or "0"
+    ))
+
+    upper = Decimal(str(
+        instrument.get("maximum_limit_price") or "0"
+    ))
+
+    if not lower.is_finite() or not upper.is_finite():
+        raise ValueError("INVALID_LIMIT_PRICE_BOUNDS")
+
+    if lower < 0 or upper < 0:
+        raise ValueError("INVALID_LIMIT_PRICE_BOUNDS")
+
+    if lower > 0 and upper > 0 and lower > upper:
+        raise ValueError("INVALID_LIMIT_PRICE_BOUNDS")
+
+    if lower > 0 and any(
+        price < lower for price in prices
+    ):
+        raise ValueError("BELOW_MINIMUM_LIMIT_PRICE")
+
+    if upper > 0 and any(
+        price > upper for price in prices
+    ):
+        raise ValueError("ABOVE_MAXIMUM_LIMIT_PRICE")
+
     plan = futures_plan_as_dict(
         symbol=str(request["symbol"]),
         side=side,

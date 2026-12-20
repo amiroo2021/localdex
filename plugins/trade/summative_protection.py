@@ -47,6 +47,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 ELIGIBLE_EXCHANGES: Dict[str, str] = {
     "apex": "cancels the same-kind position TP/SL only, then re-places",
     "arcus": "cancels the same-kind position TPSL class only, then re-places",
+    "aster": "verifies replacement before cancelling same-kind protection only",
     "azverse": "updates the same-kind profit/stop entrust only",
     "bulk": "scoped protection plan; the other leg survives the OCO rebuild",
     "hibachi": "cancels the same-kind trigger order only, then re-places",
@@ -87,7 +88,6 @@ EXCLUDED_EXCHANGES: Dict[str, str] = {
 
 #: Exchanges that cannot set protection at all.
 NO_PROTECTION_EXCHANGES: Dict[str, str] = {
-    "aster": "venue exposes no positions/protection operations",
     "binance": "venue exposes no positions/protection operations",
     "vestmarkets": "venue has no set_tp / set_sl operation",
     "weex": "balance-only agent",
@@ -112,7 +112,7 @@ SERIALIZED_EXCHANGES = frozenset({"mt5"})
 #: Concurrency BETWEEN independent venues is unaffected: apex, bulk,
 #: pacifica and rise still run concurrently with each other and with
 #: Nado.
-SERIALIZED_VENUE_OPERATIONS = frozenset({"mt5", "nado"})
+SERIALIZED_VENUE_OPERATIONS = frozenset({"mt5", "nado", "aster"})
 
 #: Seconds to wait between two consecutive aggregate protection
 #: operations on the SAME venue.  Zero means "no extra pause"; the value

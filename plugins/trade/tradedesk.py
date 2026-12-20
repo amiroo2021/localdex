@@ -383,6 +383,21 @@ class TradeDesk:
                         routed, instrument
                     )
 
+                    # Optional adapter confirmation metadata.
+                    # All price and quantity allocation remains
+                    # inside the central LadderMath engine.
+                    finalize = getattr(
+                        agent, "finalize_ladder_plan", None
+                    )
+
+                    if callable(finalize):
+                        plan = finalize(plan, routed)
+
+                        if not isinstance(plan, dict):
+                            raise ValueError(
+                                "INVALID_FINALIZED_LADDER_PLAN"
+                            )
+
                     return make_success(
                         operation="plan_ladder",
                         exchange=exchange,
@@ -525,6 +540,7 @@ def uses_agent_ladder_planning(exchange):
         "hyperliquid",
         "apex",
         "arcus",
+        "aster",
         "azverse",
         "pacifica",
         "lighter",
