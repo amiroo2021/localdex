@@ -48,6 +48,7 @@ ELIGIBLE_EXCHANGES: Dict[str, str] = {
     "apex": "cancels the same-kind position TP/SL only, then re-places",
     "arcus": "cancels the same-kind position TPSL class only, then re-places",
     "aster": "verifies replacement before cancelling same-kind protection only",
+    "bullet": "verifies new protection before cancelling same-kind triggers only",
     "azverse": "updates the same-kind profit/stop entrust only",
     "bulk": "scoped protection plan; the other leg survives the OCO rebuild",
     "hibachi": "cancels the same-kind trigger order only, then re-places",

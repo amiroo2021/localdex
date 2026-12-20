@@ -598,6 +598,7 @@ def uses_agent_ladder_planning(exchange):
         "apex",
         "arcus",
         "aster",
+        "bullet",
         "azverse",
         "pacifica",
         "lighter",
