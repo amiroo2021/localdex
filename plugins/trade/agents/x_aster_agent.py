@@ -1892,26 +1892,6 @@ def _run_native_batches(
                     ],
                 }
 
-            # ACK-only or ambiguous response:
-            # reconcile through read-only order lookup.
-            # Do not send further requests on rate-limiting.
-            if report is None and not rate_limited:
-                try:
-                    state = _query_by_client_id(
-                        credentials, child
-                    )
-
-                    report = _verified_child_report(
-                        child, state
-                    )
-
-                except AsterAPIError as exc:
-                    if exc.http_status in {403, 418, 429}:
-                        rate_limited = True
-
-                except Exception:
-                    pass
-
             if report is None:
                 report = {
                     "client_order_id": cid,
@@ -1955,20 +1935,61 @@ def _run_native_batches(
 
         _emit_batch_progress(
             on_progress,
-            len(accepted_ids),
+            len(reports),
             len(children),
         )
 
-        # Fail closed. Do not send more children following
-        # a partial or uncertain native batch.
-        if rate_limited or any(
-            report["status"] not in _ACCEPTED_STATES
-            for report in batch_reports
-        ):
+        # Preserve explicit exchange rate restrictions,
+        # but never stop for ordinary child outcomes.
+        if rate_limited:
             break
 
         if len(reports) < len(children):
             time.sleep(pause_seconds)
+
+    # Reconcile uncertain children only after all permitted
+    # native placement batches have been transmitted.
+    reconciled = False
+
+    if reports and not rate_limited:
+
+        for index, report in enumerate(reports):
+
+            if report["status"] != "unknown":
+                continue
+
+            child = children[index]
+
+            try:
+                state = _query_by_client_id(
+                    credentials, child
+                )
+
+                verified = _verified_child_report(
+                    child, state
+                )
+
+            except AsterAPIError as exc:
+                if exc.http_status in {403, 418, 429}:
+                    break
+                continue
+
+            except Exception:
+                continue
+
+            if verified is None:
+                continue
+
+            if verified["order_id"] in accepted_ids:
+                report["error"] = "duplicate_exchange_order_id"
+                continue
+
+            accepted_ids.add(verified["order_id"])
+            reports[index] = verified
+            reconciled = True
+
+        if reconciled and checkpoint is not None:
+            checkpoint(reports, batch_count)
 
     for child in children[len(reports):]:
         reports.append({

@@ -1186,6 +1186,7 @@ def _submit_limit_resilient(
     is_buy: bool,
     qty: Decimal,
     limit_px: Decimal,
+    ladder_submission: bool = False,
 ) -> Tuple[str, Optional[str]]:
     """Place one GTC limit. Returns (status, order_id).
 
@@ -1201,6 +1202,9 @@ def _submit_limit_resilient(
                 is_buy=is_buy, qty=qty, limit_px=limit_px, tif="GTC",
             )
             oid = str((raw or {}).get("orderId") or (raw or {}).get("id") or "") or None
+            if ladder_submission and not oid:
+                return "ambiguous", None
+
             return "accepted", oid
         except ReyaApiError as err:
             if err.is_rate_limited:
@@ -1212,9 +1216,15 @@ def _submit_limit_resilient(
             if err.code in HARD_STOP_CODES:
                 return "rejected", None
             if err.ambiguous:
+                if ladder_submission:
+                    return "ambiguous", None
+
                 if _order_resting(creds, native=symbol, is_buy=is_buy, qty=qty, price=limit_px):
                     return "accepted", None
                 return "ambiguous", None
+            if ladder_submission:
+                return "rejected", None
+
             reject_tries += 1
             if reject_tries > REJECT_MAX_RETRIES:
                 return "rejected", None
@@ -1433,25 +1443,25 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             if size <= 0:
                 not_attempted += 1
                 continue
-            if _order_resting(creds, native=native, is_buy=is_buy, qty=size, price=price):
-                accepted += 1
-                submitted_sz += size
-                try:
-                    emit_progress(
-                        request.get("on_progress"),
-                        status="submitting",
-                        placed=accepted,
-                        total=count,
-                        confirmed_volume=str(submitted_sz),
-                    )
-                except Exception:
-                    # Progress is observational only.
-                    pass
-                continue
-            status, oid = _submit_limit_resilient(
-                creds, symbol=native, market_id=int(market["marketId"]),
-                account_id=account_id, is_buy=is_buy, qty=size, limit_px=price,
-            )
+            try:
+                status, oid = _submit_limit_resilient(
+                    creds,
+                    symbol=native,
+                    market_id=int(market["marketId"]),
+                    account_id=account_id,
+                    is_buy=is_buy,
+                    qty=size,
+                    limit_px=price,
+                    ladder_submission=True,
+                )
+            except Exception:
+                status, oid = "ambiguous", None
+
+            if status == "accepted" and (
+                not oid or oid in child_ids
+            ):
+                status = "ambiguous"
+
             if status == "accepted":
                 accepted += 1
                 submitted_sz += size
@@ -1474,13 +1484,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 break
             elif status == "ambiguous":
                 uncertain += 1
-                not_attempted += (len(prices) - index - 1)
-                stop_reason = "AMBIGUOUS_SUBMISSION"
-                break
+                stop_reason = (
+                    stop_reason or "AMBIGUOUS_SUBMISSION"
+                )
             else:
                 rejected += 1
             remaining_after = count - (index + 1)
-            if remaining_after > 0 and status == "accepted":
+            if remaining_after > 0:
                 time.sleep(LADDER_CHILD_PAUSE_SECONDS)
         remaining = count - accepted - rejected - uncertain - not_attempted
         if remaining < 0:

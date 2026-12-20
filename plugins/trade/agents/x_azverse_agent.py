@@ -1759,6 +1759,7 @@ def _place_native_batches(
     from plugins.trade.ladder_progress import emit_progress
 
     reports = []
+    submitted = []
     batch_count = 0
     accepted_ids = set()
     accepted_states = {"accepted", "filled", "partially_filled"}
@@ -1783,6 +1784,7 @@ def _place_native_batches(
         batch_count += 1
         raw = None
         transport_error = None
+        rate_limited = False
 
         try:
             raw = _signed_request(
@@ -1798,6 +1800,7 @@ def _place_native_batches(
                 },
             )
         except AzverseRateLimitError as exc:
+            rate_limited = True
             if exc.locked:
                 _LIMITER.halt_writes()
             transport_error = (
@@ -1805,6 +1808,41 @@ def _place_native_batches(
             )
         except Exception as exc:
             transport_error = _redact(exc, credentials)
+
+        submitted.append(
+            (batch_count, chunk, raw, transport_error)
+        )
+
+        try:
+            emit_progress(
+                on_progress,
+                status="submitting",
+                placed=start + len(chunk),
+                total=requested_count or len(items),
+            )
+        except Exception:
+            pass
+
+        if rate_limited:
+            break
+
+        if start + len(chunk) < len(items):
+            time.sleep(_AZVERSE_NATIVE_BATCH_PAUSE_S)
+
+    # Final reconciliation after the submission phase.
+    try:
+        open_rows = _fetch_open_orders(credentials)
+    except Exception:
+        open_rows = []
+
+    try:
+        history = _fetch_symbol_history(credentials, native)
+    except Exception:
+        history = []
+
+    venue_rows = list(open_rows) + list(history)
+
+    for batch_index, chunk, raw, transport_error in submitted:
 
         rows = []
 
@@ -1831,16 +1869,6 @@ def _place_native_batches(
                 if cid in expected:
                     indexed.setdefault(cid, []).append(row)
 
-        # Verify venue state rather than treating a successful
-        # response envelope as proof of child acceptance.
-        try:
-            open_rows = _fetch_open_orders(credentials)
-        except Exception:
-            open_rows = []
-
-        history = _fetch_symbol_history(credentials, native)
-        venue_rows = list(open_rows) + list(history)
-
         batch_reports = []
 
         for item in chunk:
@@ -1848,7 +1876,7 @@ def _place_native_batches(
             report = {
                 "client_order_id": cid,
                 "status": "unknown",
-                "batch_index": batch_count,
+                "batch_index": batch_index,
             }
 
             if transport_error:
@@ -1904,39 +1932,27 @@ def _place_native_batches(
             if len(identities) == 1:
                 oid, states = next(iter(identities.items()))
 
-                if len(states) == 1 and oid not in accepted_ids:
-                    status = next(iter(states))
+                if oid not in accepted_ids:
 
-                    if status in accepted_states:
+                    if states and states <= accepted_states:
+                        # The same order can transition from
+                        # resting to partially or fully filled.
+                        status = (
+                            "filled" if "filled" in states
+                            else "partially_filled"
+                            if "partially_filled" in states
+                            else "accepted"
+                        )
+
                         report.update(status=status, order_id=oid)
                         accepted_ids.add(oid)
-                    elif status == "rejected":
+
+                    elif states == {"rejected"}:
                         report.update(status="rejected", order_id=oid)
 
             batch_reports.append(report)
 
         reports.extend(batch_reports)
-
-        try:
-            emit_progress(
-                on_progress,
-                status="submitting",
-                placed=len(accepted_ids),
-                total=requested_count or len(items),
-            )
-        except Exception:
-            # Progress is observational only.
-            pass
-
-        # Never replay a batch or continue after an uncertain result.
-        if transport_error or any(
-            report["status"] not in accepted_states
-            for report in batch_reports
-        ):
-            break
-
-        if start + len(chunk) < len(items):
-            time.sleep(_AZVERSE_NATIVE_BATCH_PAUSE_S)
 
     for item in items[len(reports):]:
         reports.append({

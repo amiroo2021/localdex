@@ -232,16 +232,25 @@ def test_partial_batch_failure(offline):
             "status": "ok",
             "statuses": [{"error": "rejected"}] * 50,
         },
+        {
+            "status": "ok",
+            "statuses": [
+                {"resting": {"orderId": 987654000 + i}}
+                for i in range(50)
+            ],
+        },
     ]
 
     offline["orders"].return_value = [{}] * 50
 
     result = bulk._ladder({}, "test", confirmed_request(bulk, dict(request(150), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
-    assert offline["submit"].call_count == 2
-    assert result.data["succeeded"] == 50
-    assert result.data["failed"] == 100
-    assert result.data["batch_count"] == 2
+    assert offline["submit"].call_count == 3
+    assert result.data["succeeded"] == 100
+    assert result.data["failed"] == 50
+    assert result.data["batch_count"] == 3
+    assert result.ladder.rejected_child_count == 50
+    assert result.ladder.not_attempted_child_count == 0
 
 
 def test_partial_rate_limit(offline):
@@ -282,12 +291,19 @@ def test_first_batch_rate_limit(offline):
     offline["live"].assert_not_called()
 
 
-def test_ambiguous_submission_stops(
+def test_ambiguous_submission_continues(
     offline, monkeypatch
 ):
     offline["submit"].side_effect = [
         acknowledged(50),
         TimeoutError("submission timed out"),
+        {
+            "status": "ok",
+            "statuses": [
+                {"resting": {"orderId": 987654000 + i}}
+                for i in range(50)
+            ],
+        },
     ]
 
     original = bulk._non_retry_safe_ladder_failure
@@ -297,18 +313,23 @@ def test_ambiguous_submission_stops(
         bulk, "_non_retry_safe_ladder_failure", handler
     )
 
-    bulk._ladder({}, "test", confirmed_request(bulk, dict(request(150), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
+    result = bulk._ladder({}, "test", confirmed_request(bulk, dict(request(150), account='test'), bulk._bulk_ladder_constraint_snapshot(MARKET)))
 
-    assert offline["submit"].call_count == 2
+    assert offline["submit"].call_count == 3
     handler.assert_called_once()
 
     details = handler.call_args.kwargs
 
-    assert details["accepted_count"] == 50
+    assert details["accepted_count"] == 100
     assert details["requested_count"] == 150
-    assert len(details["accepted_order_ids"]) == 50
-    assert details["batches"][-1]["status_unknown"]
-    offline["live"].assert_not_called()
+    assert len(details["accepted_order_ids"]) == 100
+    assert details["batches"][1]["status_unknown"]
+
+    assert result.ladder.accepted_child_count == 100
+    assert result.ladder.uncertain_child_count == 50
+    assert result.ladder.not_attempted_child_count == 0
+
+    offline["live"].assert_called_once()
 
 
 def test_verification_failure_does_not_resubmit(offline):
@@ -383,7 +404,9 @@ def test_generic_batch_ok_is_not_child_acceptance(offline):
     assert result.data["status_unknown"] is True
     assert result.data["retry_safe"] is False
     assert result.data["accepted_child_count"] == 0
-    offline["submit"].assert_called_once()
+    assert offline["submit"].call_count == 2
+    assert result.ladder.uncertain_child_count == 100
+    assert result.ladder.not_attempted_child_count == 0
 
 
 def test_incomplete_child_acknowledgements():

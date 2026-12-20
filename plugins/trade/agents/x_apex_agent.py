@@ -4556,6 +4556,8 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             )
             _per_child_taker_fee_rate = _contract_acct.get("takerFeeRate") or "0.0005"
             _per_child_maker_fee_rate = _contract_acct.get("makerFeeRate") or "0.0002"
+            pending_batches = []
+
             for chunk_start in range(0, len(children), _APEX_LADDER_BATCH_SIZE):
                 chunk = children[chunk_start: chunk_start + _APEX_LADDER_BATCH_SIZE]
                 models = [_ApexLadderOrder(
@@ -4652,34 +4654,6 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                         accepted[cid] = oid
                         seen_ids.add(str(oid))
 
-                # One read-only reconciliation snapshot for an
-                # incomplete batch. Never resend ambiguous children.
-                if len(accepted) < len(chunk):
-                    fn = (
-                        getattr(client, "open_orders_v3", None)
-                        or getattr(client, "open_orders", None)
-                    )
-                    if callable(fn):
-                        try:
-                            visible = _extract_batch_rows(fn())
-                            for row in visible:
-                                cid = str(
-                                    row.get("clientId")
-                                    or row.get("clientOrderId")
-                                    or ""
-                                )
-                                oid = row.get("id") or row.get("orderId")
-                                if (
-                                    cid in by_client
-                                    and cid not in accepted
-                                    and oid
-                                    and str(oid) not in seen_ids
-                                ):
-                                    accepted[cid] = oid
-                                    seen_ids.add(str(oid))
-                        except Exception:
-                            pass
-
                 for cid, oid in accepted.items():
                     try:
                         child_order_ids.append(int(oid))
@@ -4706,11 +4680,15 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     "reason": "; ".join(list(dict.fromkeys(reasons))[:3]) or None,
                 })
 
+                pending_batches.append(
+                    (batch_index, by_client, accepted, rejected)
+                )
+
                 try:
                     emit_progress(
                         request.get("on_progress"),
                         status="submitting",
-                        placed=accepted_child_count,
+                        placed=attempted_count,
                         total=order_count,
                     )
                 except Exception:
@@ -4742,7 +4720,81 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             else "Incomplete batch acknowledgement"
                         )
                     )
-                    break
+                    if rate_limited:
+                        break
+
+            # Reconcile missing native acknowledgements only
+            # after all independent batches have been submitted.
+            if not rate_limited and any(
+                len(accepted) < len(by_client)
+                for _, by_client, accepted, _ in pending_batches
+            ):
+                fn = (
+                    getattr(client, "open_orders_v3", None)
+                    or getattr(client, "open_orders", None)
+                )
+
+                visible = []
+
+                if callable(fn):
+                    try:
+                        visible = _extract_batch_rows(fn())
+                    except Exception:
+                        pass
+
+                seen_ids = {
+                    str(oid) for oid in child_order_ids
+                }
+
+                for batch_index, by_client, accepted, rejected in pending_batches:
+
+                    for row in visible:
+
+                        cid = str(
+                            row.get("clientId")
+                            or row.get("clientOrderId")
+                            or ""
+                        )
+
+                        oid = row.get("id") or row.get("orderId")
+
+                        if not (
+                            cid in by_client
+                            and cid not in accepted
+                            and oid
+                            and str(oid) not in seen_ids
+                        ):
+                            continue
+
+                        accepted[cid] = oid
+                        seen_ids.add(str(oid))
+
+                        try:
+                            child_order_ids.append(int(oid))
+                        except (TypeError, ValueError):
+                            child_order_ids.append(oid)
+
+                        accepted_child_count += 1
+                        accepted_volume += Decimal(
+                            str(by_client[cid]["size"])
+                        )
+
+                        if cid in rejected:
+                            rejected.remove(cid)
+                            rejected_child_count -= 1
+
+                    batches[batch_index]["accepted"] = len(accepted)
+
+                    batches[batch_index]["ok"] = (
+                        len(accepted) == len(by_client)
+                    )
+
+                    if batches[batch_index]["ok"]:
+                        batches[batch_index]["reason"] = None
+
+            if accepted_child_count == kept_count and not rate_limited:
+                exchange_reason = None
+
     except Exception as exc:  # noqa: BLE001
         ladder = CanonicalLadderResult(
             symbol=symbol, side=requested_side, distribution=distribution,

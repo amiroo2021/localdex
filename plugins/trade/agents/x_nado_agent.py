@@ -1974,8 +1974,110 @@ _NADO_NATIVE_BATCH_SIZE = 10
 _NADO_NATIVE_BATCH_CHILD_WEIGHT = 1
 
 
+def _reconcile_nado_ladder_reports(credentials, meta, reports):
+    """Recover only exact submitted order identities."""
+    if not reports:
+        return reports
+
+    if not any(
+        r["outcome"] == "unknown" for r in reports
+    ):
+        return reports
+
+    for delay in (0.25, 0.75, 1.5):
+        time.sleep(delay)
+
+        try:
+            live = _fetch_open_orders(
+                credentials,
+                product_ids=[int(meta["product_id"])],
+            )
+        except Exception:
+            continue
+
+        candidates = {}
+
+        for row in live:
+            if not isinstance(row, Mapping):
+                continue
+
+            order = row.get("order")
+            if not isinstance(order, Mapping):
+                order = row
+
+            try:
+                identity = (
+                    int(order["nonce"]),
+                    int(order["priceX18"]),
+                    int(order["amount"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            digest = row.get("digest") or order.get("digest")
+
+            if not isinstance(digest, str) or not digest.strip():
+                continue
+
+            candidates.setdefault(identity, []).append(
+                digest.strip()
+            )
+
+        proposed = {}
+
+        for i, report in enumerate(reports):
+            if report["outcome"] != "unknown":
+                continue
+
+            expected = report.get("_submitted_order")
+
+            if not expected:
+                continue
+
+            identity = (
+                int(expected["nonce"]),
+                int(expected["priceX18"]),
+                int(expected["amount"]),
+            )
+
+            matches = candidates.get(identity, [])
+
+            if len(matches) == 1:
+                proposed[i] = matches[0]
+
+        existing = {
+            r["digest"] for r in reports
+            if r.get("ok") and r.get("digest")
+        }
+
+        for i, digest in proposed.items():
+            if digest in existing:
+                continue
+
+            if list(proposed.values()).count(digest) != 1:
+                continue
+
+            reports[i].update(
+                ok=True,
+                outcome="accepted",
+                digest=digest,
+                error=None,
+            )
+
+            existing.add(digest)
+
+        if not any(
+            r["outcome"] == "unknown" for r in reports
+        ):
+            break
+
+    return reports
+
+
+
 def _place_limit_batch(
-    credentials, *, private_key, contracts, meta, side, children
+    credentials, *, private_key, contracts, meta, side, children,
+    defer_reconciliation=False
 ):
     """Submit one bounded native batch, without retrying writes."""
     prepared = []
@@ -2049,7 +2151,7 @@ def _place_limit_batch(
             payload={
                 "place_orders": {
                     "orders": orders,
-                    "stop_on_failure": True,
+                    "stop_on_failure": False,
                 }
             },
         )
@@ -2064,6 +2166,31 @@ def _place_limit_batch(
             "price": Decimal(px) / X18,
             "size": Decimal(qty) / X18,
         }
+
+    def reconcile(reports):
+        for i, report in enumerate(reports):
+            if (
+                report.get("outcome") == "unknown"
+                and i < len(submitted_orders)
+            ):
+                order = submitted_orders[i]
+                report["_submitted_order"] = {
+                    "nonce": order["nonce"],
+                    "priceX18": order["priceX18"],
+                    "amount": order["amount"],
+                }
+
+        if defer_reconciliation:
+            return reports
+
+        reports = _reconcile_nado_ladder_reports(
+            credentials, meta, reports
+        )
+
+        for report in reports:
+            report.pop("_submitted_order", None)
+
+        return reports
 
     try:
         # The restrictive no-spot-leverage order-count pool is not
@@ -2091,100 +2218,8 @@ def _place_limit_batch(
                 exc,
                 (NadoRateLimited, nado_rate_limit.RateLimitExceeded),
             )
-        return reports
+        return reconcile(reports)
 
-    def reconcile(reports):
-        """Recover only exact submitted order identities."""
-        if not submitted_orders:
-            return reports
-
-        if not any(
-            r["outcome"] == "unknown" for r in reports
-        ):
-            return reports
-
-        for delay in (0.25, 0.75, 1.5):
-            time.sleep(delay)
-
-            try:
-                live = _fetch_open_orders(
-                    credentials,
-                    product_ids=[int(meta["product_id"])],
-                )
-            except Exception:
-                continue
-
-            candidates = {}
-
-            for row in live:
-                if not isinstance(row, Mapping):
-                    continue
-
-                order = row.get("order")
-                if not isinstance(order, Mapping):
-                    order = row
-
-                try:
-                    identity = (
-                        int(order["nonce"]),
-                        int(order["priceX18"]),
-                        int(order["amount"]),
-                    )
-                except (KeyError, TypeError, ValueError):
-                    continue
-
-                digest = row.get("digest") or order.get("digest")
-
-                if not isinstance(digest, str) or not digest.strip():
-                    continue
-
-                candidates.setdefault(identity, []).append(
-                    digest.strip()
-                )
-
-            proposed = {}
-
-            for i, report in enumerate(reports):
-                if report["outcome"] != "unknown":
-                    continue
-
-                expected = submitted_orders[i]
-
-                identity = (
-                    int(expected["nonce"]),
-                    int(expected["priceX18"]),
-                    int(expected["amount"]),
-                )
-
-                matches = candidates.get(identity, [])
-
-                if len(matches) == 1:
-                    proposed[i] = matches[0]
-
-            existing = {
-                r["digest"] for r in reports
-                if r.get("ok") and r.get("digest")
-            }
-
-            for i, digest in proposed.items():
-                if digest in existing:
-                    continue
-
-                if list(proposed.values()).count(digest) != 1:
-                    continue
-
-                reports[i] = outcome(
-                    i, "accepted", digest=digest
-                )
-
-                existing.add(digest)
-
-            if not any(
-                r["outcome"] == "unknown" for r in reports
-            ):
-                break
-
-        return reports
 
     def response_shape(value, depth=0):
         """Describe structure without logging private values."""
@@ -2555,6 +2590,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         meta=meta,
                         side=side_in,
                         children=children,
+                        defer_reconciliation=True,
                     )
 
                 for index, report in enumerate(reports, offset):
@@ -2583,8 +2619,24 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                     # Progress is observational only.
                     pass
 
-                if any(not report.get("ok") for report in reports):
+                if any(
+                    report.get("rate_limited")
+                    or _body_is_rate_limited({
+                        "error": str(report.get("error") or "")
+                    })
+                    for report in reports
+                ):
                     stopped = True
+
+            # All eligible native batches have now been sent.
+            _reconcile_nado_ladder_reports(
+                credentials,
+                meta,
+                [report for _, report in results],
+            )
+
+            for _, report in results:
+                report.pop("_submitted_order", None)
 
         elif workers == 1:
             results: List[Tuple[int, Dict[str, Any]]] = []

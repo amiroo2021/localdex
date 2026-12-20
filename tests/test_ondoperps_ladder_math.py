@@ -364,7 +364,7 @@ def test_batch_execution_preserves_all_children(
     verify.assert_called_once()
 
 
-def test_batch_failure_stops_further_submission(
+def test_batch_failure_continues_distinct_batches(
     offline_agent
 ):
     submit, verify = offline_agent
@@ -382,7 +382,9 @@ def test_batch_failure_stops_further_submission(
     )
 
     assert result.error is not None
-    assert submit.call_count == 1
+    assert submit.call_count == 3
+    assert result.ladder.uncertain_child_count == 45
+    assert result.ladder.not_attempted_child_count == 0
     verify.assert_not_called()
 
 

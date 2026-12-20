@@ -1778,9 +1778,15 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 "ok": False,
                 "reason": exchange_reason,
             })
-            break
+            if rate_limited:
+                break
+            continue
 
-        responses = response.get("responses")
+        responses = (
+            response.get("responses")
+            if isinstance(response, dict)
+            else None
+        )
         if not isinstance(responses, list):
             responses = []
 
@@ -1878,7 +1884,6 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 reasons[0] if reasons
                 else "Arcus batch not fully acknowledged."
             )
-            break
 
     not_attempted_count = max(0, order_count - attempted_count)
 

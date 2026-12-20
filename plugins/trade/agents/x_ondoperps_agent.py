@@ -2757,8 +2757,13 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     child_order_ids: List[int] = []
     raw_child_order_ids: List[str] = []
     failed_orders: List[Dict[str, Any]] = []
+    attempted = 0
+    rejected_count = 0
+    uncertain_count = 0
+    rate_limited = False
     for start in range(0, len(child_orders), _LADDER_MAX_BATCH):
         chunk = child_orders[start:start + _LADDER_MAX_BATCH]
+        attempted += len(chunk)
         try:
             response = _signed_post(credentials, f"{_PATH_PERPS_ORDERS}/batch", {"orders": chunk})
         except OndoHTTPError as exc:
@@ -2768,55 +2773,112 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             reason = f"HTTP {exc.status}"
             batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": reason})
             failed_orders.append({"batch_index": start // _LADDER_MAX_BATCH, "size": len(chunk), "error": reason})
-            break
+            if exc.status in {401, 403, 418, 429}:
+                rejected_count += len(chunk)
+                rate_limited = exc.status in {418, 429}
+                break
+
+            uncertain_count += len(chunk)
+            continue
+
         except Exception as exc:  # noqa: BLE001
             batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": "BATCH_FAILED"})
             failed_orders.append({"batch_index": start // _LADDER_MAX_BATCH, "size": len(chunk), "error": sanitize_error_message(str(exc))})
-            break
+            uncertain_count += len(chunk)
+            continue
         added = response.get("addedOrders") if isinstance(response, dict) else None
         failed = response.get("failedOrders") if isinstance(response, dict) else None
+        new_ids = []
+
+        if isinstance(added, list):
+            for entry in added:
+                raw_id = (
+                    str(entry.get("orderId") or "").strip()
+                    if isinstance(entry, dict)
+                    else ""
+                )
+
+                if not raw_id:
+                    continue
+
+                if raw_id in raw_child_order_ids:
+                    continue
+
+                if raw_id in new_ids:
+                    continue
+
+                new_ids.append(raw_id)
+
+        batch_rejected = (
+            sum(isinstance(entry, dict) for entry in failed)
+            if isinstance(failed, list)
+            else 0
+        )
+
+        if len(new_ids) + batch_rejected > len(chunk):
+            new_ids = []
+            batch_rejected = 0
+
+        batch_accepted = len(new_ids)
+
+        batch_uncertain = max(
+            0,
+            len(chunk) - batch_accepted - batch_rejected,
+        )
+
         if (
-            isinstance(added, list)
-            and len(added) == len(chunk)
-            and not failed
+            batch_accepted == len(chunk)
+            and not batch_rejected
+            and not batch_uncertain
         ):
             accepted_volume += sum(
                 (Decimal(order["size"]) for order in chunk),
                 Decimal("0"),
             )
-        elif added:
+        elif batch_accepted:
             volume_uncertain = True
 
-        if isinstance(added, list):
-            for entry in added:
-                raw_id = str(entry.get("orderId") or "").strip() if isinstance(entry, dict) else ""
-                if raw_id:
-                    raw_child_order_ids.append(raw_id)
-                    coerced = _safe_int_id(raw_id)
-                    if coerced is not None:
-                        child_order_ids.append(coerced)
-                accepted += 1
-                try:
-                    emit_progress(
-                        request.get("on_progress"),
-                        status="submitting",
-                        placed=accepted,
-                        total=order_count,
-                    )
-                except Exception:
-                    # Progress is observational only.
-                    pass
+        for raw_id in new_ids:
+            raw_child_order_ids.append(raw_id)
+
+            coerced = _safe_int_id(raw_id)
+
+            if coerced is not None:
+                child_order_ids.append(coerced)
+
+        accepted += batch_accepted
+        rejected_count += batch_rejected
+        uncertain_count += batch_uncertain
+
         if isinstance(failed, list):
             for entry in failed:
                 if not isinstance(entry, dict):
                     continue
+
                 failed_orders.append({
                     "batch_index": start // _LADDER_MAX_BATCH,
                     "order": entry.get("order"),
                     "error": entry.get("error"),
                     "errorCode": entry.get("errorCode"),
                 })
-        batches.append({"submitted": len(chunk), "accepted": len(added) if isinstance(added, list) else 0, "ok": True})
+
+        batches.append({
+            "submitted": len(chunk),
+            "accepted": batch_accepted,
+            "rejected": batch_rejected,
+            "uncertain": batch_uncertain,
+            "ok": batch_accepted == len(chunk),
+        })
+
+        try:
+            emit_progress(
+                request.get("on_progress"),
+                status="submitting",
+                placed=accepted,
+                total=order_count,
+            )
+        except Exception:
+            pass
 
     verified = False
     if (
@@ -2851,7 +2913,15 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         partial=(accepted > 0 and accepted < order_count) or bool(failed_orders),
         status="success" if verified else ("partial" if accepted > 0 else "failed"),
         accepted_child_count=accepted,
-        omitted_order_count=max(0, order_count - accepted) or None,
+        rejected_child_count=rejected_count,
+        uncertain_child_count=uncertain_count,
+        not_attempted_child_count=max(
+            0, len(child_orders) - attempted
+        ),
+        rate_limited=rate_limited,
+        omitted_order_count=max(
+            0, order_count - len(child_orders)
+        ) or None,
         omitted_below_minimum=omitted_below_minimum or None,
         child_order_ids=child_order_ids or None,
         batches=batches or None,

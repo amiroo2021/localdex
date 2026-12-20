@@ -1270,6 +1270,8 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 batch_idx = 0
                 batch_submitted = 0
                 batch_accepted = 0
+                batch_uncertain = 0
+                batch_rejected = 0
                 sdk_side = OrderSide.SELL if side == "sell" else OrderSide.BUY
                 for child_i, (price, size) in enumerate(zip(prices, sizes)):
                     if child_i > 0 and child_i % _EDGEX_LADDER_BATCH_SIZE == 0:
@@ -1278,10 +1280,14 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             "submitted": batch_submitted,
                             "accepted": batch_accepted,
                             "ok": batch_accepted == batch_submitted,
+                            "uncertain": batch_uncertain,
+                            "rejected": batch_rejected,
                         })
                         batch_idx += 1
                         batch_submitted = 0
                         batch_accepted = 0
+                        batch_uncertain = 0
+                        batch_rejected = 0
                         await asyncio.sleep(_EDGEX_LADDER_BATCH_PAUSE_S)
                     elif child_i > 0:
                         await asyncio.sleep(_EDGEX_LADDER_CHILD_PAUSE_S)
@@ -1327,24 +1333,53 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                                 continue
                             break
                     if last_exc is not None:
-                        stop_local = sanitize_error_message(str(last_exc))
-                        batches_local.append({
-                            "batch_index": batch_idx,
-                            "submitted": batch_submitted,
-                            "accepted": batch_accepted,
-                            "ok": False,
-                            "reason": stop_local,
-                            "stopped_at_child": child_i,
-                            "rate_limited": (
-                                not ambiguous
-                                and _edgex_is_rate_limited(last_exc)
-                            ),
-                            "status_unknown": (
-                                ambiguous
-                                or not _edgex_is_rate_limited(last_exc)
-                            ),
-                        })
-                        break
+                        reason = sanitize_error_message(
+                            str(last_exc)
+                        )
+
+                        stop_local = stop_local or reason
+
+                        limited = (
+                            not ambiguous
+                            and _edgex_is_rate_limited(last_exc)
+                        )
+
+                        status_code = (
+                            getattr(last_exc, "status_code", None)
+                            or getattr(
+                                getattr(last_exc, "response", None),
+                                "status_code",
+                                None,
+                            )
+                        )
+
+                        restricted = status_code in {
+                            401, 403, 418, 429
+                        }
+
+                        if limited or restricted:
+                            batch_rejected += 1
+
+                            batches_local.append({
+                                "batch_index": batch_idx,
+                                "submitted": batch_submitted,
+                                "accepted": batch_accepted,
+                                "uncertain": batch_uncertain,
+                                "rejected": batch_rejected,
+                                "ok": False,
+                                "reason": reason,
+                                "rate_limited": (
+                                    limited or status_code == 429
+                                ),
+                            })
+
+                            break
+
+                        # No replay of an uncertain submission.
+                        # Continue with the next distinct child.
+                        batch_uncertain += 1
+                        continue
+
                     try:
                         oid = _edgex_extract_order_id(raw)
                     except Exception:
@@ -1356,20 +1391,14 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     ):
                         oid = None
                     if not oid:
-                        stop_local = (
+                        stop_local = stop_local or (
                             "Missing, invalid or duplicate order ID; "
                             "submission outcome unknown."
                         )
-                        batches_local.append({
-                            "batch_index": batch_idx,
-                            "submitted": batch_submitted,
-                            "accepted": batch_accepted,
-                            "ok": False,
-                            "reason": stop_local,
-                            "stopped_at_child": child_i,
-                            "status_unknown": True,
-                        })
-                        break
+
+                        batch_uncertain += 1
+                        continue
+
                     submitted_local.append({
                         "order_id": oid,
                         "price": price,
@@ -1393,6 +1422,8 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                             "submitted": batch_submitted,
                             "accepted": batch_accepted,
                             "ok": batch_accepted == batch_submitted,
+                            "uncertain": batch_uncertain,
+                            "rejected": batch_rejected,
                         })
             finally:
                 try:
@@ -1414,8 +1445,8 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
         accepted_count = len(ids)
 
         uncertain_count = sum(
-            1 for batch in batches
-            if batch.get("status_unknown")
+            int(batch.get("uncertain") or 0)
+            for batch in batches
         )
 
         rate_limited = any(
@@ -1423,8 +1454,9 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
             for batch in batches
         )
 
-        rejected_count = (
-            1 if rate_limited and not uncertain_count else 0
+        rejected_count = sum(
+            int(batch.get("rejected") or 0)
+            for batch in batches
         )
 
         not_attempted_count = max(

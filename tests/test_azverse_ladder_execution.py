@@ -668,10 +668,22 @@ def test_native_batch_timeout_no_replay(monkeypatch, clock):
         CREDENTIALS, children, "sol_usdt"
     )
 
-    assert batches == 1
-    assert submit.call_count == 1
+    import json
+
+    transmitted = [
+        child
+        for call in submit.call_args_list
+        for child in json.loads(
+            call.kwargs["body"]["list"]
+        )
+    ]
+
+    assert transmitted == children
+
+    assert batches == 3
+    assert submit.call_count == 3
     assert [r["status"] for r in reports] == (
-        ["unknown"] * 20 + ["unsubmitted"] * 30
+        ["unknown"] * 50
     )
 
 
@@ -692,10 +704,10 @@ def test_native_batch_envelope_not_acceptance(monkeypatch, clock):
         CREDENTIALS, children, "sol_usdt"
     )
 
-    assert batches == 1
-    assert submit.call_count == 1
+    assert batches == 3
+    assert submit.call_count == 3
     assert reports[0]["status"] == "unknown"
-    assert reports[-1]["status"] == "unsubmitted"
+    assert all(r["status"] == "unknown" for r in reports)
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -752,12 +764,20 @@ def test_native_batch_complete_workflow(
 
     monkeypatch.setattr(az, "_signed_request", submit)
 
+    def final_open_orders(*args):
+        assert len(calls) in {0, 3}
+        return list(rows)
+
+    def final_history(*args):
+        assert len(calls) in {0, 3}
+        return []
+
     monkeypatch.setattr(
-        az, "_fetch_open_orders", lambda *args: list(rows)
+        az, "_fetch_open_orders", final_open_orders
     )
 
     monkeypatch.setattr(
-        az, "_fetch_symbol_history", lambda *args: []
+        az, "_fetch_symbol_history", final_history
     )
 
     detail = Mock(return_value=None)
@@ -778,14 +798,14 @@ def test_native_batch_complete_workflow(
 
     if failure:
         assert not result.success
-        assert ladder.accepted_child_count == 20
+        assert ladder.accepted_child_count == 30
         assert ladder.uncertain_child_count == 20
         assert ladder.exchange_reason
         assert "Synthetic batch timeout" in ladder.exchange_reason
 
-        assert ladder.not_attempted_child_count == 10
-        assert ladder.batch_count == 2
-        assert len(calls) == 2
+        assert ladder.not_attempted_child_count == 0
+        assert ladder.batch_count == 3
+        assert len(calls) == 3
         assert not ladder.verified
     else:
         assert result.success, result
@@ -795,9 +815,18 @@ def test_native_batch_complete_workflow(
         assert len(calls) == 3
         assert D(ladder.submitted_volume) == D("1000")
 
-    assert frames[-1]["placed"] == (
-        20 if failure else 50
-    )
+    assert max(
+        frame["placed"] for frame in frames
+        if frame["status"] == "submitting"
+    ) == 50
+
+    sent_ids = [
+        child["clientOrderId"]
+        for chunk in calls
+        for child in chunk
+    ]
+
+    assert len(sent_ids) == len(set(sent_ids)) == 50
 
     detail.assert_not_called()
 

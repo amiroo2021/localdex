@@ -4148,16 +4148,23 @@ async def _submit_send_tx_batch_async(
             if envelope_failure.get("code") == 23000:
                 release_owned_quota()
             # Backend definitively rejected the batch envelope.
-            # Nonces were not consumed. Roll them back.
+            # Record whether every reserved nonce was rolled back.
+            rollback_complete = (
+                len(nonces) == len(children)
+                and bool(nonces)
+            )
+
             for _ in range(len(nonces)):
                 try:
                     batch_signer.nonce_manager.acknowledge_failure(
                         api_key_index
                     )
                 except Exception:  # noqa: BLE001
-                    pass
+                    rollback_complete = False
+
             return {
                 "outcome": envelope_failure["outcome"],
+                "nonce_rollback_complete": rollback_complete,
                 "tx_hashes": [],
                 "submitted_count": len(children),
                 "accepted_count": 0,
@@ -4339,15 +4346,27 @@ async def _submit_send_tx_batch_async(
             "per_tx": per_tx,
         }
     if code_int != 200:
-        # Envelope-level rejection (non-200, non-23000). Nonces
-        # were not consumed. Roll back.
+        # Continue only when the explicit envelope rejection
+        # establishes that none of its transactions were accepted.
+        rollback_complete = (
+            code_int != 0
+            and len(nonces) == len(children)
+            and bool(nonces)
+            and accepted_count == 0
+            and unknown_count == 0
+            and rejected_count == len(children)
+            and not any(response_tx_hashes)
+        )
+
         for _ in range(len(nonces)):
             try:
                 batch_signer.nonce_manager.acknowledge_failure(api_key_index)
             except Exception:  # noqa: BLE001
-                pass
+                rollback_complete = False
+
         return {
             "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+            "nonce_rollback_complete": rollback_complete,
             "tx_hashes": response_tx_hashes,
             "submitted_count": len(children),
             "accepted_count": 0,
@@ -5363,7 +5382,27 @@ def _reconcile_batch_by_client_order_index(
     return confirmed
 
 
+
+def _lighter_can_continue_rejected_batch(outcome, count):
+    """Continue only when no earlier transaction remains uncertain."""
+
+    return (
+        outcome.get("outcome") in {
+            _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN,
+            _LADDER_BATCH_OUTCOME_INVALID_ORDER,
+            _LADDER_BATCH_OUTCOME_PRICE_TOO_FAR,
+            _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+        }
+        and outcome.get("nonce_rollback_complete") is True
+        and int(outcome.get("accepted_count") or 0) == 0
+        and int(outcome.get("unknown_count") or 0) == 0
+        and int(outcome.get("rejected_count") or 0) == count
+        and count > 0
+    )
+
+
 def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
+    continued_rejection_reason = None
     from plugins.trade.ladder_progress import emit_progress
     account_name = str(request.get("account") or "").strip()
     credentials = _lookup_credentials(account_name)
@@ -5758,7 +5797,10 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             ]
             batch_records[-1]["api_rejected_client_order_indices"] = rejected_indices
             if rejected_indices:
-                batch_records[-1]["ok"] = False
+                batch_records[-1]["ok"] = (
+                    accepted_count > 0
+                    or unknown_count > 0
+                )
             # Always set the batch-level reason to the per-tx outcome
             # (so the canonical ledger tells the user what happened).
             batch_records[-1]["reason"] = outcome_kind.upper()
@@ -5773,6 +5815,29 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 and api_rejected_count == 0
                 and unknown_count == 0
             )
+
+            if _lighter_can_continue_rejected_batch(
+                outcome, len(chunk_children)
+            ):
+                submitted_batch_count += 1
+
+                batch_records[-1]["ok"] = False
+                batch_records[-1]["nonce_rollback_complete"] = True
+
+                if continued_rejection_reason is None:
+                    continued_rejection_reason = {
+                        "code": outcome_kind.upper(),
+                        "outcome": outcome_kind,
+                        "message": (
+                            outcome.get("api_message")
+                            or "Exchange rejected a batch"
+                        ),
+                        "raw_code": outcome.get("api_code"),
+                    }
+
+                # Do not retry rejected children. Reserve valid
+                # nonces for the next distinct batch instead.
+                continue
 
             if outcome_kind == _LADDER_BATCH_OUTCOME_SUCCESS and not all_api_accepted:
                 # The envelope returned 200, but at least one child is
@@ -5890,6 +5955,9 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             lease_cm.__exit__(None, None, None)
         except Exception:  # noqa: BLE001
             pass
+
+    if stop_reason is None and continued_rejection_reason:
+        stop_reason = continued_rejection_reason
 
     # ------------------------------------------------------------------
     # ONE authoritative reconciliation pass.
@@ -6033,7 +6101,18 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             # Distribute the landed mapping back to each batch record
             # so the per-batch detail survives in the canonical result.
             for rec in successful_batch_records:
-                expected = rec.get("client_order_indices") or []
+                rejected_indices = set(
+                    rec.get("api_rejected_client_order_indices") or []
+                )
+
+                expected = [
+                    ci
+                    for ci in (
+                        rec.get("client_order_indices") or []
+                    )
+                    if int(ci) not in rejected_indices
+                ]
+
                 if not expected:
                     rec["accepted"] = 0
                     rec["reconciled"] = 0

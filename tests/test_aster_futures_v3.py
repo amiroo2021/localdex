@@ -425,81 +425,8 @@ def test_native_batch_executor(configured):
     assert result.submitted_volume == "120"
 
 
-def test_timeout_never_replays(configured):
-    children = prepared_children()
-
-    credentials = ast._lookup_credentials(
-        "alpha"
-    )
-
-    with patch.object(
-        ast, "_place_native_batch",
-        side_effect=RuntimeError(
-            "simulated timeout"
-        ),
-    ) as submit, patch.object(
-        ast, "_query_by_client_id",
-        side_effect=lambda cred, child: (
-            ack(child)
-            if child["newClientOrderId"] == "test-0"
-            else None
-        ),
-    ):
-        reports, batches = ast._run_native_batches(
-            credentials,
-            children,
-            pause_seconds=0,
-        )
-
-    assert submit.call_count == 1
-    assert batches == 1
-
-    assert reports[0]["status"] == "accepted"
-
-    assert sum(
-        r["status"] == "unknown"
-        for r in reports
-    ) == 4
-
-    assert sum(
-        r["status"] == "unsubmitted"
-        for r in reports
-    ) == 7
 
 
-def test_partial_rejection_stops_next_batch(configured):
-    children = prepared_children()
-
-    credentials = ast._lookup_credentials(
-        "alpha"
-    )
-
-    def partial(cred, batch):
-        return [
-            ack(batch[0]),
-            {"code": -2019},
-            ack(batch[2]),
-            ack(batch[3]),
-            ack(batch[4]),
-        ]
-
-    with patch.object(
-        ast, "_place_native_batch",
-        side_effect=partial,
-    ) as submit:
-        reports, batches = ast._run_native_batches(
-            credentials,
-            children,
-            pause_seconds=0,
-        )
-
-    assert submit.call_count == 1
-    assert reports[1]["status"] == "rejected"
-
-    assert sum(
-        r["status"] == "unsubmitted"
-        for r in reports
-    ) == 7
 
 
 def test_rate_limit_stops_reconciliation(configured):
@@ -1519,54 +1446,213 @@ def test_atomic_confirmation_claim_without_account_mutex(
     ]
 
 
-@pytest.mark.parametrize(
-    "code",
-    [-1121, -2018, -2019, -2025, -2027, -4227],
-)
-def test_whole_batch_rejection_is_definitive(
-    configured, code
-):
-    credentials = ast._lookup_credentials("alpha")
 
-    children = [
+# =====================================================
+# Independent batches continue after ordinary failures.
+# =====================================================
+
+import pytest as _completion_pytest
+from unittest.mock import patch as _completion_patch
+
+
+def _completion_children(count):
+
+    return [
         {
-            "symbol": "VVVUSDT",
-            "newClientOrderId": f"test-child-{i}",
+            "symbol": "SOLUSDT",
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "price": str(40 + index),
+            "quantity": "0.1",
+            "newClientOrderId": "completion-" + str(index),
         }
-        for i in range(7)
+        for index in range(count)
     ]
 
-    with patch.object(
-        ast,
-        "_place_native_batch",
-        side_effect=ast.AsterAPIError(
-            code=code, http_status=400
-        ),
-    ) as submit, patch.object(
-        ast, "_query_by_client_id"
-    ) as lookup:
 
-        reports, batches = ast._run_native_batches(
-            credentials,
-            children,
-            pause_seconds=0,
+def _completion_order_row(child, status="NEW"):
+
+    return {
+        "symbol": child["symbol"],
+        "side": child["side"],
+        "positionSide": child["positionSide"],
+        "price": child["price"],
+        "origQty": child["quantity"],
+        "clientOrderId": child["newClientOrderId"],
+        "orderId": (
+            1000
+            + int(child["newClientOrderId"].split("-")[-1])
+        ),
+        "status": status,
+    }
+
+
+def test_timeout_never_replays():
+    from plugins.trade.agents import x_aster_agent as agent
+
+    children = _completion_children(12)
+
+    events = []
+    sent_ids = []
+
+    def submit(credentials, chunk):
+
+        events.append("submit")
+
+        sent_ids.extend(
+            c["newClientOrderId"] for c in chunk
         )
 
-    assert batches == 1
-    assert submit.call_count == 1
-    lookup.assert_not_called()
+        raise TimeoutError("simulated uncertain submission")
 
-    assert [
-        r["status"] for r in reports
-    ] == ["rejected"] * 5 + ["unsubmitted"] * 2
+    def query(credentials, child):
+
+        events.append("query")
+
+        raise agent.AsterAPIError(
+            code=-2013, http_status=400
+        )
+
+    with (
+        _completion_patch.object(
+            agent, "_place_native_batch", side_effect=submit
+        ),
+        _completion_patch.object(
+            agent, "_query_by_client_id", side_effect=query
+        ),
+    ):
+        reports, batches = agent._run_native_batches(
+            {}, children, pause_seconds=0
+        )
+
+    assert batches == 3
+    assert events[:3] == ["submit"] * 3
+
+    assert sent_ids == [
+        row["newClientOrderId"] for row in children
+    ]
+
+    assert len(set(sent_ids)) == 12
 
     assert all(
-        r["error_code"] == code
-        for r in reports[:5]
+        row["status"] == "unknown"
+        for row in reports
+    )
+
+    assert len(reports) == 12
+
+
+def test_partial_rejection_continues_next_batch():
+    from plugins.trade.agents import x_aster_agent as agent
+
+    children = _completion_children(12)
+    events = []
+    sent_ids = []
+
+    rejection_code = next(iter(agent._DEFINITIVE_REJECTIONS))
+
+    def submit(credentials, chunk):
+
+        events.append("submit")
+
+        sent_ids.extend(
+            c["newClientOrderId"] for c in chunk
+        )
+
+        rows = [
+            _completion_order_row(child)
+            for child in chunk
+        ]
+
+        if chunk[0]["newClientOrderId"] == "completion-0":
+
+            rows[0] = {"code": rejection_code}
+            rows[1] = {}
+
+        return rows
+
+    def query(credentials, child):
+
+        events.append("query")
+
+        return _completion_order_row(
+            child, status="FILLED"
+        )
+
+    with (
+        _completion_patch.object(
+            agent, "_place_native_batch", side_effect=submit
+        ),
+        _completion_patch.object(
+            agent, "_query_by_client_id", side_effect=query
+        ),
+    ):
+        reports, batches = agent._run_native_batches(
+            {}, children, pause_seconds=0
+        )
+
+    assert batches == 3
+    assert events == ["submit"] * 3 + ["query"]
+
+    assert len(set(sent_ids)) == 12
+    assert len(reports) == 12
+
+    assert reports[0]["status"] == "rejected"
+    assert reports[1]["status"] == "filled"
+
+    assert all(
+        row["status"] == "accepted"
+        for row in reports[2:]
     )
 
 
-@pytest.mark.parametrize(
+@_completion_pytest.mark.parametrize(
+    "code",
+    [-1121, -2018, -2019, -2025, -2027, -4227],
+)
+def test_whole_batch_rejection_is_definitive(code):
+    from plugins.trade.agents import x_aster_agent as agent
+
+    children = _completion_children(7)
+    sent_ids = []
+
+    def submit(credentials, chunk):
+
+        sent_ids.extend(
+            child["newClientOrderId"] for child in chunk
+        )
+
+        raise agent.AsterAPIError(
+            code=code, http_status=400
+        )
+
+    with (
+        _completion_patch.object(
+            agent, "_place_native_batch", side_effect=submit
+        ),
+        _completion_patch.object(
+            agent, "_query_by_client_id"
+        ) as query,
+    ):
+        reports, batches = agent._run_native_batches(
+            {}, children, pause_seconds=0
+        )
+
+    assert batches == 2
+    assert len(sent_ids) == len(set(sent_ids)) == 7
+
+    assert all(
+        row["status"] == "rejected"
+        and row["error_code"] == code
+        for row in reports
+    )
+
+    query.assert_not_called()
+
+
+@_completion_pytest.mark.parametrize(
     "code,http_status",
     [
         (-1007, 400),
@@ -1575,49 +1661,54 @@ def test_whole_batch_rejection_is_definitive(
     ],
 )
 def test_ambiguous_batch_retains_error_without_replay(
-    configured, code, http_status
+    code, http_status
 ):
-    credentials = ast._lookup_credentials("alpha")
+    from plugins.trade.agents import x_aster_agent as agent
 
-    children = [
-        {
-            "symbol": "VVVUSDT",
-            "newClientOrderId": f"test-child-{i}",
-        }
-        for i in range(7)
-    ]
+    children = _completion_children(7)
+    events = []
+    sent_ids = []
 
-    with patch.object(
-        ast,
-        "_place_native_batch",
-        side_effect=ast.AsterAPIError(
-            code=code,
-            http_status=http_status,
-        ),
-    ) as submit, patch.object(
-        ast,
-        "_query_by_client_id",
-        side_effect=ast.AsterAPIError(
-            code=-2013, http_status=400
-        ),
-    ) as lookup:
+    def submit(credentials, chunk):
 
-        reports, batches = ast._run_native_batches(
-            credentials,
-            children,
-            pause_seconds=0,
+        events.append("submit")
+
+        sent_ids.extend(
+            c["newClientOrderId"] for c in chunk
         )
 
-    assert batches == 1
-    assert submit.call_count == 1
-    assert lookup.call_count == 5
+        raise agent.AsterAPIError(
+            code=code, http_status=http_status
+        )
 
-    assert [
-        r["status"] for r in reports
-    ] == ["unknown"] * 5 + ["unsubmitted"] * 2
+    def query(credentials, child):
+
+        events.append("query")
+
+        raise agent.AsterAPIError(
+            code=-2013, http_status=400
+        )
+
+    with (
+        _completion_patch.object(
+            agent, "_place_native_batch", side_effect=submit
+        ),
+        _completion_patch.object(
+            agent, "_query_by_client_id", side_effect=query
+        ),
+    ):
+        reports, batches = agent._run_native_batches(
+            {}, children, pause_seconds=0
+        )
+
+    assert batches == 2
+    assert events[:2] == ["submit", "submit"]
+
+    assert len(sent_ids) == len(set(sent_ids)) == 7
 
     assert all(
-        r["error_code"] == code
-        and r["http_status"] == http_status
-        for r in reports[:5]
+        row["status"] == "unknown"
+        and row["error_code"] == code
+        and row["http_status"] == http_status
+        for row in reports
     )

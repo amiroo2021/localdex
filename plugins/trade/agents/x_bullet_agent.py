@@ -716,6 +716,12 @@ def _submit_http(session, signed):
             "reason": "BULLET_TRANSPORT_UNCERTAIN",
         }
 
+    if response.status_code in {403, 418, 429}:
+        return {
+            "state": "unknown",
+            "reason": f"BULLET_HTTP_{response.status_code}",
+        }
+
     try:
         body = response.json()
     except Exception:
@@ -1062,8 +1068,10 @@ def _match_open_orders(
 
 def _reconcile_batch(
     transport, credentials, children, native, side,
-    receipt,
+    receipt, *, read_cache=None,
 ):
+    """Reconcile transmitted children after submission."""
+
     if receipt["state"] == "rejected":
         return [
             {
@@ -1075,11 +1083,15 @@ def _reconcile_batch(
             for child in children
         ]
 
+    if read_cache is None:
+        read_cache = {}
+
     expected_ids = {
         child["client_order_id"] for child in children
     }
 
     matched = {}
+    fill_evidence = {}
 
     if receipt["state"] == "processed":
         matched.update({
@@ -1090,36 +1102,209 @@ def _reconcile_batch(
             if cid in expected_ids
         })
 
-    # HTTP receipts may omit per-order identifiers.
-    # Reconcile the whole batch with one openOrders read
-    # rather than making one query for each child.
-    if len(matched) < len(children):
-        for attempt in range(3):
+    def cached_rows(kind, attempt, loader):
+        key = (kind, attempt)
+
+        if key not in read_cache:
             try:
-                rows = _open_orders(
-                    transport.http,
+                read_cache[key] = loader()
+            except Exception:
+                read_cache[key] = []
+
+        return read_cache[key]
+
+    def history_rows(path):
+        params = {
+            "address": credentials["address"],
+            "symbol": native,
+            "limit": 1000,
+        }
+
+        if path.endswith("userTrades"):
+            params["isDegen"] = "false"
+
+        result = _get_json(
+            transport.http, path, params
+        )
+
+        if not isinstance(result, dict):
+            return []
+
+        rows = result.get("data")
+
+        return rows if isinstance(rows, list) else []
+
+    for attempt in range(3):
+
+        if len(matched) == len(children):
+            break
+
+        rows = cached_rows(
+            "open", attempt,
+            lambda: _open_orders(
+                transport.http,
+                credentials,
+                native,
+            ),
+        )
+
+        matched.update(
+            _match_open_orders(
+                rows, children, native, side
+            )
+        )
+
+        if len(matched) == len(children):
+            break
+
+        trades = cached_rows(
+            "trades", attempt,
+            lambda: history_rows("/fapi/v1/userTrades"),
+        )
+
+        for child in children:
+
+            cid = child["client_order_id"]
+
+            if cid in matched:
+                continue
+
+            try:
+                fill = _match_user_trade_fills(
+                    trades,
                     credentials,
                     native,
+                    side,
+                    child,
+                    receipt.get("tx_id"),
                 )
 
-                matched.update(
-                    _match_open_orders(
-                        rows, children, native, side
+                # A resting order may fill in a later
+                # transaction, after its placement.
+                if fill is None:
+                    fill = _match_user_trade_fills(
+                        trades,
+                        credentials,
+                        native,
+                        side,
+                        child,
+                        None,
                     )
+
+                if fill is not None:
+
+                    if fill["order_id"] in matched.values():
+                        continue
+
+                    matched[cid] = fill["order_id"]
+
+                    fill_evidence[cid] = {
+                        "executed_size": fill["executed"],
+                        "average_fill_price":
+                            fill["average_price"],
+                        "fill_status": (
+                            "filled"
+                            if _amount(fill["executed"])
+                            == _amount(child["size"])
+                            else "partially_filled"
+                        ),
+                    }
+
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                continue
+
+        if len(matched) == len(children):
+            break
+
+        history = cached_rows(
+            "history", attempt,
+            lambda: history_rows("/fapi/v1/orderHistory"),
+        )
+
+        for child in children:
+
+            cid = child["client_order_id"]
+
+            if cid in matched:
+                continue
+
+            # Do not infer identity from price and size
+            # when duplicate children exist in this batch.
+            same_shape = sum(
+                _amount(other["price"]) == _amount(child["price"])
+                and _amount(other["size"]) == _amount(child["size"])
+                for other in children
+            )
+
+            if same_shape != 1:
+                continue
+
+            try:
+                row = _history_match(
+                    history,
+                    receipt.get("tx_id"),
+                    native,
+                    side,
+                    child,
+                    "limit",
                 )
 
-            except Exception:
-                pass
+                if row is None:
+                    continue
 
-            if len(matched) == len(children):
-                break
+                if row.get("kind") != "LIMIT":
+                    continue
 
-            if attempt < 2:
-                time.sleep(0.15)
+                status = str(row.get("status") or "").upper()
+
+                if status not in {
+                    "NEW", "PARTIALLY_FILLED", "FILLED"
+                }:
+                    continue
+
+                oid = int(row["id"])
+
+                if oid <= 0 or oid in matched.values():
+                    continue
+
+                executed = _amount(
+                    row.get("executedQty") or "0"
+                )
+
+                if not 0 <= executed <= _amount(child["size"]):
+                    continue
+
+                if (
+                    status == "FILLED"
+                    and executed != _amount(child["size"])
+                ):
+                    continue
+
+                matched[cid] = oid
+
+                if executed > 0:
+                    fill_evidence[cid] = {
+                        "executed_size": str(executed),
+                        "fill_status": (
+                            "filled"
+                            if executed == _amount(child["size"])
+                            else "partially_filled"
+                        ),
+                    }
+
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                continue
+
+        if len(matched) == len(children):
+            break
+
+        if attempt < 2:
+            time.sleep(0.25)
 
     reports = []
 
     for child in children:
+
         cid = child["client_order_id"]
 
         if cid in matched:
@@ -1128,6 +1313,7 @@ def _reconcile_batch(
                 "order_id": matched[cid],
                 "status": "accepted",
                 "tx_id": receipt.get("tx_id"),
+                **fill_evidence.get(cid, {}),
             })
 
         else:
@@ -1192,7 +1378,10 @@ def _run_native_batches(
     ]
 
     reports = []
+    submitted = []
     batch_count = 0
+    attempted = 0
+    venue_blocked = False
 
     _emit_batch_progress(
         on_progress, 0, len(children)
@@ -1213,6 +1402,44 @@ def _run_native_batches(
                 (time.perf_counter() - start) * 1000, 2
             )
 
+            submitted.append(
+                (chunk, receipt, elapsed_ms)
+            )
+
+            attempted += len(chunk)
+
+            _emit_batch_progress(
+                on_progress, attempted, len(children)
+            )
+
+            # Respect explicit venue access/rate restrictions.
+            # Ordinary child rejection or uncertainty does
+            # not interrupt subsequent independent batches.
+            if receipt.get("reason") in {
+                "BULLET_HTTP_401",
+                "BULLET_HTTP_403",
+                "BULLET_HTTP_418",
+                "BULLET_HTTP_429",
+            }:
+                venue_blocked = True
+                break
+
+        # No exchange order-status reads occur until
+        # the submission loop has finished.
+        read_cache = {}
+
+        if venue_blocked:
+            read_cache = {
+                (kind, attempt): []
+                for kind in ("open", "trades", "history")
+                for attempt in range(3)
+            }
+
+        accepted_ids = set()
+
+        for batch, (chunk, receipt, elapsed_ms) in enumerate(
+            submitted, 1
+        ):
             outcomes = _reconcile_batch(
                 connection,
                 credentials,
@@ -1220,30 +1447,25 @@ def _run_native_batches(
                 native,
                 side,
                 receipt,
+                read_cache=read_cache,
             )
 
             for row in outcomes:
-                row["batch"] = batch_count
+
+                if row["status"] == "accepted":
+                    oid = row["order_id"]
+
+                    if oid in accepted_ids:
+                        row.pop("order_id", None)
+                        row["status"] = "unknown"
+                        row["error"] = "DUPLICATE_EXCHANGE_ORDER_ID"
+                    else:
+                        accepted_ids.add(oid)
+
+                row["batch"] = batch
                 row["ack_ms"] = elapsed_ms
 
             reports.extend(outcomes)
-
-            placed = sum(
-                row["status"] == "accepted"
-                for row in reports
-            )
-
-            _emit_batch_progress(
-                on_progress, placed, len(children)
-            )
-
-            # Stop only this ladder when a native batch
-            # is incomplete. Never block future requests.
-            if any(
-                row["status"] != "accepted"
-                for row in outcomes
-            ):
-                break
 
     for child in children[len(reports):]:
         reports.append({

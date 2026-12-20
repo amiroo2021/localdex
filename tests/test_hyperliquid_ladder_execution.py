@@ -155,20 +155,42 @@ def test_complete_execution(
     assert result.ladder.batch_count == 3
 
 
-def test_partial_batch_stops_submission(monkeypatch):
+def test_partial_batch_continues_submission(monkeypatch):
     client = setup_exchange(monkeypatch, reject_index=25)
 
-    result = hl._execute_ladder(
-        "TEST", confirmed_request(hl, dict(ladder_request("half_gaussian"), account='TEST'))
+    request = dict(
+        ladder_request("half_gaussian"),
+        account="TEST",
     )
 
-    assert len(client.batches) == 1
-    assert len(client.orders) == 199
+    result = hl._execute_ladder(
+        "TEST",
+        confirmed_request(hl, request),
+    )
+
+    count = int(request["order_count"])
+
+    assert len(client.batches) == 3
+
+    assert sum(
+        len(batch) for batch in client.batches
+    ) == count
+
+    accepted = len(client.orders)
+
+    assert 0 < accepted < count
 
     assert result.ladder.verified is False
     assert result.ladder.partial is True
-    assert result.ladder.accepted_child_count == 199
-    assert result.ladder.status == "failed"
+    assert result.ladder.accepted_child_count == accepted
+    assert result.ladder.not_attempted_child_count == 0
+
+    assert result.ladder.rejected_child_count == (
+        count - accepted
+    )
+
+    assert result.ladder.uncertain_child_count == 0
+    assert result.ladder.status == "partial"
 
 
 def test_impossible_ladder_never_submitted(monkeypatch):

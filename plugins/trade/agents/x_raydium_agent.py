@@ -1525,6 +1525,138 @@ def _submit_ladder_batch(credentials, payloads):
     return reports
 
 
+
+def _reconcile_raydium_ladder_reports(
+    credentials, metadata, side, children, reports
+):
+    """Read back exact order identities after submission ends."""
+
+    try:
+        opens = _fetch_open_orders(credentials)
+    except Exception:
+        opens = []
+
+    used_ids = {
+        int(report["exchange_order_id"])
+        for report in reports
+        if report.get("outcome") == "accepted"
+        and report.get("exchange_order_id")
+    }
+
+    lookup_limited = False
+
+    for child, report in zip(children, reports):
+        report["verified"] = False
+
+        if report.get("outcome") == "rejected":
+            continue
+
+        expected_id = report.get("exchange_order_id")
+
+        if expected_id:
+            try:
+                verified, _ = _verify_raydium_ladder_children(
+                    opens,
+                    metadata=metadata,
+                    side=side,
+                    children=[child],
+                    submitted_ids=[expected_id],
+                )
+            except Exception:
+                verified = False
+
+            if verified:
+                report["verified"] = True
+                continue
+
+        client_id = str(
+            report.get("client_order_id") or ""
+        )
+
+        if not client_id or lookup_limited:
+            continue
+
+        # Exact client ID lookup also finds filled orders.
+        # Pace below the documented 10 requests/second.
+        time.sleep(0.11)
+
+        try:
+            response = _private_get(
+                credentials,
+                "/v1/client/order/" + client_id,
+            )
+
+            row = response.get("data")
+
+            if not isinstance(row, dict):
+                continue
+
+            if str(row.get("client_order_id")) != client_id:
+                continue
+
+            if _orderly_symbol(
+                row.get("symbol")
+            ) != _orderly_symbol(metadata["symbol"]):
+                continue
+
+            if str(row.get("side") or "").upper() != side.upper():
+                continue
+
+            if str(row.get("type") or "").upper() != "LIMIT":
+                continue
+
+            if row.get("reduce_only") not in (False, None):
+                continue
+
+            if Decimal(str(row["price"])) != child["price"]:
+                continue
+
+            if Decimal(str(row["quantity"])) != child["size"]:
+                continue
+
+            status = str(row.get("status") or "").upper()
+
+            if status not in {
+                "NEW",
+                "PARTIAL_FILLED",
+                "PARTIALLY_FILLED",
+                "FILLED",
+            }:
+                continue
+
+            oid = int(str(row["order_id"]))
+
+            if oid <= 0:
+                continue
+
+            if expected_id and oid != expected_id:
+                continue
+
+            if oid in used_ids and oid != expected_id:
+                continue
+
+            used_ids.add(oid)
+
+            report.update(
+                outcome="accepted",
+                exchange_order_id=oid,
+                verified=True,
+                exchange_status=status,
+            )
+
+        except Exception as exc:
+            status_code = getattr(
+                getattr(exc, "response", None),
+                "status_code",
+                getattr(exc, "status_code", None),
+            )
+
+            if status_code in {401, 403, 429}:
+                lookup_limited = True
+
+    return reports
+
+
 def _execute_native_ladder_batches(
     credentials, metadata, children, *,
     symbol, side, distribution, order_count,
@@ -1568,6 +1700,7 @@ def _execute_native_ladder_batches(
     uncertain = 0
     attempted = 0
     reason = None
+    rate_limited = False
     omitted = max(0, order_count - len(children))
 
     def publish(status):
@@ -1595,6 +1728,23 @@ def _execute_native_ladder_batches(
             reports = _submit_ladder_batch(credentials, chunk)
         except Exception as exc:
             reason = sanitize_error_message(str(exc))
+
+            status_code = (
+                getattr(exc, "status_code", None)
+                or getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    None,
+                )
+            )
+
+            rate_limited = (
+                status_code == 429
+                or "http 429" in reason.lower()
+                or "rate limit" in reason.lower()
+                or "too many requests" in reason.lower()
+            )
+
             reports = [
                 {
                     "client_order_id": p["client_order_id"],
@@ -1645,27 +1795,77 @@ def _execute_native_ladder_batches(
 
         publish("submitting")
 
-        # Never replay an ambiguous or incomplete batch.
-        if batch_rejected or batch_uncertain:
+        # Never replay an ambiguous batch. Continue the
+        # distinct remaining children unless rate-limited.
+        rate_limited = rate_limited or any(
+            "rate limit" in str(row.get("reason") or "").lower()
+            or "http 429" in str(row.get("reason") or "").lower()
+            or "too many requests" in str(
+                row.get("reason") or ""
+            ).lower()
+            for row in reports
+        )
+
+        if rate_limited:
             break
 
         if start + len(chunk) < len(payloads):
             time.sleep(RAYDIUM_LADDER_BATCH_INTERVAL_SECONDS)
 
-    verified = False
+    reports = [
+        report
+        for batch in batches
+        for report in batch["children"]
+    ]
 
-    if accepted_ids:
-        publish("verifying")
-        try:
-            verified, _ = _verify_raydium_ladder_children(
-                _fetch_open_orders(credentials),
-                metadata=metadata,
-                side=side,
-                children=accepted_children,
-                submitted_ids=accepted_ids,
+    publish("verifying")
+
+    _reconcile_raydium_ladder_reports(
+        credentials,
+        metadata,
+        side,
+        children[:attempted],
+        reports,
+    )
+
+    accepted_ids = []
+    accepted_volume = Decimal("0")
+    rejected = 0
+    uncertain = 0
+
+    for child, report in zip(children, reports):
+        if report["outcome"] == "accepted":
+            accepted_ids.append(
+                report["exchange_order_id"]
             )
-        except Exception:
-            verified = False
+            accepted_volume += child["size"]
+        elif report["outcome"] == "rejected":
+            rejected += 1
+        else:
+            uncertain += 1
+
+    for batch in batches:
+        rows = batch["children"]
+
+        batch["accepted"] = sum(
+            r["outcome"] == "accepted" for r in rows
+        )
+
+        batch["rejected"] = sum(
+            r["outcome"] == "rejected" for r in rows
+        )
+
+        batch["uncertain"] = sum(
+            r["outcome"] == "uncertain" for r in rows
+        )
+
+        batch["ok"] = batch["accepted"] == len(rows)
+
+    verified = bool(reports) and all(
+        r.get("verified")
+        for r in reports
+        if r["outcome"] == "accepted"
+    )
 
     complete = (
         verified
@@ -1673,6 +1873,9 @@ def _execute_native_ladder_batches(
         and rejected == 0
         and uncertain == 0
     )
+
+    if complete:
+        reason = None
 
     reason = reason or (
         "Batch outcome uncertain; check exchange orders before retrying."
@@ -1708,6 +1911,7 @@ def _execute_native_ladder_batches(
         omitted_below_minimum=omitted_below_minimum,
         rejected_child_count=rejected,
         uncertain_child_count=uncertain,
+        rate_limited=rate_limited,
         not_attempted_child_count=order_count - attempted,
         exchange_reason=reason,
         child_order_ids=accepted_ids or None,
@@ -1896,26 +2100,23 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 progress=progress,
             )
 
+        from uuid import uuid4
+
+        reports = []
+        batches = []
+        known_ids = set()
+        rate_limited = False
         accepted = 0
-        child_order_ids: List[int] = []
-        batches: List[Dict[str, Any]] = []
         accepted_volume = Decimal("0")
 
-        try:
-            emit_progress(
-                progress,
-                status="submitting",
-                placed=0,
-                total=order_count,
-                planned=len(children),
-                omitted=max(0, order_count - len(children)),
-                confirmed_volume="0",
-            )
-        except Exception:
-            # Progress is observational only.
-            pass
-
         for child in children:
+            client_id = "ld-" + uuid4().hex
+
+            report = {
+                "client_order_id": client_id,
+                "outcome": "uncertain",
+            }
+
             try:
                 submission = _submit_order(
                     credentials,
@@ -1924,46 +2125,56 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     order_type="limit",
                     requested_volume=child["size"],
                     requested_price=child["price"],
+                    client_order_id=client_id,
                 )
+
+                oid = int(
+                    submission.get("exchange_order_id") or 0
+                )
+
+                if oid > 0 and oid not in known_ids:
+                    known_ids.add(oid)
+                    report.update(
+                        outcome="accepted",
+                        exchange_order_id=oid,
+                    )
+                    accepted += 1
+                    accepted_volume += child["size"]
+
             except Exception as exc:
-                batches.append({"submitted": 1, "accepted": 0, "ok": False, "reason": sanitize_error_message(str(exc))})
-                ladder_result = CanonicalLadderResult(
-                    symbol=str(metadata.get("display_symbol") or symbol),
-                    side=side,
-                    distribution=distribution,
-                    requested_order_count=order_count,
-                    submitted_order_count=accepted,
-                    requested_volume=_decimal_text(total_volume),
-                    submitted_volume=_decimal_text(accepted_volume),
-                    batch_count=len(batches),
-                    verified=False,
-                    partial=accepted > 0,
-                    status="partial" if accepted > 0 else "failed",
-                    accepted_child_count=accepted,
-                    omitted_order_count=max(0, order_count - len(children)),
-                    omitted_below_minimum=omitted_below_minimum,
-                    child_order_ids=child_order_ids or None,
-                    batches=batches,
+                reason = sanitize_error_message(str(exc))
+                report["reason"] = reason
+
+                status_code = getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    getattr(exc, "status_code", None),
                 )
-                return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="ORDER_SUBMISSION_FAILED", message=sanitize_error_message(str(exc)), ladder=ladder_result)
-            accepted += 1
-            accepted_volume += child["size"]
-            if submission.get("exchange_order_id") is not None:
-                child_order_ids.append(int(submission["exchange_order_id"]))
-            batches.append({"submitted": 1, "accepted": 1, "ok": True})
+
+                rate_limited = (
+                    status_code in {401, 403, 418, 429}
+                    or "rate limit" in reason.lower()
+                    or "http 429" in reason.lower()
+                    or "too many requests" in reason.lower()
+                )
+
+            reports.append(report)
+
             try:
                 emit_progress(
                     progress,
                     status="submitting",
                     placed=accepted,
                     total=order_count,
-                    planned=len(children),
-                    omitted=max(0, order_count - len(children)),
-                    confirmed_volume=_decimal_text(accepted_volume),
+                    confirmed_volume=_decimal_text(
+                        accepted_volume
+                    ),
                 )
             except Exception:
-                # Progress is observational only.
                 pass
+
+            if rate_limited:
+                break
 
         try:
             emit_progress(
@@ -1971,53 +2182,109 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 status="verifying",
                 placed=accepted,
                 total=order_count,
-                planned=len(children),
-                omitted=max(0, order_count - len(children)),
-                confirmed_volume=_decimal_text(accepted_volume),
             )
         except Exception:
-            # Progress is observational only.
             pass
 
-        try:
-            orders = _fetch_open_orders(credentials)
+        _reconcile_raydium_ladder_reports(
+            credentials,
+            metadata,
+            side,
+            children[:len(reports)],
+            reports,
+        )
 
-            verified, matched_ids = _verify_raydium_ladder_children(
-                orders,
-                metadata=metadata,
-                side=side,
-                children=children,
-                submitted_ids=child_order_ids,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Raydium ladder verification unavailable: %s",
-                sanitize_error_message(str(exc)),
-            )
-            verified, matched_ids = False, []
+        accepted_ids = []
+        accepted_volume = Decimal("0")
 
-        verified_count = len(matched_ids)
-        ladder_result = CanonicalLadderResult(
+        for child, report in zip(children, reports):
+            ok = report["outcome"] == "accepted"
+
+            if ok:
+                accepted_ids.append(
+                    report["exchange_order_id"]
+                )
+                accepted_volume += child["size"]
+
+            batches.append({
+                "submitted": 1,
+                "accepted": int(ok),
+                "ok": ok,
+                "children": [report],
+            })
+
+        accepted = len(accepted_ids)
+
+        rejected = sum(
+            r["outcome"] == "rejected" for r in reports
+        )
+
+        uncertain = sum(
+            r["outcome"] == "uncertain" for r in reports
+        )
+
+        verified = (
+            accepted == len(children)
+            and all(r.get("verified") for r in reports)
+        )
+
+        result = CanonicalLadderResult(
             symbol=str(metadata.get("display_symbol") or symbol),
             side=side,
             distribution=distribution,
             requested_order_count=order_count,
-            submitted_order_count=len(children),
+            submitted_order_count=accepted,
             requested_volume=_decimal_text(total_volume),
-            submitted_volume=_decimal_text(submitted_volume),
+            submitted_volume=_decimal_text(accepted_volume),
             batch_count=len(batches),
             verified=verified,
-            partial=not verified,
-            status="success" if verified else "partial",
+            partial=not verified and bool(
+                accepted or uncertain
+            ),
+            status=(
+                "success" if verified else
+                "partial" if accepted else
+                "uncertain" if uncertain else
+                "failed"
+            ),
             accepted_child_count=accepted,
-            omitted_order_count=max(0, order_count - len(children)),
+            rejected_child_count=rejected,
+            uncertain_child_count=uncertain,
+            not_attempted_child_count=max(
+                0, len(children) - len(reports)
+            ),
+            omitted_order_count=max(
+                0, order_count - len(children)
+            ),
             omitted_below_minimum=omitted_below_minimum,
-            child_order_ids=child_order_ids or None,
-            batches=batches or None,
+            child_order_ids=accepted_ids or None,
+            batches=batches,
+            rate_limited=rate_limited,
         )
+
         if verified:
-            return make_success(operation="ladder", exchange=name, account=credentials["account"], ladder=ladder_result)
-        return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="VERIFICATION_FAILED", message="Ladder submission could not be verified.", ladder=ladder_result)
+            return make_success(
+                operation="ladder",
+                exchange=name,
+                account=credentials["account"],
+                ladder=result,
+            )
+
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=credentials["account"],
+            code=(
+                "BATCH_OUTCOME_UNCERTAIN"
+                if uncertain
+                else "VERIFICATION_FAILED"
+            ),
+            message=(
+                "Ladder incomplete. Review existing "
+                "orders and fills before retrying."
+            ),
+            ladder=result,
+        )
     except ValueError as exc:
         code = str(exc) or "INVALID_LADDER_REQUEST"
         return make_failure(operation="ladder", exchange=name, account=account, code=code, message=sanitize_error_message(code.replace("_", " ").title()))

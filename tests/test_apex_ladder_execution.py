@@ -282,7 +282,7 @@ def test_apex_nested_batch_response():
     "timeout",
     "unknown_response",
 ])
-def test_apex_partial_batch_stops(monkeypatch, failure_mode):
+def test_apex_partial_batch_continues_unless_rate_limited(monkeypatch, failure_mode):
     meta = {
         "symbol": "ZEC-USDT",
         "tickSize": "0.01",
@@ -322,10 +322,29 @@ def test_apex_partial_batch_stops(monkeypatch, failure_mode):
 
     ladder = result.ladder
 
-    assert len(client.batches) == 7
-    assert ladder.accepted_child_count == 60
+    rate_limited = failure_mode == "rate_limit"
+
+    assert len(client.batches) == (
+        7 if rate_limited else 10
+    )
+
+    assert ladder.accepted_child_count == (
+        60 if rate_limited else 90
+    )
+
     assert ladder.uncertain_child_count == 10
-    assert ladder.not_attempted_child_count == 30
+
+    assert ladder.not_attempted_child_count == (
+        30 if rate_limited else 0
+    )
+
+    ids = [
+        model.clientId
+        for batch in client.batches
+        for model in batch
+    ]
+
+    assert len(ids) == len(set(ids))
     assert ladder.status == "partial"
     assert not ladder.verified
     assert bool(ladder.rate_limited) == (
@@ -334,7 +353,8 @@ def test_apex_partial_batch_stops(monkeypatch, failure_mode):
 
     expected_volume = sum(
         D(model.size)
-        for batch in client.batches[:6]
+        for index, batch in enumerate(client.batches)
+        if index != 6
         for model in batch
     )
 
@@ -489,11 +509,11 @@ def test_apex_native_batch_execution(monkeypatch, reject):
     ladder = result.ladder
 
     if reject:
-        assert len(client.batches) == 7
+        assert len(client.batches) == 10
         assert ladder.accepted_child_count == 60
-        assert ladder.rejected_child_count == 10
+        assert ladder.rejected_child_count == 40
         assert ladder.uncertain_child_count == 0
-        assert ladder.not_attempted_child_count == 30
+        assert ladder.not_attempted_child_count == 0
         assert "Insufficient margin" in ladder.exchange_reason
     else:
         assert len(client.batches) == 10
@@ -532,7 +552,7 @@ def test_apex_open_order_limit_response(empty_id):
     assert not rows[0].get("orderId")
 
 
-def test_apex_account_order_limit_stops(monkeypatch):
+def test_apex_account_order_limit_reports_rejections(monkeypatch):
     meta = {
         "symbol": "ZEC-USDT",
         "tickSize": "0.01",
@@ -586,11 +606,11 @@ def test_apex_account_order_limit_stops(monkeypatch):
 
     ladder = result.ladder
 
-    assert len(client.batches) == 7
+    assert len(client.batches) == 10
     assert ladder.accepted_child_count == 60
-    assert ladder.rejected_child_count == 10
+    assert ladder.rejected_child_count == 40
     assert ladder.uncertain_child_count == 0
-    assert ladder.not_attempted_child_count == 30
+    assert ladder.not_attempted_child_count == 0
     assert ladder.status == "partial"
     assert not ladder.verified
     assert ladder.exchange_reason == message

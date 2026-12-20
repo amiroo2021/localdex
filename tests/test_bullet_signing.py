@@ -317,64 +317,6 @@ def test_ws_unknown_never_resends():
     assert socket.send.call_count == 1
 
 
-def test_batch_stop_does_not_lock_account(monkeypatch):
-    children = [
-        {
-            "price": str(45000 - i),
-            "size": "0.001",
-            "client_order_id": i + 100,
-        }
-        for i in range(3)
-    ]
-
-    connection = Mock()
-
-    connection.__enter__ = Mock(
-        return_value=connection
-    )
-
-    connection.__exit__ = Mock(return_value=False)
-
-    connection.submit.return_value = {
-        "state": "rejected",
-        "reason": "BULLET_HTTP_400",
-    }
-
-    monkeypatch.setattr(
-        b, "_NativeTransport",
-        lambda *args: connection,
-    )
-
-    reports, count = b._run_native_batches(
-        {},
-        "BTC-USD",
-        1,
-        "buy",
-        children,
-        batch_size=2,
-    )
-
-    assert count == 1
-
-    assert [row["status"] for row in reports] == [
-        "rejected",
-        "rejected",
-        "unsubmitted",
-    ]
-
-    # An independent subsequent operation is allowed.
-    previous = connection.submit.call_count
-
-    b._run_native_batches(
-        {},
-        "BTC-USD",
-        1,
-        "buy",
-        children,
-        batch_size=2,
-    )
-
-    assert connection.submit.call_count == previous + 1
 
 
 def test_ws_batch_success(monkeypatch):
@@ -1012,3 +954,224 @@ def test_bullet_stale_ioc_history_does_not_reject_fill():
     assert result["executed"] == "0.01"
 
     connection.submit.assert_called_once()
+
+
+
+# =====================================================
+# Full submission precedes final reconciliation.
+# =====================================================
+
+import pytest as _completion_pytest
+from unittest.mock import patch as _completion_patch
+
+
+@_completion_pytest.mark.parametrize(
+    "first_outcome",
+    ["filled", "unknown", "rejected"],
+)
+def test_bullet_all_batches_before_reconciliation(first_outcome):
+    from plugins.trade.agents import x_bullet_agent as agent
+
+    credentials = {
+        "account": "test",
+        "address": "test-main-address",
+    }
+
+    events = []
+    sent = []
+
+    children = [
+        {
+            "price": "45",
+            "size": "0.01",
+            "client_order_id": cid,
+        }
+        for cid in (101, 102)
+    ]
+
+    class FakeTransport:
+
+        def __init__(self, credentials, transport):
+            self.http = object()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def submit(self, call, method):
+            assert method == "ORDER.PLACE"
+
+            events.append("submit")
+            sent.extend(call)
+
+            if call == (101,) and first_outcome == "rejected":
+                return {
+                    "state": "rejected",
+                    "reason": "BULLET_HTTP_400",
+                }
+
+            return {
+                "state": "acknowledged",
+                "tx_id": "tx-" + str(call[0]),
+            }
+
+    def build_call(market_id, children, side):
+        return tuple(
+            child["client_order_id"]
+            for child in children
+        )
+
+    def open_orders(*args):
+        events.append("open_orders")
+
+        # First child is absent from the open-orders book.
+        # The second child remains resting.
+        return [{
+            "symbol": "SOL-USD",
+            "side": "BID",
+            "orderType": "LIMIT",
+            "isTrigger": False,
+            "reduceOnly": False,
+            "status": "NEW",
+            "clientOrderId": "102",
+            "orderId": 1002,
+            "price": "45",
+            "origQty": "0.01",
+        }]
+
+    def read(session, path, params=None):
+        events.append("history")
+
+        if (
+            path.endswith("userTrades")
+            and first_outcome == "filled"
+        ):
+            return {
+                "data": [{
+                    "address": credentials["address"],
+                    "symbol": "SOL-USD",
+                    "isDegen": False,
+                    "side": "BUY",
+                    "clientOrderId": 101,
+                    "orderId": 1001,
+                    "id": 501,
+                    "txHash": "tx-101",
+                    "qty": "0.01",
+                    "price": "44.9",
+                }]
+            }
+
+        return {"data": []}
+
+    with (
+        _completion_patch.object(
+            agent, "_NativeTransport", FakeTransport
+        ),
+        _completion_patch.object(
+            agent, "_place_call", side_effect=build_call
+        ),
+        _completion_patch.object(
+            agent, "_open_orders", side_effect=open_orders
+        ),
+        _completion_patch.object(
+            agent, "_get_json", side_effect=read
+        ),
+        _completion_patch.object(
+            agent.time, "sleep"
+        ),
+    ):
+        reports, count = agent._run_native_batches(
+            credentials,
+            "SOL-USD",
+            0,
+            "buy",
+            children,
+            batch_size=1,
+        )
+
+    # Both native submissions must occur before
+    # the first reconciliation read.
+    assert events[:2] == ["submit", "submit"]
+
+    assert sent == [101, 102]
+    assert count == 2
+
+    assert len(reports) == 2
+    assert reports[1]["status"] == "accepted"
+
+    if first_outcome == "filled":
+        assert reports[0]["status"] == "accepted"
+        assert reports[0]["fill_status"] == "filled"
+        assert reports[0]["order_id"] == 1001
+    else:
+        assert reports[0]["status"] == first_outcome
+
+    assert not any(
+        row["status"] == "unsubmitted"
+        for row in reports
+    )
+
+
+def test_bullet_explicit_rate_limit_preserved():
+    from plugins.trade.agents import x_bullet_agent as agent
+
+    credentials = {"account": "test"}
+
+    sent = []
+
+    class FakeTransport:
+
+        def __init__(self, credentials, transport):
+            self.http = object()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def submit(self, call, method):
+            sent.append(call)
+
+            return {
+                "state": "unknown",
+                "reason": "BULLET_HTTP_429",
+            }
+
+    children = [
+        {
+            "price": "45",
+            "size": "0.01",
+            "client_order_id": cid,
+        }
+        for cid in (101, 102)
+    ]
+
+    with (
+        _completion_patch.object(
+            agent, "_NativeTransport", FakeTransport
+        ),
+        _completion_patch.object(
+            agent, "_open_orders"
+        ) as query,
+        _completion_patch.object(
+            agent.time, "sleep"
+        ),
+    ):
+        reports, count = agent._run_native_batches(
+            credentials,
+            "SOL-USD",
+            0,
+            "buy",
+            children,
+            batch_size=1,
+        )
+
+    assert count == 1
+    assert len(sent) == 1
+    assert reports[0]["status"] == "unknown"
+    assert reports[1]["status"] == "unsubmitted"
+
+    query.assert_not_called()

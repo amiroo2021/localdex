@@ -96,7 +96,7 @@ def test_native_batch_success(setup_batch, side):
 
     batch = payload["place_orders"]
 
-    assert batch["stop_on_failure"] is True
+    assert batch["stop_on_failure"] is False
     assert len(batch["orders"]) == 2
 
     orders = batch["orders"]
@@ -204,7 +204,7 @@ def test_signing_failure_never_submitted(setup_batch):
     "scenario,accepted,unknown,unsubmitted,expected_batches,verified",
     [
         ("success", 6, 0, 0, 3, True),
-        ("timeout", 2, 2, 2, 2, False),
+        ('timeout', 4, 2, 0, 3, False),
         ("missing_open_order", 6, 0, 0, 3, False),
         ("verification_error", 6, 0, 0, 3, False),
     ],

@@ -343,10 +343,10 @@ def test_impossible_ladder_never_submitted(distribution):
 @pytest.mark.parametrize(
     "scenario,accepted,rejected,uncertain,not_attempted,calls",
     [
-        ("rejection", 9, 1, 0, 40, 1),
-        ("missing", 9, 0, 1, 40, 1),
-        ("second_batch", 19, 1, 0, 30, 2),
-        ("timeout", 0, 0, 10, 40, 1),
+        ('rejection', 45, 5, 0, 0, 5),
+        ('missing', 45, 0, 5, 0, 5),
+        ('second_batch', 46, 4, 0, 0, 5),
+        ('timeout', 0, 0, 50, 0, 5),
     ],
 )
 def test_partial_ladder_accounting(

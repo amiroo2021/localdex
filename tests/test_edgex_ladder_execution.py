@@ -325,6 +325,9 @@ def test_ambiguous_submission_not_retried(offline, error):
     client.create_limit_order.side_effect = [
         {"id": "1"},
         error,
+    ] + [
+        {"id": str(i)}
+        for i in range(3, 51)
     ]
 
     result = edge._ladder(_confirmed_edgex_request(request(50)))
@@ -332,10 +335,12 @@ def test_ambiguous_submission_not_retried(offline, error):
     assert result.ladder.status == "uncertain"
     assert result.ladder.verified is False
 
-    assert_counts(result, 1, 1, 0, 48)
+    assert_counts(result, 49, 1, 0, 0)
 
-    assert client.create_limit_order.await_count == 2
-    assert result.ladder.child_order_ids == ["1"]
+    assert client.create_limit_order.await_count == 50
+    assert result.ladder.child_order_ids == (
+        ["1"] + [str(i) for i in range(3, 51)]
+    )
     assert verify.call_count == 0
 
 
@@ -352,16 +357,21 @@ def test_missing_or_duplicate_order_id(offline, response):
     client.create_limit_order.side_effect = [
         {"id": "1"},
         response,
+    ] + [
+        {"id": str(i)}
+        for i in range(3, 51)
     ]
 
     result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "uncertain"
 
-    assert_counts(result, 1, 1, 0, 48)
+    assert_counts(result, 49, 1, 0, 0)
 
-    assert result.ladder.child_order_ids == ["1"]
-    assert client.create_limit_order.await_count == 2
+    assert result.ladder.child_order_ids == (
+        ["1"] + [str(i) for i in range(3, 51)]
+    )
+    assert client.create_limit_order.await_count == 50
 
 
 def test_first_child_uncertain(offline):
@@ -374,9 +384,9 @@ def test_first_child_uncertain(offline):
     result = edge._ladder(_confirmed_edgex_request(request(50)))
 
     assert result.ladder.status == "uncertain"
-    assert_counts(result, 0, 1, 0, 49)
+    assert_counts(result, 0, 50, 0, 0)
 
-    assert client.create_limit_order.await_count == 1
+    assert client.create_limit_order.await_count == 50
 
 
 def test_client_close_failure_preserves_result(offline):

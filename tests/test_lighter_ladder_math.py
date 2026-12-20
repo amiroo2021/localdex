@@ -301,3 +301,44 @@ def test_large_ladder(distribution):
         ],
         distribution,
     )
+
+
+
+def test_ladder_continuation_requires_nonce_rollback():
+    from plugins.trade.agents import x_lighter_agent as agent
+
+    for outcome in (
+        agent._LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN,
+        agent._LADDER_BATCH_OUTCOME_INVALID_ORDER,
+        agent._LADDER_BATCH_OUTCOME_PRICE_TOO_FAR,
+        agent._LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+    ):
+        result = {
+            "outcome": outcome,
+            "nonce_rollback_complete": True,
+            "accepted_count": 0,
+            "rejected_count": 10,
+            "unknown_count": 0,
+        }
+
+        assert agent._lighter_can_continue_rejected_batch(
+            result, 10
+        )
+
+        for changes in (
+            {"nonce_rollback_complete": False},
+            {"unknown_count": 1},
+            {"accepted_count": 1},
+            {"rejected_count": 9},
+            {
+                "outcome":
+                    agent._LADDER_BATCH_OUTCOME_RATE_LIMITED
+            },
+            {
+                "outcome":
+                    agent._LADDER_BATCH_OUTCOME_AMBIGUOUS
+            },
+        ):
+            assert not agent._lighter_can_continue_rejected_batch(
+                dict(result, **changes), 10
+            )

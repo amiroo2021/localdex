@@ -434,6 +434,15 @@ def offline_agent(monkeypatch):
 
     monkeypatch.setattr(
         R,
+        "_private_get",
+        lambda *args, **kwargs: {
+            "success": True,
+            "data": None,
+        },
+    )
+
+    monkeypatch.setattr(
+        R,
         "_lookup_credentials",
         lambda account: {"account": account},
     )
@@ -611,7 +620,10 @@ def test_missing_submission_id_not_verified(offline_agent):
 
     assert result.error is not None
     assert not result.ladder.verified
-    assert result.ladder.accepted_child_count == 3
+    assert result.ladder.accepted_child_count == 0
+    assert result.ladder.uncertain_child_count == 3
+    assert result.ladder.not_attempted_child_count == 0
+    assert submit.call_count == 3
 
 
 def test_verification_exception_preserves_ids(offline_agent):
@@ -632,13 +644,13 @@ def test_verification_exception_preserves_ids(offline_agent):
     assert len(result.ladder.child_order_ids) == 3
 
 
-def test_stops_after_first_submission_failure(offline_agent):
+def test_serial_continues_after_submission_failure(offline_agent):
     row, orders, submit, fetch, verify = offline_agent
 
     original = submit.side_effect
 
     def fail_second(*args, **kwargs):
-        if orders:
+        if submit.call_count == 2:
             raise RuntimeError("Offline submission rejection")
 
         return original(*args, **kwargs)
@@ -652,11 +664,13 @@ def test_stops_after_first_submission_failure(offline_agent):
     assert result.error is not None
     assert result.ladder.partial
     assert not result.ladder.verified
-    assert result.ladder.submitted_order_count == 1
-    assert D(result.ladder.submitted_volume) == D("1")
-    assert submit.call_count == 2
+    assert result.ladder.submitted_order_count == 2
+    assert D(result.ladder.submitted_volume) == D("2")
+    assert submit.call_count == 3
+    assert result.ladder.uncertain_child_count == 1
+    assert result.ladder.not_attempted_child_count == 0
 
-    fetch.assert_not_called()
+    fetch.assert_called_once()
 
 
 @pytest.mark.parametrize("overrides", [
@@ -827,10 +841,18 @@ def test_native_batch_timeout_never_replayed(native_batch_agent):
     ))
 
     assert result.error.code == "BATCH_OUTCOME_UNCERTAIN"
-    assert result.ladder.uncertain_child_count == 10
-    assert result.ladder.not_attempted_child_count == 10
+    assert result.ladder.uncertain_child_count == 20
+    assert result.ladder.not_attempted_child_count == 0
     assert result.ladder.accepted_child_count == 0
-    assert post.call_count == 1
+    assert post.call_count == 2
+
+    ids = [
+        row["client_order_id"]
+        for call in post.call_args_list
+        for row in call.args[2]["orders"]
+    ]
+
+    assert len(ids) == len(set(ids)) == 20
     submit.assert_not_called()
 
 
@@ -854,11 +876,11 @@ def test_native_batch_partial_rejection(native_batch_agent):
     ))
 
     assert result.error is not None
-    assert result.ladder.accepted_child_count == 9
-    assert result.ladder.rejected_child_count == 1
-    assert result.ladder.not_attempted_child_count == 10
+    assert result.ladder.accepted_child_count == 18
+    assert result.ladder.rejected_child_count == 2
+    assert result.ladder.not_attempted_child_count == 0
     assert result.ladder.partial
-    assert post.call_count == 1
+    assert post.call_count == 2
 
 
 def test_native_batch_missing_acknowledgement(native_batch_agent):
@@ -878,9 +900,10 @@ def test_native_batch_missing_acknowledgement(native_batch_agent):
     ))
 
     assert result.error.code == "BATCH_OUTCOME_UNCERTAIN"
-    assert result.ladder.accepted_child_count == 9
-    assert result.ladder.uncertain_child_count == 1
-    assert post.call_count == 1
+    assert result.ladder.accepted_child_count == 18
+    assert result.ladder.uncertain_child_count == 2
+    assert post.call_count == 2
+    assert result.ladder.not_attempted_child_count == 0
 
 
 def test_native_batch_duplicate_exchange_ids(native_batch_agent):
@@ -901,9 +924,10 @@ def test_native_batch_duplicate_exchange_ids(native_batch_agent):
     ))
 
     assert result.error is not None
-    assert result.ladder.accepted_child_count == 8
-    assert result.ladder.uncertain_child_count == 2
-    assert post.call_count == 1
+    assert result.ladder.accepted_child_count == 16
+    assert result.ladder.uncertain_child_count == 4
+    assert post.call_count == 2
+    assert result.ladder.not_attempted_child_count == 0
 
 
 def test_unconfirmed_ladder_never_submits(offline_agent):
@@ -912,4 +936,86 @@ def test_unconfirmed_ladder_never_submits(offline_agent):
     result = R._execute_ladder(request())
 
     assert result.error is not None
+    submit.assert_not_called()
+
+
+
+def test_native_ladder_recovers_immediate_fill(
+    native_batch_agent, monkeypatch
+):
+    post, submit, orders = native_batch_agent
+    original = post.side_effect
+
+    filled = {}
+
+    def placement(credentials, path, payload):
+        response = original(credentials, path, payload)
+
+        if not filled:
+            item = payload["orders"][0]
+            cid = item["client_order_id"]
+
+            ack = next(
+                r for r in response["data"]["rows"]
+                if r["client_order_id"] == cid
+            )
+
+            filled.update({
+                "order_id": ack["order_id"],
+                "client_order_id": cid,
+                "symbol": item["symbol"],
+                "side": item["side"],
+                "type": "LIMIT",
+                "price": item["order_price"],
+                "quantity": item["order_quantity"],
+                "status": "FILLED",
+                "reduce_only": False,
+            })
+
+        return response
+
+    def open_snapshot(credentials):
+        assert post.call_count == 2
+
+        return [
+            row for row in orders
+            if row["order_id"] != filled["order_id"]
+        ]
+
+    def exact_lookup(credentials, path, *args, **kwargs):
+        assert post.call_count == 2
+
+        assert path == (
+            "/v1/client/order/"
+            + filled["client_order_id"]
+        )
+
+        return {
+            "success": True,
+            "data": dict(filled),
+        }
+
+    post.side_effect = placement
+
+    monkeypatch.setattr(
+        R, "_fetch_open_orders", open_snapshot
+    )
+
+    monkeypatch.setattr(
+        R, "_private_get", exact_lookup
+    )
+
+    result = R._execute_ladder(
+        confirmed_test_request(
+            order_count=20,
+            submission_mode="batch",
+        )
+    )
+
+    assert result.success
+    assert result.ladder.verified
+    assert result.ladder.accepted_child_count == 20
+    assert result.ladder.uncertain_child_count == 0
+    assert result.ladder.not_attempted_child_count == 0
+    assert post.call_count == 2
     submit.assert_not_called()

@@ -1635,6 +1635,11 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             omitted_below_minimum=omitted_below_minimum or None,
             child_order_ids=child_order_ids or None,
             batches=batches or None,
+            rejected_child_count=rejected_total,
+            uncertain_child_count=uncertain_total,
+            not_attempted_child_count=max(
+                0, len(final_requests) - attempted_total
+            ),
         )
 
     final_requests = order_requests
@@ -1656,72 +1661,137 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     accepted_total = 0
     accepted_requests = []
     batch_count = 0
+    attempted_total = 0
+    rejected_total = 0
+    uncertain_total = 0
+    first_error_code = None
+    first_error_reason = None
+
     for batch_index, start in enumerate(range(0, len(final_requests), CANCEL_BATCH_SIZE), start=1):
         chunk = [_client_ladder_request(request) for request in final_requests[start : start + CANCEL_BATCH_SIZE]]
+        attempted_total += len(chunk)
+        batch_count = batch_index
+        rate_restricted = False
+
         try:
             response = exchange_client.bulk_orders(chunk)
-        except Exception as exc:  # noqa: BLE001
-            sanitized_exc = _sanitize_ladder_text(f"{type(exc).__name__}: {exc}") or "Unknown error"
-            logger.info("SUBMIT_EXCEPTION=%s", sanitized_exc)
-            confirmed = accepted_total
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=account,
-                code="EXCHANGE_SUBMISSION_ERROR",
-                message="Hyperliquid ladder submission raised an exception.",
-                exchange_reason=sanitized_exc,
-                ladder=_ladder_result(
-                    status="failed",
-                    verified=False,
-                    partial=bool(confirmed),
-                    submitted_count=confirmed,
-                    batch_count=batch_index - 1,
-                    accepted_child_count=confirmed,
-                    child_order_ids=child_order_ids,
-                    batches=batch_summaries,
-                ),
+
+            (
+                ok, accepted_count, rejected_count,
+                oids, records, error_code,
+                exchange_reason, branch,
+            ) = _order_response_details(
+                response, len(chunk)
             )
 
-        ok, accepted_count, rejected_count, oids, records, error_code, exchange_reason, branch = _order_response_details(response, len(chunk))
+        except Exception as exc:
+            ok = False
+            accepted_count = 0
+            rejected_count = 0
+            oids = []
+            records = []
+            error_code = "EXCHANGE_SUBMISSION_ERROR"
+
+            exchange_reason = _sanitize_ladder_text(
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            branch = "submission_exception"
+
+            status_code = getattr(
+                exc, "status_code", None
+            )
+
+            if status_code is None:
+                status_code = getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    None,
+                )
+
+            rate_restricted = status_code in {
+                401, 403, 418, 429
+            }
+
+        if (
+            len(set(oids)) != len(oids)
+            or set(oids).intersection(child_order_ids)
+        ):
+            ok = False
+            accepted_count = 0
+            rejected_count = 0
+            oids = []
+            records = []
+            error_code = "AMBIGUOUS_LADDER_RESPONSE"
+            exchange_reason = (
+                "Duplicate exchange order identifier"
+            )
+
+        if error_code == "AMBIGUOUS_LADDER_RESPONSE":
+            if branch not in {
+                "child_error",
+                "partial_child_error",
+                "top_level_error",
+            }:
+                rejected_count = 0
+
+        rejected_count = min(
+            max(0, rejected_count),
+            max(0, len(chunk) - accepted_count),
+        )
+
+        uncertain_count = max(
+            0,
+            len(chunk) - accepted_count - rejected_count,
+        )
+
         for record in records:
             index = record.get("child_index")
+
             if type(index) is int and 0 <= index < len(chunk):
                 accepted_requests.append(
                     final_requests[start + index]
                 )
 
+        accepted_total += accepted_count
+        rejected_total += rejected_count
+        uncertain_total += uncertain_count
+
+        child_order_ids.extend(oids)
+        submission_records.extend(records)
+
+        batch_summaries.append({
+            "batch_index": batch_index,
+            "submitted_order_count": len(chunk),
+            "accepted_child_count": accepted_count,
+            "rejected_child_count": rejected_count,
+            "uncertain_child_count": uncertain_count,
+            "child_order_ids": list(oids),
+            "ok": ok,
+            "reason": exchange_reason,
+        })
+
         if not ok:
-            confirmed = accepted_total + accepted_count
-            if error_code == "AMBIGUOUS_LADDER_RESPONSE" and not exchange_reason:
-                failure_message = "Ladder submission failed."
-            elif accepted_count == 0:
-                failure_message = "Hyperliquid rejected the ladder."
-            elif branch in {"child_error", "partial_child_error"}:
-                failure_message = "Hyperliquid rejected one or more ladder children."
-            else:
-                failure_message = "Hyperliquid rejected the ladder."
-            return make_failure(
-                operation="ladder",
-                exchange=name,
-                account=account,
-                code=error_code or "AMBIGUOUS_LADDER_RESPONSE",
-                message=failure_message,
-                exchange_reason=exchange_reason,
-                ladder=_ladder_result(
-                    status="failed",
-                    verified=False,
-                    partial=bool(confirmed),
-                    submitted_count=confirmed,
-                    batch_count=batch_index,
-                    accepted_child_count=confirmed,
-                    omitted_order_count=rejected_count,
-                    child_order_ids=child_order_ids + oids,
-                    batches=batch_summaries,
-                ),
+            first_error_code = (
+                first_error_code or error_code
+                or "AMBIGUOUS_LADDER_RESPONSE"
+            )
+            first_error_reason = (
+                first_error_reason or exchange_reason
             )
 
-        accepted_total += accepted_count
+        restriction_text = str(
+            exchange_reason or ""
+        ).lower()
+
+        rate_restricted = rate_restricted or any(
+            marker in restriction_text
+            for marker in (
+                "rate limit",
+                "too many requests",
+            )
+        )
+
         try:
             emit_progress(
                 request.get("on_progress"),
@@ -1730,19 +1800,48 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 total=order_count,
             )
         except Exception:
-            # Progress is observational only.
             pass
-        child_order_ids.extend(oids)
-        submission_records.extend(records)
-        batch_summaries.append(
-            {
-                "batch_index": batch_index,
-                "submitted_order_count": len(chunk),
-                "accepted_child_count": accepted_count,
-                "child_order_ids": list(oids),
-            }
+
+        # Do not replay ambiguous batches. Continue with
+        # the remaining distinct children unless the venue
+        # explicitly restricts further requests.
+        if rate_restricted:
+            break
+
+    if (
+        accepted_total != len(final_requests)
+        or rejected_total
+        or uncertain_total
+        or first_error_code
+    ):
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=account,
+            code=(
+                first_error_code
+                or "AMBIGUOUS_LADDER_RESPONSE"
+            ),
+            message=(
+                "Ladder submission incomplete. "
+                "Review all child outcomes before retrying."
+            ),
+            exchange_reason=first_error_reason,
+            ladder=_ladder_result(
+                status=(
+                    "partial" if accepted_total
+                    else "uncertain" if uncertain_total
+                    else "failed"
+                ),
+                verified=False,
+                partial=bool(accepted_total),
+                submitted_count=accepted_total,
+                batch_count=batch_count,
+                accepted_child_count=accepted_total,
+                child_order_ids=child_order_ids,
+                batches=batch_summaries,
+            ),
         )
-        batch_count = batch_index
 
     verified, verified_count, verified_oids = _verify_ladder_submission(wallet, candidate, requested_side, final_requests, submission_records)
     if not verified:

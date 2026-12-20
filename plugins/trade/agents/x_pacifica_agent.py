@@ -2511,24 +2511,6 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 halt_reason = "Not attempted: batch signing failed"
             elif rate_limited:
                 halt_reason = "Not attempted: halted after HTTP 429 rate limit"
-            elif any(row.get("outcome") == "rejected" for row in rows):
-                halt = True
-                halt_reason = "Not attempted: prior batch contained a rejected child"
-            elif start + batch_size < kept_count:
-                recon_ids = [row["client_order_id"] for row in rows
-                             if row.get("outcome") in {"accepted", "uncertain"}]
-                confirmed_now, missing_now = _ladder_verify_children(creds, recon_ids)
-                incomplete = (
-                    any(row.get("outcome") == "uncertain" for row in rows)
-                    or any(
-                        row.get("outcome") == "accepted"
-                        and row.get("client_order_id") not in confirmed_now
-                        for row in rows
-                    )
-                )
-                if incomplete:
-                    halt = True
-                    halt_reason = "Not attempted: prior batch reconciliation incomplete"
             if halt:
                 for index in range(start + len(chunk), kept_count):
                     child = children[index]

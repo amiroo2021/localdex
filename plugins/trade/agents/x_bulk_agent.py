@@ -1055,6 +1055,7 @@ def _non_retry_safe_ladder_failure(
     accepted_order_ids: list[Any],
     batch_plan: list[Dict[str, Any]],
     batches: list[Dict[str, Any]],
+    ladder=None,
 ) -> CanonicalResponse:
     response = make_failure(
         "ladder",
@@ -1063,6 +1064,7 @@ def _non_retry_safe_ladder_failure(
         "ORDER_STATUS_UNKNOWN",
         f"{POST_WRITE_STATUS_UNKNOWN_MESSAGE} Detail: {sanitize_error_message(reason)}",
         exchange_reason=sanitize_error_message(reason),
+        ladder=ladder,
     )
     object.__setattr__(response, "data", {
         "accepted_child_count": accepted_count,
@@ -2015,7 +2017,7 @@ def _payload_ok(payload: Any) -> bool:
 
 
 
-def _bulk_ladder_acknowledgements(payload, count):
+def _bulk_ladder_acknowledgements(payload, count, *, filled_ids=None):
     """Classify explicit child responses without assuming batch success."""
     candidates = []
 
@@ -2089,6 +2091,9 @@ def _bulk_ladder_acknowledgements(payload, count):
         accepted.append(index)
         order_ids.append(order_id)
 
+        if filled_ids is not None and positive[0] == "filled":
+            filled_ids.add(str(order_id))
+
     return accepted, rejected, uncertain, order_ids
 
 
@@ -2160,8 +2165,10 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
     accepted_actions = 0
     accepted_volume = Decimal("0")
     accepted_order_ids: list[Any] = []
+    filled_order_ids = set()
     first_error: Optional[str] = None
     rate_limited = False
+    has_uncertain = False
     last_payload: Any = None
 
     for batch_index, (batch_actions, batch_children) in enumerate(zip(action_batches, child_batches)):
@@ -2220,9 +2227,37 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             except Exception:
                 pass
 
+            filled_in_batch = set()
+
             accepted, rejected, uncertain, order_ids = (
                 _bulk_ladder_acknowledgements(
-                    payload, len(batch_actions)
+                    payload, len(batch_actions),
+                    filled_ids=filled_in_batch,
+                )
+            )
+
+            # Never count the same exchange order ID
+            # as acceptance of two distinct children.
+            seen = set(map(str, accepted_order_ids))
+            distinct_accepted = []
+            distinct_ids = []
+
+            for index, oid in zip(accepted, order_ids):
+
+                if str(oid) in seen:
+                    uncertain.append(index)
+                    continue
+
+                seen.add(str(oid))
+                distinct_accepted.append(index)
+                distinct_ids.append(oid)
+
+            accepted = distinct_accepted
+            order_ids = distinct_ids
+
+            filled_order_ids.update(
+                filled_in_batch.intersection(
+                    set(map(str, order_ids))
                 )
             )
 
@@ -2253,22 +2288,8 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             )
 
             if uncertain:
+                has_uncertain = True
                 batch_meta["status_unknown"] = True
-                batches.append(batch_meta)
-
-                return _non_retry_safe_ladder_failure(
-                    account,
-                    reason=(
-                        "Bulk returned incomplete or ambiguous "
-                        "child acknowledgements. Check existing "
-                        "orders before submitting another ladder."
-                    ),
-                    accepted_count=accepted_actions,
-                    requested_count=requested,
-                    accepted_order_ids=accepted_order_ids,
-                    batch_plan=batch_plan,
-                    batches=batches,
-                )
 
             if rejected:
                 batch_meta["error"] = (
@@ -2297,25 +2318,18 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
                     len(children),
                 )
                 break
-            if _is_ambiguous_submission_error(exc):
-                batch_meta["status_unknown"] = True
-                batches.append(batch_meta)
-                return _non_retry_safe_ladder_failure(
-                    account,
-                    reason=err,
-                    accepted_count=accepted_actions,
-                    requested_count=requested,
-                    accepted_order_ids=accepted_order_ids,
-                    batch_plan=batch_plan,
-                    batches=batches,
-                )
+            # No trustworthy child acknowledgement.
+            # Do not replay this transaction, but continue
+            # with the next independent native batch.
+            has_uncertain = True
+            batch_meta["status_unknown"] = True
+            batch_meta["uncertain"] = len(batch_actions)
+
             if first_error is None:
                 first_error = batch_meta["error"]
-            batches.append(batch_meta)
-            break
+
         batches.append(batch_meta)
-        if not batch_meta["ok"]:
-            break
+
         if batch_index + 1 < len(action_batches):
             time.sleep(LADDER_BATCH_PAUSE_SECONDS)
 
@@ -2383,7 +2397,9 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             verified = (
                 accepted_actions == requested
                 and len(expected_ids) == requested
-                and expected_ids.issubset(live_ids)
+                and expected_ids.issubset(
+                    live_ids | filled_order_ids
+                )
             )
         except Exception as exc:  # noqa: BLE001
             verification_error = sanitize_error_message(str(exc))
@@ -2391,7 +2407,9 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             verified = False
 
     partial = accepted_actions > 0 and (accepted_actions < len(children) or not verified)
-    if verified and accepted_actions >= len(children):
+    if has_uncertain:
+        status = "unknown"
+    elif verified and accepted_actions >= len(children):
         status = "success"
     elif accepted_actions > 0 and verification_error:
         status = "submitted"
@@ -2414,6 +2432,21 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             partial=partial or (not verified and accepted_actions > 0),
             status=status,
             accepted_child_count=accepted_actions,
+            rejected_child_count=sum(
+                int(batch.get("rejected") or 0)
+                for batch in batches
+            ),
+            uncertain_child_count=sum(
+                int(batch.get("uncertain") or 0)
+                for batch in batches
+            ),
+            not_attempted_child_count=max(
+                0,
+                requested - sum(
+                    int(batch.get("requested") or 0)
+                    for batch in batches
+                ),
+            ),
             omitted_order_count=max(0, len(children) - accepted_actions),
             child_order_ids=list(accepted_order_ids) or None,
             rate_limited=True if rate_limited else (_is_rate_limit_error(RuntimeError(verification_error)) if verification_error else None),
@@ -2432,6 +2465,22 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
                 batches=batches,
             )
         raise
+    if has_uncertain:
+        return _non_retry_safe_ladder_failure(
+            account,
+            reason=(
+                first_error
+                or "Bulk returned uncertain child acknowledgements. "
+                   "Check exchange orders before retrying."
+            ),
+            accepted_count=accepted_actions,
+            requested_count=requested,
+            accepted_order_ids=accepted_order_ids,
+            batch_plan=batch_plan,
+            batches=batches,
+            ladder=result,
+        )
+
     data: Dict[str, Any] = {
         "requested": requested,
         "succeeded": accepted_actions,
