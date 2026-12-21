@@ -1,11 +1,4 @@
-"""MetaTrader 5 agent for /trade via the huy-bui-tech socket bridge.
-
-On-demand TCP server on shared port 5555: lock → listen → accept every EA
-→ GET_ACCOUNT each → bind the unique login match → one command → close.
-No systemd unit, no background poll loop.
-
-Windows EA installs are not modified here. Routing requires GET_ACCOUNT.login.
-"""
+"""LocalDex on-demand TCP listener for MT5SocketClient v3."""
 
 from __future__ import annotations
 
@@ -13,7 +6,11 @@ from paths import env_file
 
 import asyncio
 import logging
-import os
+import json
+import socket
+import uuid
+from enum import Enum
+from types import SimpleNamespace
 import re
 import threading
 import time
@@ -44,13 +41,11 @@ logger = logging.getLogger(__name__)
 
 _ALIAS_RE = re.compile(r"^[A-Z0-9]+$")
 _ACCOUNT_KEY_RE = re.compile(r"^MT5_([A-Za-z0-9]+)_ACCOUNT$", re.IGNORECASE)
-_SESSION_LOCK = threading.Lock()
-# Test seam: override to inject a stub shared session.
-_SESSION_FACTORY: Optional[Callable[[Dict[str, Any]], Any]] = None
-_DEFAULT_HOST = "0.0.0.0"
-_DEFAULT_WAIT_SECONDS = 12.0
-_SHARED_PORT = 5555
-_IDENTITY_SETTLE_SECONDS = 0.5
+_LISTENER_LOCK = threading.Lock()
+_BIND_HOST = "0.0.0.0"
+_DEFAULT_PORT = 5555
+_CONNECT_TIMEOUT = 30.0
+_HELLO_TIMEOUT = 2.0
 
 _TF_MAP = {
     "m1": "M1",
@@ -132,18 +127,6 @@ def _env_get(env: Dict[str, str], want: str) -> str:
     return ""
 
 
-def _shared_listen_port(env: Dict[str, str]) -> int:
-    raw = _env_get(env, "MT5_BIND_PORT") or _env_get(env, "MT5_PORT")
-    if raw:
-        try:
-            port = int(raw)
-            if 1 <= port <= 65535:
-                return port
-        except ValueError:
-            pass
-    return _SHARED_PORT
-
-
 def _discover_accounts() -> List[str]:
     env = _combined_mt5_env()
     aliases: List[str] = []
@@ -172,13 +155,8 @@ def _lookup_account(alias: str) -> Optional[Dict[str, Any]]:
     account_no = _env_get(env, f"MT5_{alias_u}_ACCOUNT")
     if not account_no:
         return None
-    port = _shared_listen_port(env)
-    host = _env_get(env, "MT5_BIND_HOST") or _DEFAULT_HOST
-    wait_raw = _env_get(env, "MT5_WAIT_SECONDS")
-    try:
-        wait_s = float(wait_raw) if wait_raw else _DEFAULT_WAIT_SECONDS
-    except ValueError:
-        wait_s = _DEFAULT_WAIT_SECONDS
+    if not account_no.isdigit() or int(account_no) <= 0:
+        raise _OrderError("Invalid MT5 account number", "INVALID_CONFIG")
     symbols: Dict[str, str] = {}
     prefix = f"MT5_{alias_u}_SYMBOL_"
     for key, value in env.items():
@@ -188,12 +166,7 @@ def _lookup_account(alias: str) -> Optional[Dict[str, Any]]:
                 symbols[user_sym] = value.strip()
     return {
         "alias": alias_u.lower(),
-        "account_no": account_no.strip(),
-        "password": _env_get(env, f"MT5_{alias_u}_PASSWORD"),
-        "server": _env_get(env, f"MT5_{alias_u}_SERVER"),
-        "host": host,
-        "port": port,
-        "wait_seconds": wait_s,
+        "account_no": str(int(account_no)),
         "symbols": symbols,
     }
 
@@ -255,74 +228,68 @@ def _resolve_symbol(creds: Dict[str, Any], requested: str) -> str:
     return mapped.get(raw.upper()) or mapped.get(raw) or raw
 
 
-def _normalize_broker_symbol(value: str) -> str:
-    return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+_MT5_SUFFIX = r"(?:[._#-][A-Z0-9_-]+|M|PRO|RAW|ECN|#)"
 
 
-def _quote_like_suffix(rest: str) -> bool:
-    rest_u = (rest or "").upper()
-    if not rest_u:
-        return False
-    if rest_u in {"USD", "USDT", "USDC", "EUR", "GBP", "JPY", "C"}:
-        return True
-    return rest_u.startswith("USD") or rest_u.endswith("USD") or rest_u.endswith("USDT")
-
-
-def _match_broker_symbols(
-    requested: str,
-    available: List[str],
-    mapped: str = "",
-) -> Tuple[Optional[str], List[str]]:
-    """Match a user symbol to Market Watch names. Never invent a broker symbol."""
-    items = [str(s).strip() for s in available if str(s).strip()]
+def _match_broker_symbols(requested, available, mapped=""):
+    items = list(dict.fromkeys(str(s).strip() for s in available if str(s).strip()))
     req = str(requested or "").strip()
-    if not req or not items:
+    if not req:
         return None, []
 
-    def _exact(target: str) -> Optional[str]:
-        want_u = str(target or "").strip().upper()
-        want_n = _normalize_broker_symbol(target)
-        if not want_u:
-            return None
-        for item in items:
-            if item.upper() == want_u or _normalize_broker_symbol(item) == want_n:
-                return item
-        return None
+    def result(hits):
+        return (hits[0] if len(hits) == 1 else None), hits
 
-    exact = _exact(req)
-    req_n = _normalize_broker_symbol(req)
-    extra: List[str] = []
-    for item in items:
-        norm = _normalize_broker_symbol(item)
-        if not req_n:
-            continue
-        if norm.startswith(req_n) and len(norm) > len(req_n) and _quote_like_suffix(norm[len(req_n):]):
-            if item not in extra:
-                extra.append(item)
-    if exact:
-        siblings = [item for item in extra if item != exact]
-        if siblings:
-            return None, [exact] + siblings
-        return exact, [exact]
+    def exact(key):
+        if key in items:
+            return [key]
+        return [s for s in items if s.upper() == key.upper()]
+
     if mapped:
-        hit = _exact(mapped)
-        if hit:
-            return hit, [hit]
-    hits = list(extra)
-    if len(hits) == 1:
-        return hits[0], hits
-    if len(hits) > 1:
-        return None, hits
-    starts = [
-        item
-        for item in items
-        if _normalize_broker_symbol(item).startswith(req_n) and _normalize_broker_symbol(item) != req_n
-    ]
-    if len(starts) == 1:
-        return starts[0], starts
-    if len(starts) > 1:
-        return None, starts
-    return None, []
+        return result(exact(mapped))
+
+    hits = exact(req)
+    if hits:
+        return result(hits)
+
+    quotes = r"(?:USD|USDT|USDC|EUR|GBP|JPY)"
+    key = re.sub(r"[/_-](?=" + quotes + r"$)", "", req.upper())
+
+    if not re.fullmatch(r"[A-Z0-9]+", key):
+        return None, []
+
+    pair = len(key) > 3 and re.search(quotes + r"$", key)
+    hits = exact(key if pair else key + "USD")
+
+    if hits:
+        return result(hits)
+
+    tail = _MT5_SUFFIX if pair else quotes + _MT5_SUFFIX + "?"
+    return result([s for s in items if re.fullmatch(key + tail, s.upper())])
+
+
+async def _native_for_request(bridge, creds, requested):
+    mapped = _resolve_symbol(creds, requested)
+
+    if mapped.upper() == requested.upper():
+        mapped = ""
+
+    native, hits = _match_broker_symbols(
+        requested, await bridge.get_symbols(), mapped
+    )
+
+    if not native:
+        if hits:
+            raise _OrderError(
+                f"Multiple matches for {requested}: {hits[:12]}",
+                "INSTRUMENT_AMBIGUOUS"
+            )
+        raise _OrderError(
+            f"No broker symbol for {requested}",
+            "INSTRUMENT_NOT_FOUND"
+        )
+
+    return native
 
 
 class _OrderError(RuntimeError):
@@ -446,6 +413,8 @@ def _validate_limit_price(
     bid: Decimal,
     ask: Decimal,
 ) -> None:
+    if not price.is_finite() or price <= 0 or bid <= 0 or ask <= 0 or bid > ask:
+        raise _OrderError("Invalid price or missing live quote", "INVALID_PRICE")
     tick = _info_dec(info, "tick_size") or _info_dec(info, "point")
     if tick is not None and tick > 0:
         ratio = price / tick
@@ -486,400 +455,237 @@ def _validate_limit_price(
         )
 
 
-def _extract_login(payload: Any) -> str:
-    if payload is None:
-        return ""
-    if isinstance(payload, dict):
-        for key in ("login", "account", "account_id", "account_number", "number"):
-            val = payload.get(key)
-            if val is not None and str(val).strip():
-                return str(val).strip()
-    for attr in ("login", "account", "account_id"):
-        val = getattr(payload, attr, None)
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    return ""
-
-
-def _identity_ok(creds: Dict[str, Any], payload: Any) -> bool:
-    login = _extract_login(payload)
-    expected = creds.get("account_no") or ""
-    if not login or not expected:
-        return False
-    login_d, expected_d = _digits(login), _digits(expected)
-    if login_d and expected_d:
-        return login_d == expected_d
-    return login.strip().upper() == expected.strip().upper()
-
-
-def _bridge_factory():
-    from plugins.trade.vendor.mt5_bridge import MT5Bridge
-
-    return MT5Bridge
-
-
-def _run_async(coro: Any) -> Any:
-    return asyncio.run(coro)
-
-
 class _IdentityError(RuntimeError):
-    def __init__(self, message: str, code: str = "ACCOUNT_IDENTITY_UNVERIFIED"):
+    def __init__(self, message, code="ACCOUNT_IDENTITY_UNVERIFIED"):
         super().__init__(message)
         self.code = code
 
 
-def _login_key(value: str) -> str:
-    digits = _digits(value)
-    return digits or (value or "").strip().upper()
+class _WireError(_OrderError):
+    def __init__(self, message, code, request_id):
+        super().__init__(message, code)
+        self.request_id = request_id
 
 
-async def _probe_login(conn: Any) -> tuple[str, dict]:
-    from plugins.trade.vendor.mt5_bridge.protocol import Action, Request
-
-    request = Request(action=Action.GET_ACCOUNT, params={})
-    response = await conn.send_request(request)
-    raw = response.data if getattr(response, "success", False) else {}
-    if not isinstance(raw, dict):
-        raw = {}
-    return _extract_login(raw), raw
+class OrderType(Enum):
+    BUY_LIMIT = "BUY_LIMIT"
+    SELL_LIMIT = "SELL_LIMIT"
 
 
-async def _bind_matching_ea(bridge: Any, creds: Dict[str, Any], timeout: float) -> dict:
-    expected = _login_key(str(creds.get("account_no") or ""))
-    if not expected:
-        raise _IdentityError("Selected MT5 account has no login.", "ACCOUNT_IDENTITY_MISSING")
-    deadline = asyncio.get_event_loop().time() + float(timeout)
-    t0 = time.perf_counter()
-    identified: Dict[str, tuple] = {}
-    # Track the last probe outcome per connection. A connection whose probe
-    # FAILED must stay retryable: the EA may not have been ready yet, and the
-    # old code added it to `probed` permanently, so a late-arriving EA was
-    # never re-identified and the request failed with a bogus identity error.
-    probe_state: Dict[int, str] = {}
-    matched_at: Optional[float] = None
-    while True:
-        now = asyncio.get_event_loop().time()
-        if now > deadline:
-            break
-        if matched_at is not None and (now - matched_at) >= _IDENTITY_SETTLE_SECONDS:
-            break
-        for conn in list(getattr(bridge, "connections", []) or []):
-            cid = id(conn)
-            if not getattr(conn, "is_connected", True):
-                probe_state.pop(cid, None)
-                continue
-            last = probe_state.get(cid)
-            if last == "ok":
-                continue
+class _InboundSession:
+    """One temporary Linux listener; only a matching v3 client receives requests."""
+    def __init__(self, creds):
+        self.creds = creds
+        self.sock = None
+        self.reader = None
+
+    def __enter__(self):
+        # The listener is closed immediately after selecting the desired peer.
+        # No idle or background listener, and never SO_REUSEPORT.
+        deadline = time.monotonic() + _CONNECT_TIMEOUT
+        accepted = malformed = other = 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                login, raw = await _probe_login(conn)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("GET_ACCOUNT probe failed: %s", exc)
-                probe_state[cid] = "fail"
-                continue
-            probe_state[cid] = "ok"
-            if not login:
-                # EA answered but reported no login yet — keep waiting for it.
-                probe_state[cid] = "fail"
-                continue
-            key = _login_key(login)
-            prev = identified.get(key)
-            if prev is not None and prev[0] is not conn:
-                raise _IdentityError(
-                    "Duplicate EA login on shared port.",
-                    "ACCOUNT_IDENTITY_DUPLICATE",
-                )
-            identified[key] = (conn, raw)
-            setattr(conn, "login", login)
-        if expected in identified and matched_at is None:
-            matched_at = asyncio.get_event_loop().time()
-        await asyncio.sleep(0.05)
-    if expected not in identified:
-        logger.info(
-            "mt5 timing bind account=%s bind_ms=%.0f identified=%s",
-            creds.get("alias"),
-            (time.perf_counter() - t0) * 1000,
-            list(identified),
+                listener.bind((_BIND_HOST, _DEFAULT_PORT))
+                listener.listen(32)
+            except OSError as exc:
+                raise _OrderError(
+                    f"Cannot listen on MT5 port {_DEFAULT_PORT}: {exc}",
+                    "MT5_LISTENER_UNAVAILABLE",
+                ) from exc
+            while time.monotonic() < deadline:
+                listener.settimeout(max(0.001, deadline - time.monotonic()))
+                try:
+                    peer, _ = listener.accept()
+                except socket.timeout:
+                    break
+                accepted += 1
+                reader = None
+                keep = False
+                try:
+                    reader = peer.makefile("rb")
+                    # Bound the entire hello, even when a peer trickles bytes.
+                    expires = min(deadline, time.monotonic() + _HELLO_TIMEOUT)
+                    line = bytearray()
+                    while len(line) <= 8192:
+                        remaining = expires - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("hello timeout")
+                        peer.settimeout(remaining)
+                        part = reader.read1(8193 - len(line))
+                        if not part:
+                            break
+                        line.extend(part)
+                        if b"\n" in part:
+                            break
+                    if not line.endswith(b"\n") or len(line) > 8192:
+                        raise ValueError("Missing or oversized hello")
+                    hello = json.loads(line)
+                    if (not isinstance(hello, dict) or hello.get("event") != "hello"
+                            or hello.get("version") != "3.00"):
+                        raise ValueError("Unexpected EA version or handshake")
+                    if str(hello.get("account")) != self.creds["account_no"]:
+                        other += 1
+                        continue
+                    peer.settimeout(45)
+                    peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.sock, self.reader = peer, reader
+                    keep = True
+                    return self
+                except (OSError, ValueError, TypeError, RecursionError):
+                    malformed += 1
+                    continue
+                finally:
+                    if not keep:
+                        try:
+                            if reader is not None:
+                                reader.close()
+                        finally:
+                            peer.close()
+        raise _OrderError(
+            f"No MT5SocketClient v3 connection from account {self.creds['account_no']} "
+            f"within {_CONNECT_TIMEOUT:g} seconds. TCP connections={accepted}, "
+            f"invalid/missing hello={malformed}, other accounts={other}.",
+            "MT5_ACCOUNT_OFFLINE",
         )
-        if not identified:
-            raise _IdentityError(
-                "No EA reported GET_ACCOUNT.login matching the selected account.",
-                "ACCOUNT_IDENTITY_MISSING",
-            )
-        # Another EA (a different account) answered. Do not trade on it and do
-        # not claim a hard mismatch: the wanted EA may simply not be attached
-        # yet. Report it as a routing/no-match condition so the user is told
-        # which account actually answered.
-        others = ", ".join(sorted(identified))
-        raise _IdentityError(
-            f"MT5 EA for the selected account did not respond. "
-            f"Connected EA login(s): {others}.",
-            "ACCOUNT_IDENTITY_MISMATCH",
-        )
-    conn, raw = identified[expected]
-    bridge.bind(conn)
-    logger.info(
-        "mt5 timing bind account=%s bind_ms=%.0f",
-        creds.get("alias"),
-        (time.perf_counter() - t0) * 1000,
-    )
-    return raw
 
-
-def _session_call(
-    creds: Dict[str, Any],
-    operation: str,
-    fn: Callable[..., Any],
-) -> Any:
-    """Run one operation against the shared MT5 listener.
-
-    The listener is persistent: binding 5555 per operation forced every EA to
-    reconnect on each button press and raced the EA's 5s reconnect timer,
-    which produced spurious ACCOUNT_IDENTITY_* errors. The shared session
-    keeps the EAs attached and only re-binds the target login per call.
-    """
-    session = _session_for(creds)
-    session.ensure_started()
-    raw_account = session.bind_account(creds)
-    return session.run(session.bridge, raw_account, True, fn)
-
-
-async def _probe_account_payload(bridge: Any, _raw: Any, _verified: Any) -> Any:
-    """Return the bound EA's raw GET_ACCOUNT payload."""
-    conn = getattr(bridge, "_bound", None)
-    if conn is None:
-        raise RuntimeError("No MT5 EA bound")
-    login, raw = await _probe_login(conn)
-    return login, raw
-
-
-class _SharedSession:
-    """Persistent MT5 listener shared by every MT5 operation.
-
-    Holds one bound MT5Server on the shared port for the lifetime of the
-    process. EAs stay connected between operations, so identity resolution
-    is fast and deterministic. Each operation still binds exactly one EA
-    (the login it needs) and only sends commands to that bound socket.
-    """
-
-    def __init__(self, host: str, port: int, wait_seconds: float) -> None:
-        self.host = host
-        self.port = int(port)
-        self.wait_seconds = float(wait_seconds)
-        self.bridge: Any = None
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._thread: Optional[threading.Thread] = None
-        self._ready: Optional[threading.Event] = None
-        self._error: Optional[BaseException] = None
-        self._logins: Dict[str, Any] = {}
-        self._accounts: Dict[str, dict] = {}
-        self._lock = threading.Lock()
-
-    # -- lifecycle ---------------------------------------------------
-    def ensure_started(self) -> None:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._error = None
-            self._ready = threading.Event()
-            self._thread = threading.Thread(
-                target=self._run, name="mt5-shared-listener", daemon=True
-            )
-            self._thread.start()
-        if not self._ready.wait(timeout=15.0):
-            raise RuntimeError("MT5 listener failed to start")
-        if self._error is not None:
-            raise RuntimeError(f"MT5 listener failed to start: {self._error}")
-
-    def _run(self) -> None:
+    def __exit__(self, *exc):
         try:
-            asyncio.run(self._serve())
-        except BaseException as exc:  # noqa: BLE001
-            self._error = exc
+            if self.reader is not None:
+                self.reader.close()
         finally:
-            if self._ready is not None:
-                self._ready.set()
+            if self.sock is not None:
+                self.sock.close()
 
-    async def _serve(self) -> None:
-        Bridge = _bridge_factory()
-        bridge = Bridge(host=self.host, port=self.port)
-        self.bridge = bridge
-        self._loop = asyncio.get_event_loop()
-        await bridge.start()
-        logger.info("mt5 shared listener up on %s:%s", self.host, self.port)
-        if self._ready is not None:
-            self._ready.set()
+    async def command(self, action, params=None, *, write=False, progress=None):
+        request_id = uuid.uuid4().hex
+        msg = {"id": request_id, "account": self.creds["account_no"],
+               "action": action, "params": params or {}}
+        body = (json.dumps(msg, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        if len(body) > 4_194_304:
+            raise _OrderError("MT5 request exceeds protocol resource limit", "INVALID_REQUEST")
         try:
+            self.sock.sendall(body)
             while True:
-                await self._refresh_logins()
-                await asyncio.sleep(0.25)
-        except asyncio.CancelledError:
+                line = self.reader.readline(4_194_305)
+                if not line or len(line) > 4_194_304 or not line.endswith(b"\n"):
+                    raise OSError("Truncated or oversized MT5 response")
+                frame = json.loads(line)
+                if not isinstance(frame, dict) or frame.get("id") != request_id:
+                    raise OSError("MT5 response ID mismatch")
+                if str(frame.get("account")) != self.creds["account_no"]:
+                    if write:
+                        raise _WireError("Account changed during write; reconcile before retry",
+                                         "MT5_WRITE_UNCERTAIN", request_id)
+                    raise _IdentityError("MT5 terminal login does not match configured account",
+                                         "ACCOUNT_IDENTITY_MISMATCH")
+                if frame.get("event") == "progress":
+                    if progress is not None:
+                        try:
+                            progress(frame)
+                        except Exception:
+                            logger.debug("MT5 progress callback failed", exc_info=True)
+                    continue
+                if type(frame.get("success")) is not bool or not isinstance(frame.get("data"), dict):
+                    raise OSError("Malformed MT5 acknowledgement")
+                if frame["success"] is not True:
+                    data = frame["data"]
+                    message = str(frame.get("error_message") or "MT5 command failed")
+                    if write and (data.get("status") == "uncertain" or
+                                  frame.get("error_code") in (10010, 10012, 10011, 10031) or
+                                  "account changed" in message.lower() or "duplicate request" in message.lower()):
+                        raise _WireError(message, "MT5_WRITE_UNCERTAIN", request_id)
+                    raise _WireError(message, "MT5_BROKER_REJECTED", request_id)
+                data = frame.get("data")
+                if not isinstance(data, dict):
+                    raise OSError("Missing MT5 response data")
+                if write:
+                    data["_request_id"] = request_id
+                return data
+        except (_WireError, _IdentityError):
             raise
-        finally:
-            try:
-                await bridge.stop()
-            except Exception:  # noqa: BLE001
-                logger.debug("mt5 shared listener stop failed", exc_info=True)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            code = "MT5_WRITE_UNCERTAIN" if write else "MT5_READ_FAILED"
+            message = f"{action}: {exc}"
+            if write:
+                message += "; reconcile request " + request_id + " before retry"
+            raise _WireError(message, code, request_id) from exc
 
-    async def _refresh_logins(self) -> None:
-        bridge = self.bridge
-        if bridge is None:
-            return
-        for conn in list(getattr(bridge, "connections", []) or []):
-            if not getattr(conn, "is_connected", True):
-                continue
-            cached = getattr(conn, "_mt5_login", None)
-            if cached:
-                self._logins[_login_key(cached)] = conn
-                cached_raw = getattr(conn, "_mt5_account", None)
-                if isinstance(cached_raw, dict):
-                    self._accounts[_login_key(cached)] = cached_raw
-                continue
-            try:
-                login, raw = await _probe_login(conn)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("mt5 listener probe failed: %s", exc)
-                continue
-            if not login:
-                continue
-            try:
-                setattr(conn, "_mt5_login", login)
-                setattr(conn, "_mt5_account", raw)
-            except Exception:  # noqa: BLE001
-                pass
-            self._logins[_login_key(login)] = conn
-            self._accounts[_login_key(login)] = raw
+    async def get_symbols(self):
+        return (await self.command("GET_SYMBOLS", {"all": True}))["symbols"]
 
-    # -- per-operation binding ---------------------------------------
-    def bind_account(self, creds: Dict[str, Any]) -> dict:
-        """Resolve the EA for this account and bind it (called off-loop).
+    async def get_symbol_info(self, symbol):
+        return await self.command("GET_SYMBOL_INFO", {"symbol": symbol})
 
-        The listener thread fills ``_logins`` as EAs connect, so wait (bounded
-        by ``wait_seconds``) for the wanted login to appear. The first request
-        after startup must allow for the EA reconnect delay.
-        """
-        expected = _login_key(str(creds.get("account_no") or ""))
-        if not expected:
-            raise _IdentityError("Selected MT5 account has no login.", "ACCOUNT_IDENTITY_MISSING")
-        t0 = time.monotonic()
-        deadline = t0 + float(self.wait_seconds)
-        conn: Any = None
-        while True:
-            candidate = self._logins.get(expected)
-            if candidate is not None and getattr(candidate, "is_connected", True):
-                conn = candidate
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-        if conn is not None:
-            self.bridge.bind(conn)
-            logger.info(
-                "mt5 timing bind account=%s bind_ms=%.0f",
-                creds.get("alias"),
-                (time.perf_counter() - t0) * 1000,
-            )
-            raw_account = self._accounts.get(expected)
-            if isinstance(raw_account, dict):
-                return raw_account
-            # The cached account payload is missing (connection re-identified
-            # after the cache was populated). Re-probe the bound socket so
-            # balance/equity are real instead of zeros.
-            try:
-                login, fresh = self.run(self.bridge, {}, True, _probe_account_payload)
-                if isinstance(fresh, dict) and fresh:
-                    self._accounts[_login_key(login or expected)] = fresh
-                    return fresh
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("mt5 re-probe after bind failed: %s", exc)
-            return {}
-        others = ", ".join(sorted(self._logins))
-        logger.info(
-            "mt5 timing bind account=%s bind_ms=%.0f identified=%s",
-            creds.get("alias"),
-            (time.perf_counter() - t0) * 1000,
-            others or "[]",
-        )
-        if not self._logins:
-            raise _IdentityError(
-                "No EA reported GET_ACCOUNT.login matching the selected account.",
-                "ACCOUNT_IDENTITY_MISSING",
-            )
-        raise _IdentityError(
-            f"MT5 EA for the selected account did not respond. "
-            f"Connected EA login(s): {others}.",
-            "ACCOUNT_IDENTITY_MISMATCH",
-        )
+    async def get_tick(self, symbol):
+        return SimpleNamespace(**await self.command("GET_TICK", {"symbol": symbol}))
 
-    def run(
-        self,
-        bridge: Any,
-        raw_account: Any,
-        verified: bool,
-        fn: Callable[..., Any],
-    ) -> Any:
-        """Run the operation coroutine on the listener's event loop."""
+    async def get_positions(self):
+        return (await self.command("GET_POSITIONS"))["positions"]
 
-        async def _call() -> Any:
-            return await fn(bridge, raw_account, verified)
+    async def get_orders(self):
+        return (await self.command("GET_ORDERS"))["orders"]
 
-        loop = self._loop
-        if loop is None:
-            raise RuntimeError("MT5 listener loop is not running")
-        future = asyncio.run_coroutine_threadsafe(_call(), loop)
-        return future.result()
+    async def get_rates(self, symbol, timeframe, count):
+        return (await self.command("GET_DATA", {"symbol": symbol, "timeframe": timeframe, "count": count}))["rates"]
+
+    async def place_pending_order(self, symbol, order_type, price, volume, stop_loss=None, take_profit=None):
+        params = {"symbol": symbol, "type": order_type.value, "price": price, "volume": volume}
+        if stop_loss is not None:
+            params["sl"] = stop_loss
+        if take_profit is not None:
+            params["tp"] = take_profit
+        data = await self.command("TRADE", params, write=True)
+        if data.get("status") != "accepted" or not _normalize_ticket(data.get("ticket")):
+            raise _OrderError("Pending order acceptance not verified", "MT5_WRITE_UNCERTAIN")
+        return SimpleNamespace(ticket=data["ticket"], price_executed=data["price"],
+                               volume_executed=data["volume"])
+
+    async def place_ladder(self, symbol, order_type, orders, progress=None):
+        return await self.command("PLACE_LADDER", {"symbol": symbol, "type": order_type.value,
+                                  "orders": orders}, write=True, progress=progress)
+
+    async def close_position(self, ticket):
+        return SimpleNamespace(**await self.command("CLOSE_POSITION", {"ticket": str(ticket)}, write=True))
+
+    async def modify_position(self, ticket, *, stop_loss=None, take_profit=None):
+        p = {"ticket": str(ticket)}
+        if stop_loss is not None:
+            p["sl"] = stop_loss
+        if take_profit is not None:
+            p["tp"] = take_profit
+        return await self.command("MODIFY_POSITION", p, write=True)
+
+    async def cancel_order(self, ticket):
+        return await self.command("CANCEL_ORDER", {"ticket": str(ticket)}, write=True)
+
+    async def cancel_orders(self, tickets):
+        return await self.command("CANCEL_ORDERS", {"tickets": [str(t) for t in tickets]}, write=True)
+
+    async def modify_order(self, ticket, *, price=None, stop_loss=None, take_profit=None, volume=None):
+        if volume is not None:
+            raise _OrderError("MT5 cannot modify pending order volume")
+        p = {"ticket": str(ticket)}
+        for key, value in (("price", price), ("sl", stop_loss), ("tp", take_profit)):
+            if value is not None:
+                p[key] = value
+        return await self.command("MODIFY_ORDER", p, write=True)
 
 
-_SHARED_SESSIONS: Dict[Tuple[str, int], "_SharedSession"] = {}
-
-
-def _shared_session(creds: Dict[str, Any]) -> "_SharedSession":
-    key = (str(creds.get("host") or ""), int(creds.get("port") or _SHARED_PORT))
-    session = _SHARED_SESSIONS.get(key)
-    if session is None:
-        session = _SharedSession(
-            host=creds.get("host") or _DEFAULT_HOST,
-            port=int(creds.get("port") or _SHARED_PORT),
-            wait_seconds=float(creds.get("wait_seconds") or _DEFAULT_WAIT_SECONDS),
-        )
-        _SHARED_SESSIONS[key] = session
-    return session
-
-
-def _session_for(creds: Dict[str, Any]) -> Any:
-    """Return the shared session for these credentials.
-
-    Seam for tests: override ``_session_factory`` to inject a stub session.
-    """
-    factory = _SESSION_FACTORY
-    if factory is not None:
-        return factory(creds)
-    return _shared_session(creds)
-
-
-def _with_bridge(creds: Dict[str, Any], operation: str, fn: Callable[..., Any]) -> Any:
-    if not _SESSION_LOCK.acquire(blocking=False):
-        raise RuntimeError("MT5_BUSY: another MT5 request is in flight")
-    t0 = time.perf_counter()
+def _with_bridge(creds, operation, fn):
+    if not _LISTENER_LOCK.acquire(blocking=False):
+        raise _OrderError("Another MT5 request is in flight on this server.", "MT5_BUSY")
     try:
-        result = _session_call(creds, operation, fn)
-        logger.info(
-            "mt5 timing op=%s account=%s total_ms=%.0f",
-            operation,
-            creds.get("alias"),
-            (time.perf_counter() - t0) * 1000,
-        )
-        return result
-    except Exception:
-        logger.info(
-            "mt5 timing op=%s account=%s total_ms=%.0f error=1",
-            operation,
-            creds.get("alias"),
-            (time.perf_counter() - t0) * 1000,
-        )
-        raise
+        async def run(bridge):
+            raw = await bridge.command("GET_ACCOUNT")
+            if str(raw.get("login")) != creds["account_no"]:
+                raise _IdentityError("MT5 login mismatch", "ACCOUNT_IDENTITY_MISMATCH")
+            return await fn(bridge, raw, True)
+        with _InboundSession(creds) as bridge:
+            return asyncio.run(run(bridge))
     finally:
-        _SESSION_LOCK.release()
+        _LISTENER_LOCK.release()
 
 
 def _fail(operation: str, account: str, code: str, message: str) -> CanonicalResponse:
@@ -892,31 +698,58 @@ def _fail(operation: str, account: str, code: str, message: str) -> CanonicalRes
     )
 
 
+# Denomination of account money only. Never apply this to symbol prices, lots,
+# contract sizes, ticks, or asset quantities.
+_ACCOUNT_USD_RATES = {"USD": Decimal("1"), "USC": Decimal("0.01")}
+
+
+def _money_fields(raw, fields, rate):
+    """Retain native money and convert once, with no per-ticket rounding."""
+    native, converted = {}, {}
+    for key in fields:
+        try:
+            value = Decimal(str(raw[key]))
+            if not value.is_finite():
+                raise ValueError
+            converted[key] = value * rate
+            native[key] = _compact_decimal(value)
+        except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+            raise _OrderError(f"Invalid MT5 monetary field {key}", "MT5_READ_FAILED") from exc
+    return native, converted
+
+
 def _execute_balance(creds: Dict[str, Any]) -> CanonicalResponse:
     async def _op(bridge, raw, _verified):
         return raw
 
     raw = _with_bridge(creds, "balance", _op)
-    balance = _dec(raw.get("balance", 0) if isinstance(raw, dict) else getattr(raw, "balance", 0))
-    equity = _dec(raw.get("equity", balance) if isinstance(raw, dict) else getattr(raw, "equity", balance))
-    margin = _dec(raw.get("margin", 0) if isinstance(raw, dict) else getattr(raw, "margin", 0))
-    free_margin = _dec(
-        raw.get("free_margin", 0) if isinstance(raw, dict) else getattr(raw, "free_margin", 0)
-    )
-    unit = "USD"
+    currency = str(raw.get("currency") or "").strip().upper()
+    if not currency:
+        raise _OrderError("Account currency unavailable", "MT5_READ_FAILED")
+    unit = "USD" if currency in _ACCOUNT_USD_RATES else currency
+    fields = ["balance", "equity", "margin", "free_margin"]
+    # v3.00 does not currently return a separate realized PnL field.
+    if "realized_pnl" in raw:
+        fields.append("realized_pnl")
+    native, money = _money_fields(raw, fields, _ACCOUNT_USD_RATES.get(currency, Decimal("1")))
+    data = {"leverage": raw.get("leverage"), "native_currency": currency,
+            "native_amounts": native, "currency": unit,
+            "amounts": {k: _compact_decimal(v) for k, v in money.items()}}
+    if "realized_pnl" in money:
+        data["realized_pnl"] = _dec(money["realized_pnl"])
     return make_success(
         operation="balance",
         exchange=name,
         account=creds["alias"],
-        balance=CanonicalBalance(value=balance, unit=unit),
+        balance=CanonicalBalance(value=_dec(money["balance"]), unit=unit),
         portfolio_summary=CanonicalPortfolioSummary(
-            account_value=equity,
-            withdrawable=free_margin,
-            margin_used=margin,
+            account_value=_dec(money["equity"]),
+            withdrawable=_dec(money["free_margin"]),
+            margin_used=_dec(money["margin"]),
             total_position_value="0.00",
             unit=unit,
         ),
-        data={"leverage": (raw.get("leverage") if isinstance(raw, dict) else getattr(raw, "leverage", None))},
+        data=data,
     )
 
 
@@ -945,6 +778,10 @@ def _map_position_leg(row: Any) -> Dict[str, Any]:
         sl = row.get("sl")
         tp = row.get("tp")
         ticket = _normalize_ticket(row.get("ticket"))
+    contract = _info_dec(row, "contract_size") if isinstance(row, dict) else None
+    if contract is None or contract <= 0:
+        raise _OrderError("Position contract size unavailable", "SYMBOL_INFO_UNAVAILABLE")
+    volume = _as_decimal(volume) * contract
     if side in {"buy", "long"}:
         side = "long"
     elif side in {"sell", "short"}:
@@ -956,6 +793,7 @@ def _map_position_leg(row: Any) -> Dict[str, Any]:
         "volume": _as_decimal(volume),
         "open_price": _as_decimal(open_price),
         "profit": _as_decimal(profit),
+        "currency": str(row.get("currency") or "") if isinstance(row,dict) else "",
         "tp": _protection_text(tp),
         "sl": _protection_text(sl),
         "size": _compact_decimal(volume),
@@ -972,6 +810,11 @@ def _aggregate_positions(rows: List[Any]) -> Tuple[List[CanonicalPosition], List
         leg = _map_position_leg(row)
         tickets.append(leg["ticket"])
         public = {k: v for k, v in leg.items() if k not in {"volume", "open_price", "profit"}}
+        if isinstance(row, dict) and "native_amounts" in row:
+            public["native_currency"] = row["native_currency"]
+            public["native_amounts"] = row["native_amounts"]
+            if "swap" in row:
+                public["swap_usd"] = _compact_decimal(row["swap"])
         legs.append(public)
         grouped.setdefault((leg["symbol"], leg["side"]), []).append(leg)
 
@@ -991,8 +834,11 @@ def _aggregate_positions(rows: List[Any]) -> Tuple[List[CanonicalPosition], List
                 size=_compact_decimal(total_vol),
                 entry_price=_compact_decimal(vwap),
                 pnl=_dec(pnl, 2),
+                pnl_usd=_dec(pnl, 2) if all(item.get("currency") == "USD" for item in items) else None,
                 tp=next(iter(tp_values)) if len(tp_values) == 1 else None,
                 sl=next(iter(sl_values)) if len(sl_values) == 1 else None,
+                tp_count=sum(item["tp"] is not None for item in items),
+                sl_count=sum(item["sl"] is not None for item in items),
                 exchange_instrument=symbol,
                 count=len(items),
                 min_price=_compact_decimal(min(prices)) if prices else None,
@@ -1011,7 +857,9 @@ def _pending_side_and_type(raw_type: Any) -> Tuple[str, str]:
         side = "sell"
     else:
         side = text.lower() or "buy"
-    if "LIMIT" in text:
+    if "STOP_LIMIT" in text:
+        display = "STOP_LIMIT"
+    elif "LIMIT" in text:
         display = "LIMIT"
     elif "STOP" in text:
         display = "STOP"
@@ -1033,6 +881,10 @@ def _map_pending_row(row: Any) -> Dict[str, Any]:
         raw_type = getattr(row, "order_type", None) or getattr(row, "type", "") or ""
         volume = _as_decimal(getattr(row, "volume", 0))
         price = _as_decimal(getattr(row, "price", None) or getattr(row, "open_price", 0) or 0)
+    contract = _info_dec(row, "contract_size") if isinstance(row, dict) else None
+    if contract is None or contract <= 0:
+        raise _OrderError("Order contract size unavailable", "SYMBOL_INFO_UNAVAILABLE")
+    volume *= contract
     side, display = _pending_side_and_type(raw_type)
     return {
         "ticket": ticket,
@@ -1047,15 +899,15 @@ def _map_pending_row(row: Any) -> Dict[str, Any]:
 
 
 def _aggregate_orders(rows: List[Any]) -> Tuple[List[CanonicalOrderGroup], List[Dict[str, Any]]]:
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    grouped: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
     legs: List[Dict[str, Any]] = []
     for row in rows:
         leg = _map_pending_row(row)
         public = {k: v for k, v in leg.items() if k not in {"volume", "price"}}
         legs.append(public)
-        grouped.setdefault((leg["symbol"], leg["side"]), []).append(leg)
+        grouped.setdefault((leg["symbol"], leg["side"], leg["display_type"]), []).append(leg)
     groups: List[CanonicalOrderGroup] = []
-    for (symbol, side), items in grouped.items():
+    for (symbol, side, display_type), items in grouped.items():
         total_vol = sum((item["volume"] for item in items), Decimal("0"))
         notional = sum((item["volume"] * item["price"] for item in items), Decimal("0"))
         vwap = (notional / total_vol) if total_vol else Decimal("0")
@@ -1070,8 +922,8 @@ def _aggregate_orders(rows: List[Any]) -> Tuple[List[CanonicalOrderGroup], List[
                 vwap=_compact_decimal(vwap),
                 min_price=_compact_decimal(min(prices)) if prices else "0",
                 max_price=_compact_decimal(max(prices)) if prices else "0",
-                classification="entry_limit",
-                display_type=next(iter(types)) if len(types) == 1 else "LIMIT",
+                classification="entry_limit" if display_type=="LIMIT" else "other",
+                display_type=display_type,
                 order_ids=[item["ticket"] for item in items],
                 exchange_instrument=symbol,
             )
@@ -1079,16 +931,52 @@ def _aggregate_orders(rows: List[Any]) -> Tuple[List[CanonicalOrderGroup], List[
     return groups, legs
 
 
+async def _usd_rate(bridge, currency):
+    currency = str(currency).strip().upper()
+    if currency in _ACCOUNT_USD_RATES:
+        return _ACCOUNT_USD_RATES[currency]
+    if len(currency) != 3 or not currency.isalpha():
+        raise _OrderError("No verified USD conversion for account currency", "PNL_CURRENCY_UNAVAILABLE")
+    symbols = await bridge.get_symbols()
+    for pair in (currency + "USD", "USD" + currency):
+        hits = sorted((s for s in symbols if str(s).upper().startswith(pair)),
+                      key=lambda x: (str(x).upper() != pair, len(x), x))
+        for symbol in hits[:10]:
+            try:
+                info = await bridge.get_symbol_info(symbol)
+                base = str(info.get("currency_base") or "").upper()
+                quote = str(info.get("currency_profit") or "").upper()
+                bid, ask = _info_dec(info, "bid"), _info_dec(info, "ask")
+                if not bid or not ask or not 0 < bid <= ask:
+                    continue
+                mid = (bid + ask) / 2
+                if (base, quote) == (currency, "USD"):
+                    return mid
+                if (base, quote) == ("USD", currency):
+                    return 1 / mid
+            except Exception:
+                continue
+    raise _OrderError("No verified broker FX quote for " + currency + "/USD", "PNL_CURRENCY_UNAVAILABLE")
+
+
 def _execute_positions(creds: Dict[str, Any], operation: str) -> CanonicalResponse:
     async def _op(bridge, _raw, _verified):
         positions = await bridge.get_positions()
-        try:
-            orders = await bridge.get_orders()
-        except Exception:  # noqa: BLE001
-            orders = []
-        return positions, orders
+        orders = await bridge.get_orders()
+        currency = str(_raw.get("currency") or "").strip().upper()
+        rate = await _usd_rate(bridge, currency) if positions else Decimal("1")
+        converted = []
+        for row in positions:
+            if str(row.get("currency") or "").strip().upper() != currency:
+                raise _OrderError("Position currency mismatch", "PNL_CURRENCY_UNAVAILABLE")
+            fields = ["profit"] + (["swap"] if "swap" in row else [])
+            native, amounts = _money_fields(row, fields, rate)
+            # MT5 reports swap separately. Keep it separate from floating profit.
+            converted.append(dict(row, **amounts, native_amounts=native,
+                                  native_currency=currency, currency="USD"))
+        return converted, orders
 
-    rows, pending = _with_bridge(creds, operation, _op) or ([], [])
+    rows, pending = _with_bridge(creds, operation, _op)
     positions, legs, tickets = _aggregate_positions(list(rows or []))
     pending_rows = list(pending or [])
     order_groups, order_legs = _aggregate_orders(pending_rows)
@@ -1258,10 +1146,14 @@ def _execute_resolve_instrument(creds: Dict[str, Any], request: Dict[str, Any]) 
     step = _info_dec(info, "volume_step") if info else None
     vmin = _info_dec(info, "volume_min") if info else None
     tick = (_info_dec(info, "tick_size") or _info_dec(info, "point")) if info else None
-    base = str((info or {}).get("currency_base") or requested).strip() or requested
-    for row in quoted:
-        if row.get("symbol") == match and row.get("currency_base"):
-            base = str(row.get("currency_base"))
+    base = str(info.get("currency_base") or "").upper() or None
+    quote = str(info.get("currency_profit") or "").upper()
+    pair = quote and re.fullmatch(r"([A-Z0-9]+?)[/_-]?" + re.escape(quote)
+                                  + _MT5_SUFFIX + "?", match.upper())
+    if pair:
+        base = pair.group(1)
+    else:
+        quote = None
     instrument = CanonicalInstrument(
         requested_symbol=requested,
         symbol=str(match),
@@ -1269,6 +1161,7 @@ def _execute_resolve_instrument(creds: Dict[str, Any], request: Dict[str, Any]) 
         native_symbol=str(match),
         display_symbol=requested,
         base=base,
+        quote=quote,
         market_type="cfd",
         price_increment=_compact_decimal(tick) if tick and tick > 0 else None,
         size_increment=_compact_decimal(step * contract) if step and contract and step > 0 and contract > 0 else None,
@@ -1284,6 +1177,7 @@ def _execute_resolve_instrument(creds: Dict[str, Any], request: Dict[str, Any]) 
         "tick_size": str(tick) if tick is not None else None,
         "stops_level": (info or {}).get("stops_level"),
         "currency_base": base,
+        "broker_currency_base": info.get("currency_base"),
         "candidates": quoted,
     }
     for row in quoted:
@@ -1305,22 +1199,18 @@ def _execute_market_price(creds: Dict[str, Any], request: Dict[str, Any]) -> Can
     requested = str(request.get("symbol") or request.get("instrument") or "").strip()
     if not requested:
         return _fail("market_price", creds["alias"], "MISSING_SYMBOL", "Symbol is required.")
-    native = _resolve_symbol(creds, requested)
-
     async def _op(bridge, _raw, _verified):
-        return await bridge.get_tick(native)
+        native = await _native_for_request(bridge, creds, requested)
+        return native, await bridge.get_tick(native)
 
-    tick = _with_bridge(creds, "market_price", _op)
-    bid = getattr(tick, "bid", None)
-    ask = getattr(tick, "ask", None)
+    native, tick = _with_bridge(creds, "market_price", _op)
+    bid, ask = tick.bid, tick.ask
     last = getattr(tick, "last", None)
-    mid = None
-    try:
-        if bid is not None and ask is not None:
-            mid = (Decimal(str(bid)) + Decimal(str(ask))) / Decimal("2")
-    except Exception:
-        mid = None
-    price = _dec(mid if mid is not None else (last or bid or ask), 5)
+    b, x = _as_decimal(bid), _as_decimal(ask)
+    if not b.is_finite() or not x.is_finite() or not 0 < b <= x:
+        return _fail("market_price", creds["alias"], "MARKET_PRICE_UNAVAILABLE",
+                     f"No valid bid/ask for {native}.")
+    price = _compact_decimal((b + x) / 2)
     snapshot = CanonicalMarketPrice(
         requested_symbol=requested,
         market=native,
@@ -1329,7 +1219,7 @@ def _execute_market_price(creds: Dict[str, Any], request: Dict[str, Any]) -> Can
         native_symbol=native,
         price=price,
         mark_price=price,
-        last_external_price=_dec(last, 5) if last not in (None, 0, 0.0) else None,
+        last_external_price=_compact_decimal(last) if last not in (None, 0, 0.0) else None,
     )
     return make_success(
         operation="market_price",
@@ -1344,7 +1234,6 @@ def _execute_candles(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonica
     requested = str(request.get("symbol") or request.get("instrument") or "").strip()
     if not requested:
         return _fail("candles", creds["alias"], "MISSING_SYMBOL", "Symbol is required.")
-    native = _resolve_symbol(creds, requested)
     tf_raw = str(request.get("timeframe") or request.get("tf") or "H1").strip().lower()
     tf_name = _TF_MAP.get(tf_raw, tf_raw.upper())
     try:
@@ -1354,15 +1243,10 @@ def _execute_candles(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonica
     limit = max(1, min(limit, 1000))
 
     async def _op(bridge, _raw, _verified):
-        from plugins.trade.vendor.mt5_bridge import Timeframe
+        native = await _native_for_request(bridge, creds, requested)
+        return native, await bridge.get_rates(native, tf_name, limit)
 
-        try:
-            tf = Timeframe(tf_name)
-        except ValueError:
-            tf = Timeframe.H1
-        return await bridge.get_rates(native, tf, limit)
-
-    rates = _with_bridge(creds, "candles", _op) or []
+    native, rates = _with_bridge(creds, "candles", _op)
     candles = []
     for row in rates:
         if not isinstance(row, dict):
@@ -1386,7 +1270,6 @@ def _execute_candles(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonica
 
 
 def _order_type_from_request(request: Dict[str, Any]):
-    from plugins.trade.vendor.mt5_bridge import OrderType
 
     raw = str(request.get("order_type") or request.get("type") or "limit").strip().upper()
     side = str(request.get("side") or "").strip().lower()
@@ -1394,9 +1277,9 @@ def _order_type_from_request(request: Dict[str, Any]):
         raise ValueError("Only LIMIT orders are supported.")
     if raw not in {"", "LIMIT", "BUY_LIMIT", "SELL_LIMIT"}:
         raise ValueError(f"Unsupported order type {raw}/{side}")
-    if side in {"buy", "long"}:
+    if side in {"buy", "long"} and raw != "SELL_LIMIT":
         return OrderType.BUY_LIMIT
-    if side in {"sell", "short"}:
+    if side in {"sell", "short"} and raw != "BUY_LIMIT":
         return OrderType.SELL_LIMIT
     raise ValueError(f"Unsupported order type {raw}/{side}")
 
@@ -1483,12 +1366,14 @@ def _execute_new_order(creds: Dict[str, Any], request: Dict[str, Any]) -> Canoni
 
     try:
         payload = _with_bridge(creds, "new_order", _op)
+    except _WireError:
+        raise
     except _OrderError as exc:
         return _fail("new_order", creds["alias"], exc.code, str(exc))
     result = payload["result"]
     native = payload["native"]
     lots = payload["lots"]
-    submitted_price = _dec(getattr(result, "price_executed", limit_price), 5)
+    submitted_price = _compact_decimal(getattr(result, "price_executed", limit_price))
     return make_success(
         operation="new_order",
         exchange=name,
@@ -1499,7 +1384,7 @@ def _execute_new_order(creds: Dict[str, Any], request: Dict[str, Any]) -> Canoni
             order_type=order_type.value.lower(),
             requested_volume=_compact_decimal(token_qty),
             requested_price=_compact_decimal(limit_price),
-            submitted_volume=_compact_decimal(getattr(result, "volume_executed", lots)),
+            submitted_volume=_compact_decimal(token_qty),
             submitted_price=submitted_price,
             verified=True,
             status="success",
@@ -1530,9 +1415,10 @@ def _mt5_ladder_constraint_snapshot(
     ):
         raise ValueError("SYMBOL_INFO_UNAVAILABLE")
 
-    return {
+    snapshot = {
         "exchange": name,
         "account": str(creds["alias"]),
+        "account_no": creds["account_no"],
         "symbol": str(requested),
         "native_symbol": str(native),
         "contract_size": format(contract, "f"),
@@ -1545,6 +1431,12 @@ def _mt5_ladder_constraint_snapshot(
         "single_order": "start",
         "allow_duplicate_prices": True,
     }
+    limit = int(info.get("limit_orders") or 0)
+    if limit > 0:
+        remaining = max(0, limit - int(info.get("orders_total") or 0))
+        snapshot["maximum_orders"] = remaining
+        snapshot["max_orders"] = remaining
+    return snapshot
 
 
 def ladder_constraints(request):
@@ -1596,271 +1488,123 @@ def ladder_constraints(request):
 
 
 def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> CanonicalResponse:
+    """Encode the sealed children before opening a listener. Never replan on execution."""
     from plugins.trade.ladder_math import confirmed_futures_children
-    from plugins.trade.vendor.mt5_bridge import OrderType
-
-    requested = str(request.get("symbol") or "").strip()
-    side = str(request.get("side") or "").strip().lower()
-    if side in {"long"}:
-        side = "buy"
-    elif side in {"short"}:
-        side = "sell"
-    distribution = str(request.get("distribution") or "half_gaussian").strip().lower() or "half_gaussian"
-    try:
-        order_count = int(str(request.get("order_count") or "0").strip())
-    except Exception:
-        order_count = 0
-    try:
-        token_qty = Decimal(str(request.get("total_volume") or request.get("volume") or "0"))
-    except Exception:
-        token_qty = Decimal("0")
-    try:
-        start_price = Decimal(str(request.get("start_price") or "0"))
-        end_price = Decimal(str(request.get("end_price") or "0"))
-    except Exception:
-        start_price = end_price = Decimal("0")
-    if not requested:
-        return _fail("ladder", creds["alias"], "MISSING_SYMBOL", "Symbol is required.")
-    if side not in {"buy", "sell"}:
-        return _fail("ladder", creds["alias"], "INVALID_SIDE", "Side must be buy or sell.")
-    if order_count <= 0:
-        return _fail("ladder", creds["alias"], "INVALID_ORDER_COUNT", "Order count must be positive.")
-    if token_qty <= 0:
-        return _fail("ladder", creds["alias"], "INVALID_VOLUME", "Total volume must be positive.")
-    if start_price <= 0 or end_price <= 0:
-        return _fail("ladder", creds["alias"], "INVALID_PRICE", "Start and end price are required.")
-    mapped = _resolve_symbol(creds, requested)
-    mapped = mapped if mapped and mapped.upper() != requested.upper() else ""
-    order_type = OrderType.BUY_LIMIT if side == "buy" else OrderType.SELL_LIMIT
-
-    async def _op(bridge, _raw, _verified):
-        symbols = [str(s) for s in (await bridge.get_symbols() or [])]
-        match, candidates = _match_broker_symbols(requested, symbols, mapped)
-        if match is None:
-            if len(candidates) > 1:
-                raise _OrderError(
-                    f"Symbol {requested} matches multiple broker symbols: {', '.join(candidates)}.",
-                    "INSTRUMENT_AMBIGUOUS",
-                )
-            raise _OrderError(f"Symbol {requested} is not in Market Watch.", "INSTRUMENT_NOT_FOUND")
-        info = await bridge.get_symbol_info(match)
-        if not isinstance(info, dict) or _info_dec(info, "contract_size") in (None, Decimal("0")):
-            raise _OrderError("Broker contract size is unavailable; cannot convert token volume to lots.", "SYMBOL_INFO_UNAVAILABLE")
-        tick = await bridge.get_tick(match)
-        bid = _tick_price(tick, "bid")
-        ask = _tick_price(tick, "ask")
-        step = _info_dec(info, "volume_step") or Decimal("0")
-        tick_size = _info_dec(info, "tick_size") or _info_dec(info, "point") or Decimal("0")
-        vmin = _info_dec(info, "volume_min")
-        vmax = _info_dec(info, "volume_max")
-        vlimit = _info_dec(info, "volume_limit") if "volume_limit" in info else None
-        contract = _info_dec(info, "contract_size") or Decimal("1")
-        if tick_size <= 0:
-            raise _OrderError(
-                "Broker price increment is unavailable.",
-                "SYMBOL_INFO_UNAVAILABLE",
-            )
-
-        if step <= 0 or vmin is None or vmax is None:
-            raise _OrderError(
-                "Broker volume constraints are unavailable.",
-                "SYMBOL_INFO_UNAVAILABLE",
-            )
-
-        try:
-            instrument = _mt5_ladder_constraint_snapshot(
-                creds, requested, match, info
-            )
-
-            routed = dict(request)
-            routed.setdefault("exchange", name)
-            routed.setdefault("account", creds["alias"])
-
-            prices, token_sizes = confirmed_futures_children(
-                request.get("confirmed_plan"),
-                routed,
-                instrument,
-            )
-
-            lot_sizes = [
-                size / contract
-                for size in token_sizes
-            ]
-
-            # Native representation check only.
-            # Do not recalculate or redistribute the ladder.
-            if any(
-                lot * contract != size
-                or lot % step != 0
-                for lot, size in zip(lot_sizes, token_sizes)
-            ):
-                raise ValueError("INVALID_NATIVE_LOT_ENCODING")
-
-            children = [
-                {
-                    "price": format(price, "f"),
-                    "size": format(lot, "f"),
-                }
-                for price, lot in zip(prices, lot_sizes)
-            ]
-
-            lots = token_qty / contract
-            submitted_lots = sum(lot_sizes, Decimal("0"))
-
-            vwap = sum(
-                (
-                    price * lot
-                    for price, lot in zip(prices, lot_sizes)
-                ),
-                Decimal("0"),
-            ) / submitted_lots
-
-        except (ArithmeticError, TypeError, ValueError) as exc:
-            raise _OrderError(
-                str(exc),
-                "INVALID_LADDER_PLAN",
-            ) from exc
-
-        if vlimit is not None and vlimit > 0:
-            positions = await bridge.get_positions()
-            try:
-                pending = await bridge.get_orders()
-            except Exception:
-                pending = []
-            existing = _same_direction_lots(positions, pending, match, side)
-            proposed = sum((Decimal(str(c["size"])) for c in children), Decimal("0"))
-            if existing + proposed > vlimit:
-                raise _OrderError(
-                    f"Projected directional volume {_compact_decimal(existing + proposed)} lots "
-                    f"(existing {_compact_decimal(existing)} + ladder {_compact_decimal(proposed)}) "
-                    f"exceeds broker cumulative limit {_compact_decimal(vlimit)} lots.",
-                    "VOLUME_LIMIT_EXCEEDED",
-                )
-        ok = []
-        failed = []
-        for child in children:
-            child_price = Decimal(str(child["price"]))
-            child_lots = Decimal(str(child["size"]))
-            try:
-                _validate_limit_price(side, child_price, info, bid, ask)
-                result = await bridge.place_pending_order(
-                    match,
-                    order_type,
-                    float(child_price),
-                    float(child_lots),
-                )
-                ticket = getattr(result, "ticket", None)
-                if ticket is None and isinstance(result, dict):
-                    ticket = result.get("ticket")
-                ok.append({"ticket": _normalize_ticket(ticket), "price": str(child["price"]), "lots": str(child["size"])})
-                from plugins.trade.ladder_progress import emit_progress
-                try:
-                    emit_progress(
-                        request.get("on_progress"),
-                        status="submitting",
-                        placed=len(ok),
-                        total=order_count,
-                    )
-                except Exception:
-                    # Progress is observational only.
-                    pass
-            except Exception as exc:  # noqa: BLE001
-                failed.append(
-                    {
-                        "price": str(child["price"]),
-                        "lots": str(child["size"]),
-                        "error": sanitize_error_message(str(exc)),
-                        "retcode": getattr(exc, "error_code", None),
-                    }
-                )
-        return {
-            "native": match,
-            "children": children,
-            "ok": ok,
-            "failed": failed,
-            "lots": lots,
-            "submitted_lots": submitted_lots,
-            "vwap": vwap,
-            "bid": bid,
-            "ask": ask,
-            "contract": _info_dec(info, "contract_size"),
-        }
 
     try:
-        payload = _with_bridge(creds, "ladder", _op)
-    except _OrderError as exc:
-        return _fail("ladder", creds["alias"], exc.code, str(exc))
-    ok = payload.get("ok") or []
-    failed = payload.get("failed") or []
-    targeted = len(payload.get("children") or [])
-    ok_n = len(ok)
-    fail_n = len(failed)
-    contract = payload.get("contract") or Decimal("1")
-    submitted_tokens = sum(
-        (Decimal(str(row["lots"])) for row in ok),
-        Decimal("0"),
-    ) * contract
-    partial = ok_n > 0 and fail_n > 0
-    verified = fail_n == 0 and ok_n == targeted and targeted > 0
-    status = "success" if verified else ("partial" if ok_n else "failed")
-    native = payload["native"]
-    if ok_n == 0:
-        return make_failure(
-            operation="ladder",
-            exchange=name,
-            account=creds["alias"],
-            code="LADDER_NO_VALID_CHILDREN" if targeted == 0 else "LADDER_SUBMIT_FAILED",
-            message="No ladder LIMIT orders were accepted.",
-            ladder=CanonicalLadderResult(
-                symbol=native,
-                side=side,
-                distribution=distribution,
-                requested_order_count=order_count,
-                submitted_order_count=0,
-                requested_volume=_compact_decimal(token_qty),
-                submitted_volume="0",
-                batch_count=0,
-                verified=False,
-                partial=False,
-                status="failed",
-            ),
-            data={"failed": failed, "lots": _compact_decimal(payload.get("lots"))},
-        )
-    return make_success(
-        operation="ladder",
-        exchange=name,
-        account=creds["alias"],
-        ladder=CanonicalLadderResult(
-            symbol=native,
-            side=side,
-            distribution=distribution,
-            requested_order_count=order_count,
-            submitted_order_count=ok_n,
-            requested_volume=_compact_decimal(token_qty),
-            submitted_volume=_compact_decimal(submitted_tokens),
-            batch_count=1,
-            verified=verified,
-            partial=partial,
-            status=status,
-            accepted_child_count=ok_n,
-            omitted_order_count=(targeted - ok_n) or None,
-            child_order_ids=[row.get("ticket") for row in ok if row.get("ticket")],
-            exchange_reason="; ".join(str(row.get("error") or "") for row in failed if row.get("error")) or None,
-        ),
-        data={
-            "lots": _compact_decimal(payload.get("lots")),
-            "ok": ok,
-            "failed": failed,
-            "bid": _compact_decimal(payload.get("bid")),
-            "ask": _compact_decimal(payload.get("ask")),
-            "vwap": _compact_decimal(payload.get("vwap")),
-        },
+        plan = request.get("confirmed_plan")
+        if not isinstance(plan, dict) or not isinstance(plan.get("instrument"), dict):
+            raise ValueError("Missing confirmed MT5 instrument")
+        instrument = plan["instrument"]
+        routed = dict(request)
+        routed.setdefault("exchange", name)
+        routed.setdefault("account", creds["alias"])
+        if (str(routed["exchange"]).lower() != name
+                or str(instrument.get("exchange", "")).lower() != name
+                or str(instrument.get("account", "")).lower() != creds["alias"]
+                or str(instrument.get("account_no", creds["account_no"])) != creds["account_no"]):
+            raise ValueError("Confirmed MT5 account changed")
+        native = instrument.get("native_symbol")
+        if not isinstance(native, str) or not native.strip():
+            raise ValueError("Missing confirmed broker symbol")
+        requested = str(request.get("symbol") or "").strip().upper()
+        if not requested or requested not in {str(instrument["symbol"]).upper(), native.upper()}:
+            raise ValueError("Confirmed symbol changed")
+        order_type = _order_type_from_request(request)
+        side = "buy" if order_type == OrderType.BUY_LIMIT else "sell"
+        prices, sizes = confirmed_futures_children(plan, routed, instrument)
+        count = int(request["order_count"])
+        contract = Decimal(str(instrument["contract_size"]))
+        requested_size = Decimal(str(request.get("total_volume") or request.get("volume")))
+        if (not contract.is_finite() or contract <= 0 or not requested_size.is_finite()
+                or requested_size <= 0 or count <= 0 or len(prices) != count or len(sizes) != count):
+            raise ValueError("Missing quantity, contract size or confirmed children")
+        orders = []
+        for price, size in zip(prices, sizes):
+            if not price.is_finite() or price <= 0 or not size.is_finite() or size <= 0:
+                raise ValueError("Invalid confirmed child")
+            lots = size / contract
+            if (lots * contract != size or Decimal(str(float(lots))) != lots
+                    or Decimal(str(float(price))) != price):
+                raise ValueError("Cannot encode confirmed price or size without rounding")
+            orders.append({"price": float(price), "volume": float(lots)})
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        return _fail("ladder", creds["alias"], "INVALID_LADDER_PLAN", str(exc))
+
+    def progress(frame):
+        from plugins.trade.ladder_progress import emit_progress
+        emit_progress(request.get("on_progress"), status="submitting",
+                      placed=int(frame.get("accepted", 0)), total=count)
+
+    async def submit(bridge, _raw, _verified):
+        return await bridge.place_ladder(native, order_type, orders, progress)
+
+    try:
+        result = _with_bridge(creds, "ladder", submit)
+    except _WireError as exc:
+        if exc.code != "MT5_WRITE_UNCERTAIN":
+            raise
+        result = {"_request_id": exc.request_id, "results": [], "reason": str(exc)}
+
+    # A missing reply never proves rejection. Do not retry a write automatically.
+    rows = result.get("results")
+    if not isinstance(rows, list) or len(rows) != count:
+        rows = [{} for _ in orders]
+    ok, failed, seen = [], [], set()
+    submitted, notional = Decimal(0), Decimal(0)
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("index") != i:
+            row = {}
+        ticket = _normalize_ticket(row.get("ticket"))
+        status = row.get("status")
+        detail = {"index": i, "price": _compact_decimal(prices[i]), "size": _compact_decimal(sizes[i])}
+        if (status == "accepted" and ticket and ticket not in seen
+                and row.get("retcode") in (10008, 10009)
+                and row.get("price") == orders[i]["price"] and row.get("volume") == orders[i]["volume"]):
+            seen.add(ticket)
+            ok.append(dict(detail, ticket=ticket))
+            submitted += sizes[i]
+            notional += prices[i] * sizes[i]
+        else:
+            if status not in ("rejected", "not_attempted", "uncertain"):
+                status = "uncertain"
+            failed.append(dict(detail, status=status, retcode=row.get("retcode"),
+                               error=sanitize_error_message(str(row.get("message") or result.get("reason")
+                                                                or "Unverified acknowledgement"))))
+    uncertain = sum(r["status"] == "uncertain" for r in failed)
+    summary = CanonicalLadderResult(
+        symbol=native, side=side,
+        distribution=str(request.get("distribution") or "half_gaussian"),
+        requested_order_count=count, submitted_order_count=len(ok),
+        requested_volume=_compact_decimal(requested_size),
+        submitted_volume=_compact_decimal(submitted), batch_count=0,
+        verified=not failed, partial=bool(ok and failed),
+        status="success" if not failed else ("partial" if ok else "failed"),
+        accepted_child_count=len(ok), uncertain_child_count=uncertain,
+        rejected_child_count=sum(r["status"] == "rejected" for r in failed),
+        not_attempted_child_count=sum(r["status"] == "not_attempted" for r in failed),
+        omitted_order_count=len(failed) or None,
+        child_order_ids=[r["ticket"] for r in ok],
+        exchange_reason=("Uncertain result. Reconcile before retry." if uncertain else
+                         "; ".join(dict.fromkeys(r["error"] for r in failed))[:400] or None),
     )
+    data = {"ok": ok, "failed": failed, "request_id": result["_request_id"],
+            "vwap": _compact_decimal(notional / submitted) if submitted else None}
+    response = dict(operation="ladder", exchange=name, account=creds["alias"], ladder=summary, data=data)
+    if not ok or uncertain:
+        return make_failure(**response,
+                            code="MT5_WRITE_UNCERTAIN" if uncertain else "LADDER_SUBMIT_FAILED",
+                            message=(f"{len(ok)} accepted, {uncertain} uncertain. Reconcile request "
+                                     f"{result['_request_id']} before retry." if uncertain else
+                                     "No ladder orders accepted."))
+    return make_success(**response)
 
 
 def _execute_close_position(creds: Dict[str, Any], request: Dict[str, Any]) -> CanonicalResponse:
     expected = _tickets_from_request(request)
     single = _normalize_ticket(request.get("ticket") or request.get("exchange_order_id"))
+    if request.get("volume") not in (None, "") or request.get("size") not in (None, ""):
+        return _fail("close_position", creds["alias"], "NOT_IMPLEMENTED", "Partial aggregate closure requires a separate confirmed allocation.")
     symbol = str(request.get("symbol") or "").strip()
     side = str(request.get("side") or "").strip().lower()
     if expected:
@@ -1896,7 +1640,9 @@ def _tickets_from_request(request: Dict[str, Any]) -> List[str]:
     if isinstance(raw, (str, int)):
         raw = [raw]
     out = [_normalize_ticket(item) for item in raw]
-    return [item for item in out if item]
+    if any(item is None for item in out) or len(set(out)) != len(out):
+        raise _OrderError("Invalid or duplicate confirmed position tickets", "INVALID_TICKET")
+    return out
 
 
 def _filter_position_group(rows: List[Any], symbol: str, side: str) -> List[Dict[str, Any]]:
@@ -1961,6 +1707,8 @@ def _execute_group_position_op(
 
     try:
         payload = _with_bridge(creds, operation, _op)
+    except _WireError:
+        raise
     except _OrderError as exc:
         return _fail(operation, creds["alias"], exc.code, str(exc))
     ok_n = len(payload.get("ok") or [])
@@ -2003,7 +1751,9 @@ def _execute_set_tpsl(creds: Dict[str, Any], request: Dict[str, Any], operation:
     if raw_price is None:
         raw_price = request.get("tp") if operation == "set_tp" else request.get("sl")
     try:
-        value = 0.0 if raw_price in (None, "", "0") else float(raw_price)
+        if raw_price in (None, ""):
+            raise ValueError("Explicit price or zero required")
+        value = float(raw_price)
     except (TypeError, ValueError):
         return _fail(operation, creds["alias"], "INVALID_PRICE", "Price must be numeric.")
     symbol = str(request.get("symbol") or "").strip()
@@ -2054,23 +1804,12 @@ def _execute_cancel_order(creds: Dict[str, Any], request: Dict[str, Any]) -> Can
 
 
 def _normalize_ticket(value: Any) -> Optional[str]:
-    if value in (None, ""):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
-    if isinstance(value, bool):
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,20}", text) or not 0 < int(text) < 2**64:
         return None
-    if isinstance(value, float):
-        return None
-    if isinstance(value, int):
-        return str(value)
-    text = str(value).strip().strip('"')
-    if not text:
-        return None
-    if text.isdigit():
-        return str(int(text))
-    try:
-        return str(int(text))
-    except (TypeError, ValueError):
-        return None
+    return str(int(text))
 
 
 def _filter_pending_group(rows: List[Any], symbol: str, side: str) -> List[Dict[str, Any]]:
@@ -2110,6 +1849,8 @@ def _execute_cancel_orders(creds: Dict[str, Any], request: Dict[str, Any], opera
         raw_tickets = [raw_tickets]
     expected = [_normalize_ticket(item) for item in raw_tickets]
     expected = [item for item in expected if item]
+    if len(expected) != len(raw_tickets) or len(set(expected)) != len(expected):
+        return _fail(operation, creds["alias"], "INVALID_TICKET", "Invalid or duplicate confirmed order tickets.")
     if not expected:
         return _fail(
             operation,
@@ -2122,30 +1863,34 @@ def _execute_cancel_orders(creds: Dict[str, Any], request: Dict[str, Any], opera
     async def _op(bridge, _raw, _verified):
         orders = await bridge.get_orders()
         live = _filter_pending_group(list(orders or []), symbol, side)
+        # Infer type from confirmed live tickets, not from side alone.
+        chosen = [item for item in live if item["ticket"] in expected_set]
+        chosen_types = {item["display_type"] for item in chosen}
+        if len(chosen_types) == 1:
+            live = [item for item in live if item["display_type"] in chosen_types]
         live_keys = [_normalize_ticket(item["ticket"]) for item in live]
         live_keys = [key for key in live_keys if key]
         if set(live_keys) != expected_set:
             raise _OrderError("Pending group changed. Confirm again.", "GROUP_CHANGED")
-        cancelled: List[str] = []
-        failed: List[Dict[str, Any]] = []
-        for item in live:
-            key = _normalize_ticket(item["ticket"])
-            try:
-                await bridge.cancel_order(key)
-                if key:
-                    cancelled.append(key)
-            except Exception as exc:  # noqa: BLE001
-                failed.append(
-                    {
-                        "ticket": key,
-                        "error": sanitize_error_message(str(exc)),
-                        "retcode": getattr(exc, "error_code", None),
-                    }
-                )
+        result = await bridge.cancel_orders(live_keys)
+        fresh = await bridge.get_orders()
+        remaining = {_normalize_ticket(row.get("ticket")) for row in fresh}
+        cancelled, failed = [], []
+        result_rows = result.get("results") or []
+        by_ticket = {_normalize_ticket(row.get("ticket")): row for row in result_rows}
+        for key in live_keys:
+            row = by_ticket.get(key) or {}
+            if row.get("status") == "accepted" and key not in remaining:
+                cancelled.append(key)
+            else:
+                failed.append({"ticket": key, "error": str(row.get("message") or "Cancellation unverified"),
+                               "retcode": row.get("retcode")})
         return {"cancelled": cancelled, "failed": failed}
 
     try:
         payload = _with_bridge(creds, operation, _op)
+    except _WireError:
+        raise
     except _OrderError as exc:
         return _fail(operation, creds["alias"], exc.code, str(exc))
     cancelled = list(payload.get("cancelled") or [])
@@ -2213,13 +1958,16 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         return _fail("", account, "INVALID_REQUEST", "Missing 'operation'.")
     if not account:
         return _fail(operation, "", "MISSING_ACCOUNT", "Missing 'account'.")
-    creds = _lookup_account(account)
+    try:
+        creds = _lookup_account(account)
+    except _OrderError as exc:
+        return _fail(operation, account, exc.code, str(exc))
     if creds is None:
         return _fail(
             operation,
             account,
             "ACCOUNT_NOT_FOUND",
-            "Set MT5_<ALIAS>_ACCOUNT (optional PASSWORD/SERVER/PORT).",
+            "Set MT5_<ALIAS>_ACCOUNT in the installation-local .env.",
         )
     unimplemented = {
         "market_immediate": "Not implemented for MT5.",
@@ -2227,6 +1975,14 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
     if operation in unimplemented:
         return _fail(operation, creds["alias"], "NOT_IMPLEMENTED", unimplemented[operation])
     try:
+        if operation == "get_request_status":
+            target = str(request.get("request_id") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", target):
+                return _fail(operation, creds["alias"], "INVALID_REQUEST", "Request ID required")
+            async def _status(bridge, _raw, _verified):
+                return await bridge.command("GET_REQUEST_STATUS", {"request_id": target})
+            data = _with_bridge(creds, operation, _status)
+            return make_success(operation=operation, exchange=name, account=creds["alias"], data=data)
         if operation == "balance":
             return _execute_balance(creds)
         if operation in {"positions_orders", "positions_management"}:
@@ -2256,6 +2012,9 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         if operation in {"open_orders", "list_orders", "pending_orders"}:
             return _execute_positions(creds, "positions_orders")
         return _fail(operation, creds["alias"], "NOT_IMPLEMENTED", "Not implemented yet.")
+    except _WireError as exc:
+        return make_failure(operation=operation, exchange=name, account=creds["alias"], code=exc.code,
+                            message=sanitize_error_message(str(exc)), data={"request_id": exc.request_id})
     except _IdentityError as exc:
         return _fail(operation, creds["alias"], getattr(exc, "code", None) or "ACCOUNT_IDENTITY_UNVERIFIED", str(exc))
     except _OrderError as exc:
