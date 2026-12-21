@@ -588,14 +588,18 @@ def _sign_request(
 def _signed_get(
     credentials: Dict[str, Any],
     path_with_query: str,
+    *,
+    preserve_envelope: bool = False,
 ) -> Any:
-    """GET against the Ondo Perps REST API with the signed API-key headers.
-
-    ``path_with_query`` includes any query string and is signed verbatim
-    (the server validates the signature against path+query, not path
-    alone).
-    """
-    return _signed_request(credentials, method="GET", path_with_query=path_with_query, body="")
+    """Issue a signed GET, optionally retaining pagination metadata."""
+    kwargs = {
+        "method": "GET",
+        "path_with_query": path_with_query,
+        "body": "",
+    }
+    if preserve_envelope:
+        kwargs["preserve_envelope"] = True
+    return _signed_request(credentials, **kwargs)
 
 
 def _signed_request(
@@ -604,6 +608,7 @@ def _signed_request(
     method: str,
     path_with_query: str,
     body: str,
+    preserve_envelope: bool = False,
 ) -> Any:
     """Issue a signed request to Ondo Perps and return the parsed JSON.
 
@@ -674,6 +679,12 @@ def _signed_request(
                 message=f"Ondo Perps API transport error on {path_with_query}: {type(exc).__name__}: {exc}",
                 safe_response=f"{type(exc).__name__}: {exc}"[:500],
             ) from exc
+    if preserve_envelope:
+        return _parse_response(
+            raw_text,
+            path=path_with_query,
+            preserve_envelope=True,
+        )
     return _parse_response(raw_text, path=path_with_query)
 
 
@@ -727,7 +738,12 @@ class OndoSubmitFailure(RuntimeError):
         super().__init__(message)
 
 
-def _parse_response(raw_text: str, *, path: str) -> Any:
+def _parse_response(
+    raw_text: str,
+    *,
+    path: str,
+    preserve_envelope: bool = False,
+) -> Any:
     """Parse an Ondo Perps response body.
 
     Ondo wraps successful payloads in ``{"success": true, "result": …}``
@@ -769,6 +785,8 @@ def _parse_response(raw_text: str, *, path: str) -> Any:
                 message=error_message,
                 safe_response=safe_raw[:500],
             )
+        if preserve_envelope:
+            return payload
         return payload.get("result")
     # If the server returned a bare object/array (some endpoints), accept
     # it verbatim rather than failing.
@@ -1043,10 +1061,7 @@ def _positions_orders(account: str) -> CanonicalResponse:
 
     try:
         positions_payload = _signed_get(credentials, _PATH_PERPS_POSITIONS)
-        orders_payload = _signed_get(
-            credentials,
-            f"{_PATH_PERPS_ORDERS}?status=open",
-        )
+        orders_payload = _fetch_open_orders_snapshot(credentials)
     except OndoHTTPError as exc:
         return _map_http_error_to_failure(exc, operation="positions_orders", account=account)
     except Exception as exc:  # noqa: BLE001
@@ -1059,8 +1074,20 @@ def _positions_orders(account: str) -> CanonicalResponse:
         )
 
     market_metadata = _safe_fetch_market_metadata(credentials)
-    stop_protections = _safe_fetch_stop_protections(credentials)
-    positions = _normalize_positions(positions_payload, market_metadata, stop_protections)
+    try:
+        stop_protections = _safe_fetch_stop_protections(credentials)
+    except Exception as exc:
+        return make_failure(
+            operation="positions_orders",
+            exchange=name,
+            account=account,
+            code="PROTECTIONS_UNAVAILABLE",
+            message=_redact(sanitize_error_message(str(exc))),
+        )
+
+    positions = _normalize_positions(
+        positions_payload, market_metadata, stop_protections
+    )
     order_groups = _normalize_open_orders(orders_payload, market_metadata)
     open_order_count = _count_open_orders(orders_payload)
     return make_success(
@@ -1143,7 +1170,7 @@ def _normalize_positions(
         # (Ondo's position rows don't carry them). Look them up by
         # (symbol, direction); fall through to None if the helper
         # couldn't fetch the snapshot or there's no active trigger.
-        protection = (stop_protections or {}).get((symbol, direction)) or {}
+        protection = (stop_protections or {}).get((market.upper(), direction)) or {}
         tp_text = protection.get("tp") if isinstance(protection, dict) else None
         sl_text = protection.get("sl") if isinstance(protection, dict) else None
         positions.append(
@@ -1199,6 +1226,16 @@ def _decimal_text_quantized(value: Optional[Decimal], places: int) -> str:
     return _format_decimal_places(value, places)
 
 
+def _is_group_cancellable_order(row: Dict[str, Any]) -> bool:
+    return (
+        row.get("status") in RESTING_ORDER_STATUSES
+        and row.get("type") == "limit"
+        and row.get("closePosition") is not True
+        and row.get("reduceOnly") is not True
+        and not row.get("stopOrderType")
+    )
+
+
 def _normalize_open_orders(
     payload: Any,
     market_metadata: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -1219,24 +1256,25 @@ def _normalize_open_orders(
         if not isinstance(row, dict):
             continue
         status = str(row.get("status") or "").strip().lower()
-        if status not in RESTING_ORDER_STATUSES:
+        if not _is_group_cancellable_order(row):
             continue
         market = str(row.get("market") or "").strip()
         symbol = _symbol_from_market(market)
         side = str(row.get("side") or "").strip().lower()
         if side not in {"buy", "sell"}:
             continue
-        size = _decimal_or_none(row.get("size")) or Decimal("0")
+        size = _remaining_order_size(row)
         price = _decimal_or_none(row.get("price")) or Decimal("0")
         if size <= 0 or price <= 0:
             continue
-        key = (symbol, side)
+        key = (market.upper(), side)
         entry = bucket.setdefault(
             key,
             {
                 "symbol": symbol,
                 "side": side,
                 "order_count": 0,
+                "order_ids": [],
                 "total_size": Decimal("0"),
                 "notional": Decimal("0"),
                 "min_price": None,
@@ -1245,6 +1283,19 @@ def _normalize_open_orders(
                 "exchange_instrument": market.upper() or None,
             },
         )
+        oid = row.get("orderId")
+
+        if (
+            not isinstance(oid, str)
+            or not oid.strip()
+            or oid != oid.strip()
+            or oid in entry["order_ids"]
+        ):
+            raise _open_order_snapshot_failure(
+                "invalid canonical order identity"
+            )
+
+        entry["order_ids"].append(oid)
         entry["order_count"] += 1
         entry["total_size"] += size
         entry["notional"] += size * price
@@ -1256,7 +1307,8 @@ def _normalize_open_orders(
             entry["max_price"] = price
 
     groups: List[CanonicalOrderGroup] = []
-    for (symbol, side), entry in sorted(bucket.items()):
+    for (_native_market, side), entry in sorted(bucket.items()):
+        symbol = entry["symbol"]
         total_size = entry["total_size"]
         notional = entry["notional"]
         vwap = (notional / total_size) if total_size > 0 else Decimal("0")
@@ -1270,6 +1322,7 @@ def _normalize_open_orders(
                 vwap=_decimal_text_quantized(vwap, price_places),
                 min_price=_decimal_text_quantized(entry["min_price"] or Decimal("0"), price_places),
                 max_price=_decimal_text_quantized(entry["max_price"] or Decimal("0"), price_places),
+                order_ids=sorted(entry["order_ids"]),
                 exchange_instrument=entry.get("exchange_instrument") or None,
             )
         )
@@ -1307,39 +1360,87 @@ def _safe_fetch_market_metadata(credentials: Dict[str, Any]) -> Dict[str, Dict[s
 def _safe_fetch_stop_protections(
     credentials: Dict[str, Any],
 ) -> Dict[Tuple[str, str], Dict[str, Optional[str]]]:
-    """Return ``{(symbol, direction): {"tp": str|None, "sl": str|None}}``.
+    """Return validated position protections or raise on unavailable data."""
 
-    Ondo's position rows do NOT carry TP/SL prices — protective
-    triggers live in a separate ``/v1/perps/stop_order`` listing that
-    is keyed by ``(market, positionDirection)``. We fetch that listing
-    here and surface the prices on the canonical ``Position.tp`` /
-    ``.sl`` fields so the wizard's Positions Management and Positions
-    & Orders screens render them inline (instead of "TP: —").
+    payload = _signed_get(
+        credentials,
+        _STOP_ORDER_PATH,
+        preserve_envelope=True,
+    )
 
-    A transient failure returns an empty mapping; ``_normalize_positions``
-    handles this by leaving ``tp`` / ``sl`` as ``None``, which is the
-    correct rendering for "no active trigger".
-    """
-    try:
-        payload = _signed_get(credentials, _STOP_ORDER_PATH)
-    except Exception:  # noqa: BLE001
-        return {}
-    if not isinstance(payload, list):
-        return {}
-    protections: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {}
-    for entry in payload:
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise _open_order_snapshot_failure(
+            "invalid protection response envelope"
+        )
+
+    page_info = payload.get("pageInfo")
+
+    if page_info is not None:
+        if not isinstance(page_info, dict) or page_info.get("nextCursor"):
+            raise _open_order_snapshot_failure(
+                "unhandled protection pagination"
+            )
+
+    rows = payload.get("result")
+
+    if not isinstance(rows, list):
+        raise _open_order_snapshot_failure(
+            "invalid protection list"
+        )
+
+    protections = {}
+
+    for entry in rows:
         if not isinstance(entry, dict):
-            continue
-        market = str(entry.get("market") or "").strip()
-        direction = str(entry.get("positionDirection") or "").strip().lower()
+            raise _open_order_snapshot_failure(
+                "invalid protection record"
+            )
+
+        market = str(entry.get("market") or "").strip().upper()
+        direction = str(
+            entry.get("positionDirection") or ""
+        ).strip().lower()
+
         if not market or direction not in {"long", "short"}:
-            continue
-        symbol = _symbol_from_market(market)
-        tp_raw = entry.get("takeProfit")
-        sl_raw = entry.get("stopLoss")
-        tp_text = _format_protection_price(tp_raw)
-        sl_text = _format_protection_price(sl_raw)
-        protections[(symbol, direction)] = {"tp": tp_text, "sl": sl_text}
+            raise _open_order_snapshot_failure(
+                "invalid protection identity"
+            )
+
+        key = (market, direction)
+
+        if key in protections:
+            raise _open_order_snapshot_failure(
+                "duplicate protection identity"
+            )
+
+        normalized = {}
+
+        for field, label in (
+            ("takeProfit", "tp"),
+            ("stopLoss", "sl"),
+        ):
+            if field not in entry:
+                raise _open_order_snapshot_failure(
+                    "missing protection price field"
+                )
+
+            raw = entry[field]
+
+            if raw is None or str(raw).strip().lower() in {"", "null"}:
+                normalized[label] = None
+                continue
+
+            value = _decimal_or_none(raw)
+
+            if value is None or not value.is_finite() or value <= 0:
+                raise _open_order_snapshot_failure(
+                    "invalid protection price"
+                )
+
+            normalized[label] = _format_protection_price(raw)
+
+        protections[key] = normalized
+
     return protections
 
 
@@ -1371,12 +1472,17 @@ def _format_protection_price(value: Any) -> Optional[str]:
 
 def _count_open_orders(payload: Any) -> int:
     if not isinstance(payload, list):
-        return 0
+        raise _open_order_snapshot_failure("invalid count input")
+
+    for row in payload:
+        if not isinstance(row, dict):
+            raise _open_order_snapshot_failure("invalid count row")
+
     return sum(
         1
         for row in payload
-        if isinstance(row, dict)
-        and str(row.get("status") or "").strip().lower() in RESTING_ORDER_STATUSES
+        if str(row.get("status") or "").strip().lower()
+        in RESTING_ORDER_STATUSES
     )
 
 
@@ -1677,6 +1783,27 @@ def _resolve_market_metadata(
             code="INSTRUMENT_RESOLUTION_UNAVAILABLE",
             message=_redact(sanitize_error_message(str(exc))),
         )
+    native_matches = {
+        str(record.get("market") or "").strip().upper()
+        for record in markets.values()
+        if isinstance(record, dict)
+        and _symbol_from_market(
+            str(record.get("market") or "")
+        ) == symbol
+    }
+
+    if len(native_matches) > 1 and symbol not in native_matches:
+        return None, make_failure(
+            operation="",
+            exchange=name,
+            account="",
+            code="AMBIGUOUS_INSTRUMENT",
+            message=(
+                f"Multiple native markets match '{symbol}'. "
+                "An explicit native instrument is required."
+            ),
+        )
+
     metadata = markets.get(symbol)
     if metadata is None:
         return None, make_failure(
@@ -1724,45 +1851,258 @@ def _align_size(value: Decimal, metadata: Dict[str, Any]) -> Decimal:
 # --- Open orders / positions snapshots (for verification) -------------------
 
 
-def _fetch_open_orders_snapshot(credentials: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Return the open-orders list from ``GET /v1/perps/orders?status=open``.
-
-    Ondo's ``?status=open`` endpoint can transiently rate-limit
-    (HTTP 429 ``too_many_requests``) immediately after a heavy batch
-    submission. Callers that need a robust view for verification
-    should prefer :func:`_fetch_orders_for_verification`, which falls
-    back to the unfiltered ``/v1/perps/orders`` endpoint on 429.
-    """
-    payload = _signed_get(credentials, f"{_PATH_PERPS_ORDERS}?status=open")
-    return payload if isinstance(payload, list) else []
+def _open_order_snapshot_failure(message: str):
+    return OndoSubmitFailure(
+        outcome=OndoSubmitOutcome.MALFORMED_RESPONSE,
+        message=f"Ondo Perps open-order snapshot incomplete: {message}",
+        safe_response="Open-order snapshot integrity failure",
+    )
 
 
-def _fetch_orders_for_verification(credentials: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Return an orders snapshot suitable for post-write verification.
+def _fetch_open_order_count(credentials: Dict[str, Any]) -> int:
+    payload = _signed_get(
+        credentials,
+        "/v1/counts/orders",
+        preserve_envelope=True,
+    )
 
-    Prefers the filtered ``?status=open`` endpoint and falls back to
-    the unfiltered ``/v1/perps/orders`` listing whenever the filtered
-    endpoint rate-limits us (HTTP 429 ``too_many_requests``) — a real
-    scenario after a heavy batch POST. The unfiltered endpoint is
-    larger but always available, and the verification logic only cares
-    about whether specific IDs are present, so we filter client-side
-    down to resting orders.
-    """
-    try:
-        return _fetch_open_orders_snapshot(credentials)
-    except OndoHTTPError as exc:
-        if exc.status != 429:
-            raise
-    payload = _signed_get(credentials, _PATH_PERPS_ORDERS)
-    if not isinstance(payload, list):
-        return []
-    resting: List[Dict[str, Any]] = []
-    for order in payload:
-        if not isinstance(order, dict):
-            continue
-        if str(order.get("status") or "").strip().lower() in RESTING_ORDER_STATUSES:
-            resting.append(order)
-    return resting
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise _open_order_snapshot_failure("invalid count envelope")
+
+    result = payload.get("result")
+    perps = result.get("perps") if isinstance(result, dict) else None
+    count = perps.get("open") if isinstance(perps, dict) else None
+
+    if type(count) is not int or count < 0:
+        raise _open_order_snapshot_failure("invalid exchange count")
+
+    return count
+
+
+def _remaining_order_size(row: Dict[str, Any]) -> Decimal:
+    size = _decimal_or_none(row.get("size"))
+    filled = _decimal_or_none(row.get("filledSize"))
+
+    if size is None or filled is None:
+        raise _open_order_snapshot_failure("missing order quantity")
+
+    if not size.is_finite() or not filled.is_finite():
+        raise _open_order_snapshot_failure("non-finite order quantity")
+
+    if size <= 0 or filled < 0 or filled > size:
+        raise _open_order_snapshot_failure("invalid order quantity")
+
+    return size - filled
+
+
+def _fetch_open_order_pages(
+    credentials: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Retrieve all active statuses with independent cursor pagination."""
+
+    rows = []
+    seen_ids = set()
+
+    for requested_status in ("open", "pending", "untriggered"):
+        cursor = None
+        seen_cursors = set()
+
+        while True:
+            query = {
+                "status": requested_status,
+                "limit": 1000,
+            }
+
+            if cursor is not None:
+                query["cursor"] = cursor
+
+            path = (
+                f"{_PATH_PERPS_ORDERS}?"
+                + urllib.parse.urlencode(query)
+            )
+
+            payload = _signed_get(
+                credentials,
+                path,
+                preserve_envelope=True,
+            )
+
+            if (
+                not isinstance(payload, dict)
+                or payload.get("success") is not True
+            ):
+                raise _open_order_snapshot_failure(
+                    "invalid active-order response envelope"
+                )
+
+            page = payload.get("result")
+            page_info = payload.get("pageInfo")
+
+            if not isinstance(page, list):
+                raise _open_order_snapshot_failure(
+                    "invalid active-order result"
+                )
+
+            if not isinstance(page_info, dict):
+                raise _open_order_snapshot_failure(
+                    "missing active-order pagination metadata"
+                )
+
+            for row in page:
+                if not isinstance(row, dict):
+                    raise _open_order_snapshot_failure(
+                        "invalid active-order row"
+                    )
+
+                oid = row.get("orderId")
+
+                if (
+                    not isinstance(oid, str)
+                    or not oid.strip()
+                    or oid in seen_ids
+                ):
+                    raise _open_order_snapshot_failure(
+                        "missing or duplicate active-order identity"
+                    )
+
+                market = row.get("market")
+
+                if (
+                    not isinstance(market, str)
+                    or not market.strip()
+                ):
+                    raise _open_order_snapshot_failure(
+                        "invalid native market identity"
+                    )
+
+                if row.get("side") not in {"buy", "sell"}:
+                    raise _open_order_snapshot_failure(
+                        "invalid active-order side"
+                    )
+
+                if row.get("status") != requested_status:
+                    raise _open_order_snapshot_failure(
+                        "order status does not match requested filter"
+                    )
+
+                if row.get("closePosition") is True:
+                    # Position-level triggers may have no fixed size.
+                    # Their execution quantity depends on the position.
+
+                    if row.get("type") not in {
+                        "stopMarket",
+                        "takeProfitMarket",
+                    }:
+                        raise _open_order_snapshot_failure(
+                            "invalid position-level protection type"
+                        )
+
+                    trigger = _decimal_or_none(
+                        row.get("triggerPrice")
+                    )
+
+                    if (
+                        trigger is None
+                        or not trigger.is_finite()
+                        or trigger <= 0
+                    ):
+                        raise _open_order_snapshot_failure(
+                            "invalid protection trigger price"
+                        )
+
+                    if row.get("size") is not None:
+                        _remaining_order_size(row)
+                    else:
+                        filled = _decimal_or_none(
+                            row.get("filledSize")
+                        )
+
+                        if (
+                            filled is None
+                            or not filled.is_finite()
+                            or filled != 0
+                        ):
+                            raise _open_order_snapshot_failure(
+                                "invalid unsized protection fill"
+                            )
+                else:
+                    _remaining_order_size(row)
+
+                if _is_group_cancellable_order(row):
+                    price = _decimal_or_none(row.get("price"))
+
+                    if (
+                        price is None
+                        or not price.is_finite()
+                        or price <= 0
+                    ):
+                        raise _open_order_snapshot_failure(
+                            "invalid cancellable limit price"
+                        )
+
+                    if _remaining_order_size(row) <= 0:
+                        raise _open_order_snapshot_failure(
+                            "invalid cancellable remaining quantity"
+                        )
+
+                seen_ids.add(oid)
+                rows.append(row)
+
+            next_cursor = page_info.get("nextCursor")
+
+            if next_cursor is None or next_cursor == "":
+                break
+
+            if (
+                not isinstance(next_cursor, str)
+                or not next_cursor.strip()
+                or next_cursor in seen_cursors
+                or not page
+            ):
+                raise _open_order_snapshot_failure(
+                    "invalid or repeated active-order cursor"
+                )
+
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+    return rows
+
+
+def _fetch_open_orders_snapshot(
+    credentials: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Retrieve and reconcile the complete open perpetual-order snapshot."""
+    for attempt in range(3):
+        before = _fetch_open_order_count(credentials)
+        orders = _fetch_open_order_pages(credentials)
+        after = _fetch_open_order_count(credentials)
+
+        if before == after == len(orders):
+            return orders
+
+        if attempt < 2:
+            time.sleep(0.5 * (attempt + 1))
+
+    raise _open_order_snapshot_failure(
+        f"count reconciliation failed: before={before}, "
+        f"retrieved={len(orders)}, after={after}"
+    )
+
+
+def _fetch_orders_for_verification(
+    credentials: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Return a complete reconciled snapshot for post-write verification."""
+    for attempt in range(3):
+        try:
+            return _fetch_open_orders_snapshot(credentials)
+        except OndoHTTPError as exc:
+            if exc.status != 429 or attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+    raise _open_order_snapshot_failure("verification unavailable")
 
 
 def _verify_snapshot_with_backoff(
@@ -1825,6 +2165,13 @@ def _order_matches(
     if status not in RESTING_ORDER_STATUSES:
         return False
     if price is not None:
+        if str(order.get("type") or "").lower() != "limit":
+            return False
+        if row_is_protective := (
+            order.get("closePosition") is True
+            or bool(order.get("stopOrderType"))
+        ):
+            return False
         order_price = _decimal_or_none(order.get("price"))
         if order_price != price:
             return False
@@ -1865,10 +2212,21 @@ def _positions_management(account: str) -> CanonicalResponse:
             code="ONDOPERPS_ERROR",
             message=_redact(sanitize_error_message(str(exc))),
         )
+    try:
+        protections = _safe_fetch_stop_protections(credentials)
+    except Exception as exc:
+        return make_failure(
+            operation="positions_management",
+            exchange=name,
+            account=account,
+            code="PROTECTIONS_UNAVAILABLE",
+            message=_redact(sanitize_error_message(str(exc))),
+        )
+
     positions = _normalize_positions(
         positions_payload,
         _safe_fetch_market_metadata(credentials),
-        _safe_fetch_stop_protections(credentials),
+        protections,
     )
     return make_success(
         operation="positions_management",
@@ -2144,9 +2502,6 @@ def _new_order(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                         price=submitted_price,
                         size=submitted_volume,
                     ):
-                        verified = True
-                    else:
-                        # ID is present and resting; close enough.
                         verified = True
                     break
 
@@ -2887,11 +3242,63 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         and not failed_orders
         and not volume_uncertain
     ):
+        from collections import Counter
+
         target_set = set(raw_child_order_ids)
-        fetch = lambda: _fetch_orders_for_verification(credentials)
+
+        expected_children = Counter(
+            (
+                str(child["market"]),
+                str(child["side"]).lower(),
+                Decimal(str(child["price"])),
+                Decimal(str(child["size"])),
+            )
+            for child in child_orders
+        )
+
+        def fetch_verified_children():
+            snapshot = _fetch_orders_for_verification(credentials)
+
+            matching = [
+                row for row in snapshot
+                if str(row.get("orderId") or "") in target_set
+            ]
+
+            if len(matching) != len(target_set):
+                return []
+
+            actual_children = Counter()
+
+            for row in matching:
+                if not _is_group_cancellable_order(row):
+                    return []
+
+                price = _decimal_or_none(row.get("price"))
+                size = _decimal_or_none(row.get("size"))
+
+                if (
+                    price is None or size is None
+                    or not price.is_finite()
+                    or not size.is_finite()
+                    or price <= 0 or size <= 0
+                ):
+                    return []
+
+                actual_children[(
+                    str(row.get("market") or ""),
+                    str(row.get("side") or "").lower(),
+                    price,
+                    size,
+                )] += 1
+
+            if actual_children != expected_children:
+                return []
+
+            return matching
+
         verified = _verify_snapshot_with_backoff(
             credentials,
-            fetch,
+            fetch_verified_children,
             target_set,
         )
 
@@ -3371,17 +3778,66 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
 
     target_ids: List[str] = []
     non_target_ids: List[str] = []
+
     for order in pre_orders:
-        if not isinstance(order, dict):
-            continue
-        if str(order.get("market") or "") != metadata["market"]:
-            continue
-        if str(order.get("side") or "").lower() != requested_side:
-            non_target_ids.append(str(order.get("orderId") or ""))
-            continue
         oid = str(order.get("orderId") or "").strip()
-        if oid:
+
+        if not oid:
+            return make_failure(
+                operation="cancel_order_group",
+                exchange=name,
+                account=account,
+                code="INVALID_ORDER_ID",
+                message="Open-order snapshot contains an invalid identity.",
+            )
+
+        matches = (
+            str(order.get("market") or "").upper()
+            == str(metadata["market"]).upper()
+            and str(order.get("side") or "").lower()
+            == requested_side
+            and _is_group_cancellable_order(order)
+        )
+
+        if matches:
             target_ids.append(oid)
+        else:
+            non_target_ids.append(oid)
+
+    if "order_ids" in request:
+        expected_ids = request["order_ids"]
+
+        valid_ids = (
+            isinstance(expected_ids, (list, tuple))
+            and bool(expected_ids)
+            and all(
+                isinstance(oid, str)
+                and bool(oid.strip())
+                and oid == oid.strip()
+                for oid in expected_ids
+            )
+        )
+
+        if (
+            not valid_ids
+            or len(set(expected_ids)) != len(expected_ids)
+            or len(set(target_ids)) != len(target_ids)
+            or set(expected_ids) != set(target_ids)
+        ):
+            return make_failure(
+                operation="cancel_order_group",
+                exchange=name,
+                account=account,
+                code="CANCELLATION_SCOPE_CHANGED",
+                message=(
+                    "Confirmed order IDs do not match "
+                    "the current exchange snapshot. "
+                    "No cancellation submitted."
+                ),
+            )
+
+        # Only explicitly confirmed identities may be sent.
+        target_ids = list(expected_ids)
 
     if not target_ids:
         return make_failure(
@@ -3413,12 +3869,12 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
     # them as success-equivalent (the verification step confirms
     # absence from the post-snapshot).
     #
-    # Chunking into 50-ID slices keeps the URL comfortably under any
-    # proxy/CDN limit (≈1.7kB at 32-char IDs) while still being ~4×
-    # fewer requests than per-order DELETE for a 200-order book. This
+    # Use the documented native cancellation batch limit.
+    # Never exceed _CANCEL_BATCH_LIMIT order IDs per request. This
     # also avoids Ondo's per-account rate limiter, which started
     # returning ``too_many_requests`` after ~30 sequential DELETEs.
     cancelled_count = 0
+    rate_limited = False
     partial = False
     status_code = ""
     status_message = ""
@@ -3435,6 +3891,7 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
             status_code = "CANCEL_FAILED"
             if exc.status == 429 or "too_many_requests" in exc.body or "rate" in exc.body.lower():
                 status_code = "RATE_LIMITED"
+                rate_limited = True
             status_message = _redact(sanitize_error_message(exc.body or f"HTTP {exc.status}"))
             batches.append({
                 "submitted": len(chunk),
@@ -3455,58 +3912,161 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
             })
             break
 
-        successful = response.get("successfulCancels") if isinstance(response, dict) else None
-        failed = response.get("failedCancels") if isinstance(response, dict) else None
-        successful_ids: List[str] = []
+        successful = (
+            response.get("successfulCancels")
+            if isinstance(response, dict) else None
+        )
+        failed = (
+            response.get("failedCancels")
+            if isinstance(response, dict) else None
+        )
+
+        submitted_ids = set(chunk)
+        acknowledged_ids = set()
+        successful_ids = set()
         already_gone = 0
-        if isinstance(successful, list):
-            for entry in successful:
-                if isinstance(entry, dict):
+        invalid_ack = False
+        rejected_count = 0
+
+        if not isinstance(successful, list) or not isinstance(failed, list):
+            invalid_ack = True
+        else:
+            for entries, accepted in (
+                (successful, True),
+                (failed, False),
+            ):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        invalid_ack = True
+                        continue
+
                     oid = str(entry.get("orderId") or "").strip()
-                    if oid:
-                        successful_ids.append(oid)
-            cancelled_count += len(successful_ids)
-        if isinstance(failed, list):
-            for entry in failed:
-                if not isinstance(entry, dict):
-                    continue
-                err_code = str(entry.get("errorCode") or entry.get("error") or "").lower()
-                # ``order_already_cancelled`` / ``order_not_in_cancellable_state``
-                # / ``order_already_filled`` — the order is already gone from
-                # the book, so we count it as a verified success.
-                if any(token in err_code for token in (
-                    "already_cancelled", "already_canceled",
-                    "not_in_cancellable_state", "already_filled",
-                    "order_not_found",
-                )):
-                    already_gone += 1
+
+                    if (
+                        oid not in submitted_ids
+                        or oid in acknowledged_ids
+                    ):
+                        invalid_ack = True
+                        continue
+
+                    acknowledged_ids.add(oid)
+
+                    if accepted:
+                        successful_ids.add(oid)
+                        continue
+
+                    err_code = str(
+                        entry.get("errorCode")
+                        or entry.get("error")
+                        or ""
+                    ).lower()
+
+                    if any(token in err_code for token in (
+                        "already_cancelled",
+                        "already_canceled",
+                        "not_in_cancellable_state",
+                        "already_filled",
+                        "order_not_found",
+                    )):
+                        already_gone += 1
+                    else:
+                        rejected_count += 1
+
+        if acknowledged_ids != submitted_ids:
+            invalid_ack = True
+
+        cancelled_count += len(successful_ids)
+
+        batch_ok = not invalid_ack and rejected_count == 0
+
         batches.append({
             "submitted": len(chunk),
             "accepted": len(successful_ids) + already_gone,
-            "ok": True,
-            "successful_cancels": len(successful_ids) if isinstance(successful, list) else 0,
-            "failed_cancels": len(failed) if isinstance(failed, list) else 0,
+            "ok": batch_ok,
+            "successful_cancels": len(successful_ids),
+            "failed_cancels": (
+                len(failed) if isinstance(failed, list) else 0
+            ),
             "already_gone": already_gone,
         })
 
-    # Verify by re-fetching open orders with 429-backoff. The fetch
-    # helper transparently falls back to the unfiltered endpoint when
-    # the filtered ``?status=open`` snapshot is rate-limited, so a
-    # transient 429 never produces a false VERIFICATION_FAILED when
-    # the orders actually left the book.
-    post_orders: List[Dict[str, Any]] = []
+        if invalid_ack:
+            partial = True
+            status_code = "INVALID_CANCEL_ACK"
+            status_message = (
+                "Cancellation acknowledgement was incomplete or invalid."
+            )
+            break
+
+        if rejected_count:
+            partial = True
+            status_code = "CANCEL_REJECTED"
+            status_message = "One or more cancellation requests were rejected."
+            break
+
+    snapshot_available = False
+    remaining_target = len(target_ids)
+    confirmed_absent = 0
+    non_target_preserved = False
+
     try:
         post_orders = _fetch_orders_for_verification(credentials)
-    except Exception:  # noqa: BLE001
+
+        if not isinstance(post_orders, list):
+            raise _open_order_snapshot_failure(
+                "invalid cancellation verification snapshot"
+            )
+
+        post_ids = set()
+
+        for order in post_orders:
+            if not isinstance(order, dict):
+                raise _open_order_snapshot_failure(
+                    "invalid cancellation verification row"
+                )
+
+            oid = str(order.get("orderId") or "").strip()
+
+            if not oid or oid in post_ids:
+                raise _open_order_snapshot_failure(
+                    "invalid cancellation verification identity"
+                )
+
+            post_ids.add(oid)
+
+        snapshot_available = True
+
+        remaining_target = sum(
+            oid in post_ids for oid in target_ids
+        )
+        confirmed_absent = len(target_ids) - remaining_target
+
+        non_target_preserved = all(
+            oid in post_ids for oid in non_target_ids
+        )
+
+        if not non_target_preserved:
+            partial = True
+            status_code = "NON_TARGET_CHANGED"
+            status_message = (
+                "Non-target orders changed during cancellation; "
+                "exact-scope verification could not be established."
+            )
+
+    except Exception:
         partial = True
-        if not status_code:
-            status_code = "VERIFY_UNAVAILABLE"
-            status_message = "Could not re-fetch open orders after cancellation."
-    post_ids = {str(order.get("orderId") or "") for order in post_orders if isinstance(order, dict)}
-    remaining_target = sum(1 for oid in target_ids if oid in post_ids)
-    confirmed_absent = len(target_ids) - remaining_target
-    non_target_preserved = all((oid in post_ids) for oid in non_target_ids if oid)
-    verified = remaining_target == 0 and non_target_preserved and not partial
+        status_code = "VERIFY_UNAVAILABLE"
+        status_message = (
+            "Post-cancellation snapshot unavailable. "
+            "Remaining order count is unverified."
+        )
+
+    verified = (
+        snapshot_available
+        and remaining_target == 0
+        and non_target_preserved
+        and not partial
+    )
 
     cancel_result = CanonicalCancelGroupResult(
         symbol=requested_symbol,
@@ -3520,6 +4080,10 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
         status="success" if verified else ("partial" if cancelled_count else "failed"),
         batch_count=len(batches),
         batches=batches or None,
+        requested_cancel_count=len(target_ids),
+        verified_cancel_count=confirmed_absent,
+        rate_limited=rate_limited,
+        exchange_reason=status_message or None,
     )
     if verified:
         return make_success(
@@ -4158,12 +4722,20 @@ def _position_state(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     sl_text: Optional[str] = None
     try:
         protections = _safe_fetch_stop_protections(credentials)
-        protection = protections.get((requested_symbol, direction)) or {}
+        protection = protections.get(
+            (str(metadata["market"]).upper(), direction)
+        ) or {}
         if isinstance(protection, dict):
             tp_text = protection.get("tp") or None
             sl_text = protection.get("sl") or None
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:
+        return make_failure(
+            operation="position_state",
+            exchange=name,
+            account=account,
+            code="PROTECTIONS_UNAVAILABLE",
+            message=_redact(sanitize_error_message(str(exc))),
+        )
 
     side_canonical = "long" if direction == "long" else "short"
     position = CanonicalPosition(

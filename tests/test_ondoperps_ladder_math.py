@@ -395,3 +395,123 @@ def test_unconfirmed_ladder_never_submits(offline_agent):
 
     assert result.error is not None
     submit.assert_not_called()
+
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "reordered",
+        "price",
+        "size",
+        "market",
+        "side",
+        "missing",
+        "protective",
+        "duplicate",
+    ],
+)
+def test_ondo_ladder_real_verification(monkeypatch, change):
+    import socket
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("Live network access prohibited")
+
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
+    monkeypatch.setattr(O, "_signed_request", blocked)
+    monkeypatch.setattr(O.time, "sleep", lambda _: None)
+
+    monkeypatch.setattr(
+        O, "_lookup_credentials",
+        lambda account: {"offline": True},
+    )
+
+    monkeypatch.setattr(
+        O, "_resolve_market_metadata",
+        lambda *args: (metadata(), None),
+    )
+
+    posted = []
+    batch_sizes = []
+    verification_calls = []
+
+    def fake_post(credentials, path, payload):
+        assert path.endswith("/batch")
+
+        chunk = payload["orders"]
+        batch_sizes.append(len(chunk))
+
+        added = []
+
+        for child in chunk:
+            oid = f"mock-{len(posted)}"
+
+            posted.append({
+                **child,
+                "orderId": oid,
+                "status": "open",
+                "filledSize": "0",
+                "closePosition": False,
+                "reduceOnly": False,
+            })
+
+            added.append({"orderId": oid})
+
+        return {
+            "addedOrders": added,
+            "failedOrders": [],
+        }
+
+    def fake_snapshot(credentials):
+        verification_calls.append(True)
+
+        rows = [dict(row) for row in posted]
+
+        if change == "reordered":
+            rows.reverse()
+        elif change == "price":
+            rows[0]["price"] = "999"
+        elif change == "size":
+            rows[0]["size"] = "999"
+        elif change == "market":
+            rows[0]["market"] = "BTC-USD.P"
+        elif change == "side":
+            rows[0]["side"] = "sell"
+        elif change == "missing":
+            rows.pop()
+        elif change == "protective":
+            rows[0]["reduceOnly"] = True
+        elif change == "duplicate":
+            rows.append(dict(rows[0]))
+
+        return rows
+
+    monkeypatch.setattr(O, "_signed_post", fake_post)
+
+    monkeypatch.setattr(
+        O, "_fetch_orders_for_verification", fake_snapshot
+    )
+
+    result = O._ladder(
+        "offline-test",
+        confirmed_test_request(
+            order_count=45,
+            total_volume="100",
+        ),
+    )
+
+    assert batch_sizes == [20, 20, 5]
+    assert len(posted) == 45
+    assert verification_calls
+
+    assert result.ladder is not None
+
+    expected_verified = change in {"none", "reordered"}
+
+    assert result.ladder.verified is expected_verified
+
+    if expected_verified:
+        assert result.success
+        assert result.error is None

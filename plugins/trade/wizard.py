@@ -3953,7 +3953,21 @@ class TradeWizard:
             data = response.data if isinstance(getattr(response, "data", None), dict) else {}
             pending = (data or {}).get("pending_orders")
             state.cancel["_pending"] = list(pending) if isinstance(pending, list) else []
-            lines.append(f"Open orders: {response.open_order_count or 0}")
+            count = response.open_order_count
+            grouped = sum(g.order_count for g in order_groups)
+            complete = (
+                type(count) is int and count >= grouped
+                and response.order_groups is not None
+                and not (response.data or {}).get('orders_partial')
+            )
+            if complete:
+                lines.append(f"Open orders: {count}")
+                if count != grouped:
+                    lines.append(f"Grouped orders: {grouped}")
+                    lines.append(f"Other active orders: {count - grouped}")
+            else:
+                lines.append("Open orders: unavailable (partial)")
+                lines.append(f"Reported grouped orders: {grouped}")
             if order_groups:
                 lines.append("")
                 for group in order_groups:
@@ -3975,7 +3989,11 @@ class TradeWizard:
                 if lines and not lines[-1]:
                     lines.pop()
             else:
-                lines.append("No open orders.")
+                lines.append(
+                    "No open orders."
+                    if complete and count == 0
+                    else "No cancellable order groups."
+                )
         else:
             err_code = response.error.code if response.error else "POSITIONS_ORDERS_UNAVAILABLE"
             err_msg = response.error.message if response.error else "Open orders unavailable."
@@ -4023,6 +4041,53 @@ class TradeWizard:
         )
         if not getattr(response, "success", False):
             return None
+        if exchange.lower() == "ondoperps":
+            groups = response.order_groups
+            count = response.open_order_count
+            data = response.data or {}
+
+            if groups is None or data.get("orders_partial"):
+                return None
+
+            if type(count) is not int or count < 0:
+                return None
+
+            if count < sum(g.order_count for g in groups):
+                return None
+
+            matching = [
+                g for g in groups
+                if str(g.symbol).strip().upper()
+                == symbol.upper()
+                and str(g.side).strip().lower() == side
+            ]
+
+            if len(matching) != 1:
+                return None
+
+            group = matching[0]
+
+            if (
+                str(group.symbol).strip() != symbol
+                or str(group.display_type or "").upper() != "LIMIT"
+                or (
+                    order_type
+                    and order_type.upper() != "LIMIT"
+                )
+                or getattr(group, "reduce_only", False)
+                or str(
+                    getattr(group, "classification", "") or ""
+                ).lower() not in ("", "entry_limit")
+                or type(group.order_count) is not int
+                or group.order_count <= 0
+                or not str(
+                    getattr(group, "exchange_instrument", "") or ""
+                ).strip()
+            ):
+                return None
+
+            return group
+
         for group in response.order_groups or []:
             if str(getattr(group, "symbol", "")).strip() != symbol:
                 continue
@@ -4035,9 +4100,71 @@ class TradeWizard:
             return group
         return None
 
+    @staticmethod
+    def _ondo_cancel_fingerprint(group):
+        if group is None:
+            return None
+
+        ids = getattr(group, "order_ids", None)
+
+        if not isinstance(ids, (list, tuple)) or not ids:
+            return None
+
+        if any(
+            not isinstance(i, str)
+            or not i.strip()
+            or i != i.strip()
+            for i in ids
+        ):
+            return None
+
+        if ids is not None:
+            ids = tuple(sorted(ids))
+
+            if (
+                len(ids) != group.order_count
+                or len(set(ids)) != len(ids)
+            ):
+                return None
+
+        return (
+            str(group.symbol),
+            str(group.side),
+            str(group.display_type),
+            str(group.exchange_instrument),
+            int(group.order_count),
+            str(group.total_size),
+            str(group.vwap),
+            str(group.min_price),
+            str(group.max_price),
+            ids,
+        )
+
     def _render_cancel_confirm(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
         group = self._cancel_group_details(chat_key)
+
+        if str(state.exchange or "").lower() == "ondoperps":
+            fingerprint = self._ondo_cancel_fingerprint(group)
+
+            if fingerprint is None:
+                state.cancel.pop("_ondo_cancel_snapshot", None)
+                state.state = "cancel_group_confirm"
+
+                return Screen(
+                    text=(
+                        "Cancellation scope unavailable or ambiguous. "
+                        "No cancellation submitted. "
+                        "Refresh the order list and review again."
+                    ),
+                    buttons=[
+                        [_button_row(*BUTTON_BACK),
+                         _button_row(*BUTTON_EXIT)],
+                    ],
+                    state="cancel_group_confirm",
+                )
+
+            state.cancel["_ondo_cancel_snapshot"] = fingerprint
         symbol = str(state.cancel.get("symbol") or "").strip()
         side = str(state.cancel.get("side") or "").strip().lower()
         side_label = "Buy" if side == "buy" else "Sell" if side == "sell" else side.title()
@@ -4050,6 +4177,10 @@ class TradeWizard:
             f"{_direction_emoji(side)} {symbol} {side}",
         ]
         if group is not None:
+            if str(state.exchange or "").lower() == "ondoperps":
+                lines.append(
+                    f"Instrument: {group.exchange_instrument}"
+                )
             state.cancel["order_count"] = int(getattr(group, "order_count", 0) or 0)
             lines.extend([
                 "",
@@ -4307,6 +4438,38 @@ class TradeWizard:
         progress = state.cancel.get("on_progress")
         if callable(progress):
             request["on_progress"] = progress
+        if str(state.exchange or "").lower() == "ondoperps":
+            expected = state.cancel.get("_ondo_cancel_snapshot")
+
+            try:
+                group = self._cancel_group_details(chat_key)
+                current = self._ondo_cancel_fingerprint(group)
+            except Exception:
+                current = None
+
+            if expected is None or current is None or current != expected:
+                state.cancel.pop("_ondo_cancel_snapshot", None)
+                self._invalidate_list_screens(chat_key)
+
+                return Screen(
+                    text=(
+                        "Orders changed or cancellation scope unavailable. "
+                        "No cancellation submitted. "
+                        "Refresh and confirm again."
+                    ),
+                    buttons=[
+                        [_button_row(*BUTTON_BACK),
+                         _button_row(*BUTTON_EXIT)],
+                    ],
+                    state="cancel_group_confirm",
+                )
+
+            request["symbol"] = str(group.exchange_instrument)
+            request["order_ids"] = list(expected[-1])
+
+            # Prevent reuse of an already consumed confirmation.
+            state.cancel.pop("_ondo_cancel_snapshot", None)
+
         self._invalidate_list_screens(chat_key)
         response: CanonicalResponse = self._desk.execute(request)
         state.state = "cancel_result"
@@ -4322,7 +4485,7 @@ class TradeWizard:
             remaining = int(result.remaining_target_count or 0)
             failed = max(0, remaining)
             status = str(result.status or "").strip().lower()
-            verified = bool(result.verified) and remaining == 0 and targeted > 0
+            verified = bool(response.success) and bool(result.verified) and not result.partial and remaining == 0 and targeted > 0
             if status == "dry_run":
                 title = "🧪 Cancellation Preview"
             elif verified and targeted > 0 and cancelled > 0:
@@ -4466,12 +4629,30 @@ class TradeWizard:
             if self._pending_orders_unimplemented(response):
                 lines.append("Pending orders: not implemented")
             else:
-                lines.append(f"Open orders: {response.open_order_count or 0}")
+                count = response.open_order_count
+                grouped = sum(g.order_count for g in order_groups)
+                complete = (
+                    type(count) is int and count >= grouped
+                    and response.order_groups is not None
+                    and not (response.data or {}).get('orders_partial')
+                )
+                if complete:
+                    lines.append(f"Open orders: {count}")
+                    if count != grouped:
+                        lines.append(f"Grouped orders: {grouped}")
+                        lines.append(f"Other active orders: {count - grouped}")
+                else:
+                    lines.append("Open orders: unavailable (partial)")
+                    lines.append(f"Reported grouped orders: {grouped}")
                 if order_groups:
                     for group in order_groups:
                         lines.append(_order_group_summary_line(group))
                 else:
-                    lines.append("No open orders.")
+                    lines.append(
+                        "No open orders."
+                        if complete and count == 0
+                        else "No reported order groups."
+                    )
 
             text = "\n".join(lines).rstrip()
         else:

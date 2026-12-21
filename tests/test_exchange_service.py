@@ -1798,3 +1798,120 @@ def test_lighter_actual_cancellation_registration(monkeypatch):
 
     assert agent.execute(request) is sentinel
     assert calls == [request]
+
+
+
+class OndoCancellationDesk(CancellationDesk):
+
+    def execute(self, request):
+        if request["operation"] == "cancel_order_group":
+            assert request["exchange"] == "ondoperps"
+            return super().execute(request)
+
+        original = dict(request)
+        original["exchange"] = "bulk"
+
+        response = super().execute(original)
+
+        groups = []
+
+        for row in response.order_groups:
+            ids = [
+                f"{request['account']}-{row.side}-{i}"
+                for i in range(row.order_count)
+            ]
+
+            if getattr(self, "replace_identity", False):
+                if ids:
+                    ids[0] += "-replacement"
+
+            groups.append(replace(
+                row,
+                exchange_instrument="HYPE-USD.P",
+                order_ids=ids,
+            ))
+
+        return replace(
+            response,
+            exchange="ondoperps",
+            order_groups=groups,
+            open_order_count=sum(
+                row.order_count for row in groups
+            ),
+        )
+
+
+def ondo_cancellation_fixture():
+    desk = OndoCancellationDesk()
+
+    accounts = discover_accounts(
+        desk, "ondoperps"
+    )
+
+    snapshot = collect_positions_orders(
+        desk, "ondoperps", accounts
+    )
+
+    group = next(
+        g for g in snapshot.orders
+        if g.side == "sell"
+    )
+
+    return desk, accounts, snapshot, group
+
+
+def test_ondo_aggregate_exact_id_forwarding():
+    desk, accounts, snapshot, group = (
+        ondo_cancellation_fixture()
+    )
+
+    assert cancellation_scope_safe(snapshot, group)
+
+    text = execute_group_cancellation(
+        desk,
+        "ondoperps",
+        accounts,
+        group,
+        cancellation_fingerprint(group),
+    )
+
+    assert len(desk.writes) == 2
+
+    expected = {
+        "amiroo": 112,
+        "dramiroo": 75,
+    }
+
+    for request in desk.writes:
+        alias = request["account"]
+
+        assert request["symbol"] == "HYPE-USD.P"
+        assert request["side"] == "sell"
+
+        assert request["order_ids"] == [
+            f"{alias}-sell-{i}"
+            for i in range(expected[alias])
+        ]
+
+    assert "Verified cancelled orders: 187/187" in text
+
+
+def test_ondo_aggregate_replacement_blocks_write():
+    desk, accounts, snapshot, group = (
+        ondo_cancellation_fixture()
+    )
+
+    fingerprint = cancellation_fingerprint(group)
+
+    desk.replace_identity = True
+
+    text = execute_group_cancellation(
+        desk,
+        "ondoperps",
+        accounts,
+        group,
+        fingerprint,
+    )
+
+    assert desk.writes == []
+    assert "Orders changed" in text

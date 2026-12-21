@@ -373,3 +373,107 @@ def test_mt5_hedged_cancellation_controls_enabled():
 
     assert "Cancellation unavailable" not in html
     assert writes == []
+
+
+
+def ondo_web_environment():
+    row = group()
+    row.exchange_instrument = "BTC-USD.P"
+
+    desk, state, writes = environment(
+        [row], exchange="ondoperps"
+    )
+
+    return desk, state, writes, row
+
+
+def test_ondo_web_exact_id_forwarding():
+    desk, state, writes, row = (
+        ondo_web_environment()
+    )
+
+    request, count = W.prepare_group_cancellation(
+        desk, form(exchange="ondoperps")
+    )
+
+    assert count == 2
+
+    message, result = W.execute_group_cancellation(
+        desk, request
+    )
+
+    assert len(writes) == 1
+
+    assert writes[0]["symbol"] == "BTC-USD.P"
+    assert writes[0]["order_ids"] == ["a", "b"]
+    assert writes[0]["dry_run"] is False
+
+    assert "_web_cancel_snapshot" not in writes[0]
+
+    assert result.verified
+    assert message == "Cancellation verified"
+
+
+def test_ondo_web_replacement_blocks_write():
+    desk, state, writes, row = (
+        ondo_web_environment()
+    )
+
+    request, count = W.prepare_group_cancellation(
+        desk, form(exchange="ondoperps")
+    )
+
+    row.order_ids = ["a", "replacement"]
+
+    message, result = W.execute_group_cancellation(
+        desk, request
+    )
+
+    assert writes == []
+    assert result is None
+    assert "scope changed" in message.lower()
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        None,
+        [],
+        ["a"],
+        ["a", "a"],
+        ["a", None],
+        ["a", " b"],
+    ],
+)
+def test_ondo_web_invalid_ids_block_confirmation(ids):
+    desk, state, writes, row = (
+        ondo_web_environment()
+    )
+
+    row.order_ids = ids
+
+    with pytest.raises(ValueError):
+        W.prepare_group_cancellation(
+            desk, form(exchange="ondoperps")
+        )
+
+    assert writes == []
+
+
+def test_ondo_web_native_market_change_blocks_write():
+    desk, state, writes, row = (
+        ondo_web_environment()
+    )
+
+    request, count = W.prepare_group_cancellation(
+        desk, form(exchange="ondoperps")
+    )
+
+    row.exchange_instrument = "BTC-USDC.P"
+
+    message, result = W.execute_group_cancellation(
+        desk, request
+    )
+
+    assert writes == []
+    assert result is None

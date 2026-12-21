@@ -561,6 +561,22 @@ def futures_order_groups(response):
         + read_fields([("Open orders", count)])
     )
 
+    if groups is not None:
+        grouped = sum(g.order_count for g in groups)
+        data = getattr(response, "data", None) or {}
+        if (
+            type(count) is int
+            and count >= grouped
+            and not data.get("orders_partial")
+        ):
+            if count != grouped:
+                content += read_fields([
+                    ("Grouped orders", grouped),
+                    ("Other active orders", count - grouped),
+                ])
+        else:
+            content += "<p>Order count unavailable or partial.</p>"
+
     if groups is None:
         return content + '<p>Order details unavailable.</p>'
 
@@ -3109,6 +3125,22 @@ def non_mt5_cancellation_snapshot(desk, selection, symbol, side):
 
     order_ids = getattr(row, "order_ids", None)
 
+    if str(selection.get("exchange") or "").lower() == "ondoperps":
+        if (
+            not isinstance(order_ids, (list, tuple))
+            or not order_ids
+            or any(
+                not isinstance(oid, str)
+                or not oid.strip()
+                or oid != oid.strip()
+                for oid in order_ids
+            )
+            or not str(
+                getattr(row, "exchange_instrument", "") or ""
+            ).strip()
+        ):
+            raise ValueError("Incomplete OndoPerps order identities")
+
     if order_ids is not None:
         order_ids = tuple(sorted(str(x) for x in order_ids))
 
@@ -3123,6 +3155,7 @@ def non_mt5_cancellation_snapshot(desk, selection, symbol, side):
         str(getattr(row, "vwap", None)),
         str(getattr(row, "min_price", None)),
         str(getattr(row, "max_price", None)),
+        str(getattr(row, "exchange_instrument", None)),
     )
 
 
@@ -3188,6 +3221,10 @@ def execute_group_cancellation(desk, request):
 
     live = dict(request)
     live.pop("_web_cancel_snapshot")
+
+    if str(live.get("exchange") or "").lower() == "ondoperps":
+        live["order_ids"] = list(expected[2])
+        live["symbol"] = expected[-1]
 
     return _original_execute_group_cancellation(
         desk, live

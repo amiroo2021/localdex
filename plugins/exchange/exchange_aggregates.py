@@ -423,6 +423,8 @@ class ExchangeSnapshot:
     orders: list
     position_failures: list
     order_failures: list
+    reported_open_order_count: int = 0
+    order_count_complete: bool = False
 
 
 def collect_positions_orders(desk, exchange, accounts):
@@ -430,6 +432,8 @@ def collect_positions_orders(desk, exchange, accounts):
     orders = {}
     position_failures = []
     order_failures = []
+    reported_open_order_count = 0
+    order_count_complete = True
 
     for account in accounts:
         try:
@@ -439,11 +443,13 @@ def collect_positions_orders(desk, exchange, accounts):
         except Exception:
             position_failures.append(account)
             order_failures.append(account)
+            order_count_complete = False
             continue
 
         if not response.success:
             position_failures.append(account)
             order_failures.append(account)
+            order_count_complete = False
             continue
 
         data = response.data or {}
@@ -462,6 +468,12 @@ def collect_positions_orders(desk, exchange, accounts):
             in {"NOT_IMPLEMENTED", "UNSUPPORTED"}
         ):
             order_failures.append(account)
+
+        reported = getattr(response, 'open_order_count', None)
+        if type(reported) is int and reported >= 0:
+            reported_open_order_count += reported
+        else:
+            order_count_complete = False
 
         for row in response.positions or []:
             symbol = str(field_value(row, "symbol") or "")
@@ -533,6 +545,8 @@ def collect_positions_orders(desk, exchange, accounts):
         orders=[orders[k] for k in sorted(orders)],
         position_failures=position_failures,
         order_failures=order_failures,
+        reported_open_order_count=reported_open_order_count,
+        order_count_complete=order_count_complete and not order_failures,
     )
 
 
@@ -594,14 +608,32 @@ def render_positions_orders(snapshot):
             exchange_pnl_summary(snapshot)
         ),
         "",
-        f"Open orders: {sum(g.count for g in snapshot.orders)}",
-        "",
     ])
+
+    grouped_count = sum(g.count for g in snapshot.orders)
+    reported_count = snapshot.reported_open_order_count
+    count_complete = (
+        snapshot.order_count_complete
+        and not snapshot.order_failures
+        and reported_count >= grouped_count
+    )
+    if count_complete:
+        lines.append(f"Open orders: {reported_count}")
+        if reported_count != grouped_count:
+            lines.append(f"Grouped orders: {grouped_count}")
+            lines.append(
+                f"Other active orders: "
+                f"{reported_count - grouped_count}"
+            )
+    else:
+        lines.append("Open orders: unavailable (partial)")
+        lines.append(f"Reported grouped orders: {grouped_count}")
+    lines.append("")
 
     if not snapshot.orders:
         lines.append(
-            "No reported orders."
-            if snapshot.order_failures
+            "No reported order groups."
+            if not count_complete or reported_count > 0
             else "No open orders."
         )
 
@@ -1213,6 +1245,48 @@ def execute_group_cancellation(
                 "order_type": current.display_type,
                 "dry_run": False,
             })
+
+            if str(exchange).lower() == "ondoperps":
+                rows = [
+                    row for owner, row in expected.members
+                    if owner == account
+                ]
+
+                ids = (
+                    field_value(rows[0], "order_ids")
+                    if len(rows) == 1 else None
+                )
+
+                instrument = (
+                    field_value(rows[0], "exchange_instrument")
+                    if len(rows) == 1 else None
+                )
+
+                valid = (
+                    isinstance(ids, (list, tuple))
+                    and bool(ids)
+                    and len(ids) == expected.count
+                    and all(
+                        isinstance(oid, str)
+                        and bool(oid.strip())
+                        and oid == oid.strip()
+                        for oid in ids
+                    )
+                    and len(set(ids)) == len(ids)
+                    and isinstance(instrument, str)
+                    and bool(instrument.strip())
+                )
+
+                if not valid:
+                    lines.append(
+                        f"⚠️ {account_name(account)}: "
+                        "Incomplete confirmed order identities; stopped."
+                    )
+                    stopped = True
+                    break
+
+                request["order_ids"] = list(ids)
+                request["symbol"] = instrument
 
             attempted_accounts += 1
 
