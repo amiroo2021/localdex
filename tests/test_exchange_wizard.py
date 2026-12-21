@@ -145,7 +145,7 @@ def test_price_prompt():
 
     text, markup = wizard.position_price_screen(state)
 
-    assert "Enter Set TP price:" in text
+    assert "Enter Set TP price (0 to remove):" in text
     assert state.screen == "position_price"
 
 

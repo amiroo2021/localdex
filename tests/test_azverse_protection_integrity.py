@@ -230,10 +230,6 @@ def handler(monkeypatch):
         }),
     )
 
-    monkeypatch.setattr(
-        az, "_is_dry_run",
-        Mock(return_value=False),
-    )
 
     monkeypatch.setattr(
         az.time, "sleep", Mock()

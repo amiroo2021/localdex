@@ -1496,9 +1496,11 @@ def parse_position_price(value):
     if (
         price is None
         or not price.is_finite()
-        or price <= 0
+        or price < 0
     ):
-        raise ValueError("Enter a positive, finite price.")
+        raise ValueError(
+            "Enter a positive, finite price or 0 to remove protection."
+        )
 
     return price
 
@@ -1613,6 +1615,12 @@ def prepare_protection_plan(
 ):
     price = parse_position_price(price)
 
+    if price == 0:
+        operation = {
+            "set_tp": "remove_tp",
+            "set_sl": "remove_sl",
+        }.get(operation, operation)
+
     targets = build_protection_targets(exchange, group)
 
     arguments = {
@@ -1640,6 +1648,9 @@ def prepare_protection_plan(
             "Protection plan rejected. "
             + "; ".join(reasons)
         )
+
+    if operation in {"remove_tp", "remove_sl"}:
+        return preliminary
 
     ticks = fetch_ticks_for_plan(desk, preliminary)
 
@@ -1718,12 +1729,19 @@ def execute_protection(
         max_concurrency=1,
     )
 
+    removal = plan.operation in {"remove_tp", "remove_sl"}
+    action = (
+        "Remove TP" if plan.operation == "remove_tp"
+        else "Remove SL" if plan.operation == "remove_sl"
+        else OPERATIONS[operation]
+    )
+
     lines = [
-        OPERATIONS[operation] + " Result",
+        action + " Result",
         "",
         f"Exchange: {exchange}",
         f"Instrument: {group.symbol}",
-        f"Price: {price}",
+        "New protection: -" if removal else f"Price: {price}",
         "",
     ]
 

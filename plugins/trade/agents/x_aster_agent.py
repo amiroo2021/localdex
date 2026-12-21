@@ -2081,53 +2081,6 @@ def _ladder_execution_result(
     )
 
 
-def _handle_ladder_dry_run(account, request):
-    credentials = _require_credentials(account)
-
-    position_mode = _get_position_mode(credentials)
-
-    children = _confirmed_children(
-        request, position_mode
-    )
-
-    _preflight_confirmed_ladder(
-        credentials,
-        children,
-        request["confirmed_plan"]["instrument"],
-    )
-
-    result = CanonicalLadderResult(
-        symbol=str(request["symbol"]),
-        side=str(request["side"]),
-        distribution=str(request["distribution"]),
-        requested_order_count=len(children),
-        submitted_order_count=0,
-        requested_volume=_format_decimal(
-            request["total_volume"]
-        ),
-        submitted_volume="0",
-        batch_count=0,
-        verified=False,
-        status="dry_run",
-        accepted_child_count=0,
-        not_attempted_child_count=len(children),
-    )
-
-    return make_success(
-        "ladder",
-        name,
-        account,
-        ladder=result,
-        data={
-            "dry_run": True,
-            "execution": "batch",
-            "native_batch_size": NATIVE_BATCH_SIZE,
-            "planned_batches": (
-                len(children) + NATIVE_BATCH_SIZE - 1
-            ) // NATIVE_BATCH_SIZE,
-            "children": children,
-        },
-    )
 
 
 def execute(request: Mapping[str, Any]):
@@ -2175,9 +2128,11 @@ def execute(request: Mapping[str, Any]):
             )
 
         if operation == "ladder":
-            if request.get("dry_run") is True:
-                return _handle_ladder_dry_run(
-                    account, request
+            if request.get("dry_run", False) is not False:
+                return make_failure(
+                    operation, name, account,
+                    "DRY_RUN_UNSUPPORTED",
+                    "Simulation is unsupported. No order was submitted.",
                 )
 
             _assert_writes_enabled()
@@ -2195,9 +2150,11 @@ def execute(request: Mapping[str, Any]):
             "set_tp",
             "set_sl",
         }:
-            if _truth(request.get("dry_run")):
-                raise RuntimeError(
-                    "ASTER_DRY_RUN_NO_WRITES"
+            if request.get("dry_run", False) is not False:
+                return make_failure(
+                    operation, name, account,
+                    "DRY_RUN_UNSUPPORTED",
+                    "Simulation is unsupported. No order was submitted.",
                 )
 
             _assert_writes_enabled()

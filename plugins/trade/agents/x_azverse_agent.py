@@ -7,8 +7,8 @@ module and are redacted from all errors.
 
 Read operations: balance, positions/orders, instrument catalog, and
 market price. Writes are limited to limit ``new_order``, per-order ``cancel_order_group``,
-and limit ``ladder``, plus position close/TP/SL. Live POSTs require ``AZVERSE_WRITE_ENABLED=1``
-and ``AZVERSE_DRY_RUN=0``; otherwise Confirm is dry-run only. Close-all
+and limit ``ladder``, plus position close/TP/SL. Mutation requests execute live using account credentials.
+Explicit simulation requests are rejected. Close-all
 and cancel-all endpoints are never used.
 """
 
@@ -334,12 +334,6 @@ def _falsey(value: Any) -> bool:
     return str(value or "").strip().lower() in {"0", "false", "no", "off", "live"}
 
 
-def _is_dry_run(request: Optional[Mapping[str, Any]] = None) -> bool:
-    if isinstance(request, Mapping) and "dry_run" in request:
-        return bool(request.get("dry_run"))
-    if not _truthy(os.environ.get("AZVERSE_WRITE_ENABLED", "")):
-        return True
-    return not _falsey(os.environ.get("AZVERSE_DRY_RUN", "1"))
 
 
 def _looks_rate_limited(text: Any) -> bool:
@@ -1336,19 +1330,6 @@ def _handle_new_order(account: str, request: Mapping[str, Any]):
     reduce_only = _truthy(request.get("reduce_only") or request.get("reduceOnly"))
     if reduce_only:
         body["reduceOnly"] = True
-    result = CanonicalOrderResult(
-        symbol=display,
-        side=side,
-        order_type=order_type,
-        requested_volume=_format_decimal(volume),
-        requested_price=_format_decimal(price) if price is not None else "",
-        submitted_volume=_format_decimal(volume),
-        submitted_price=_format_decimal(price) if price is not None else "",
-        verified=False,
-        status="dry_run",
-    )
-    if _is_dry_run(request):
-        return make_success(operation, name, credentials["account"], order=result, data={"dry_run": True, "native_symbol": native, "client_order_id": client_id})
     try:
         _write_journal({"exec_id": exec_id, "kind": "new_order", "account": credentials["account"], "client_ids": [client_id], "body": body})
         payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=body)
@@ -1454,14 +1435,6 @@ def _handle_cancel_order_group(account: str, request: Mapping[str, Any]):
     try:
         rows = _fetch_open_orders(credentials)
         target_ids = _matching_open_ids(rows, symbol, side, order_type)
-        if _is_dry_run(request):
-            return make_failure(
-                operation,
-                name,
-                credentials["account"],
-                "AZVERSE_DRY_RUN",
-                f"AZverse writes are dry-run; {len(target_ids)} matching order(s) were not cancelled.",
-            )
         batches: List[Dict[str, Any]] = []
         for order_id in target_ids:
             _signed_request(credentials, "POST", ORDER_CANCEL_PATH, body={"orderId": order_id})
@@ -2104,24 +2077,6 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         return make_failure(operation, name, account, "INVALID_REQUEST", _redact(exc, credentials))
     submitted_volume = sum((Decimal(child["origQty"]) for child in children), Decimal("0"))
     display = _short_symbol(native)
-    if _is_dry_run(request):
-        result = CanonicalLadderResult(
-            symbol=display,
-            side=side,
-            distribution=distribution,
-            requested_order_count=order_count,
-            submitted_order_count=len(children),
-            requested_volume=_format_decimal(total_volume),
-            submitted_volume=_format_decimal(submitted_volume),
-            batch_count=0,
-            verified=False,
-            partial=False,
-            status="dry_run",
-            accepted_child_count=0,
-            child_order_ids=None,
-            batches=None,
-        )
-        return make_success(operation, name, credentials["account"], ladder=result, data={"dry_run": True, "children": children, "native_symbol": native})
     submission_mode = str(
         request.get("submission_mode")
         or os.environ.get("AZVERSE_LADDER_SUBMISSION_MODE")
@@ -2585,17 +2540,6 @@ def _handle_close_position(account: str, request: Mapping[str, Any]):
         "positionSide": "LONG" if side == "long" else "SHORT",
         "reduceOnly": True,
     }
-    action = CanonicalPositionActionResult(
-        operation=operation,
-        symbol=display,
-        verified=False,
-        status="dry_run",
-        current_side=side,
-        current_size=_format_decimal(size),
-        message="Close preview; no order was submitted.",
-    )
-    if _is_dry_run(request):
-        return make_success(operation, name, credentials["account"], position_action=action, data={"dry_run": True, "native_symbol": native})
     try:
         payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=body)
         order_id = _order_id_from_payload(payload)
@@ -2760,24 +2704,6 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
                 current_size=_format_decimal(size),
                 message="No Take Profit was set." if kind == "tp" else "No Stop Loss was set.",
             ),
-        )
-    if _is_dry_run(request):
-        return make_success(
-            operation,
-            name,
-            credentials["account"],
-            position_action=CanonicalPositionActionResult(
-                operation=operation,
-                symbol=display,
-                verified=False,
-                price=None if removing else _format_decimal(price),
-                removed=removing,
-                status="dry_run",
-                current_side=side,
-                current_size=_format_decimal(size),
-                message="Protection preview; no order was submitted.",
-            ),
-            data={"dry_run": True},
         )
     if removing and current is not None and other is not None:
         return make_failure(
@@ -2947,6 +2873,15 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
 def execute(request: Mapping[str, Any]):
     operation = str(request.get("operation") or "").strip().lower()
     account = str(request.get("account") or "").strip()
+    if operation in {
+        "new_order", "cancel_orders", "cancel_order_group",
+        "ladder", "close_position", "set_tp", "set_sl",
+    } and request.get("dry_run", False) is not False:
+        return make_failure(
+            operation, name, account,
+            "DRY_RUN_UNSUPPORTED",
+            "Simulation is unsupported. No order was submitted.",
+        )
     if operation == "balance":
         return _handle_balance(account)
     if operation == "positions_orders":

@@ -448,9 +448,11 @@ def test_position_price_validation():
     import pytest
 
     assert parse_position_price("66.73") == Decimal("66.73")
+    assert parse_position_price("0") == Decimal("0")
+    assert parse_position_price("0.000") == Decimal("0")
 
     for invalid in (
-        "", "0", "-1", "NaN", "Infinity", "abc"
+        "", "-1", "NaN", "Infinity", "abc"
     ):
         with pytest.raises(ValueError):
             parse_position_price(invalid)
@@ -676,6 +678,7 @@ def test_exchange_protection_request_contract(
         r["operation"] == operation
         and Decimal(r["price"]) == Decimal(price)
         and r["exchange"] == "bulk"
+        and r.get("dry_run") is False
         for r in requests
     )
 
@@ -1915,3 +1918,262 @@ def test_ondo_aggregate_replacement_blocks_write():
 
     assert desk.writes == []
     assert "Orders changed" in text
+
+
+@pytest.mark.parametrize(
+    "operation,removal_operation",
+    [
+        ("set_tp", "remove_tp"),
+        ("set_sl", "remove_sl"),
+    ],
+)
+def test_exchange_zero_protection_request(
+    operation, removal_operation
+):
+    class NoTickDesk(ProtectionDesk):
+        def execute(self, request):
+            assert request.get("operation") != "resolve_instrument"
+            return super().execute(request)
+
+    desk = NoTickDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    plan = prepare_protection_plan(
+        desk,
+        "bulk",
+        group,
+        operation,
+        Decimal("0"),
+    )
+
+    assert plan.operation == removal_operation
+    assert len(plan.targets) == 2
+
+    requests = [
+        build_request(plan, target)
+        for target in plan.targets
+    ]
+
+    assert {r["account"] for r in requests} == {
+        a.alias for a in group.accounts
+    }
+
+    assert all(
+        r["operation"] == operation
+        and r["price"] == "0"
+        and r["dry_run"] is False
+        for r in requests
+    )
+
+    assert not desk.writes
+
+
+@pytest.mark.parametrize(
+    "operation,opposite",
+    [
+        ("set_tp", "set_sl"),
+        ("set_sl", "set_tp"),
+    ],
+)
+def test_exchange_zero_protection_execution(
+    operation, opposite
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from plugins.trade.canonical import CanonicalPositionActionResult
+
+    class RemovalDesk(ProtectionDesk):
+        def execute(self, request):
+            op = request.get("operation")
+            account = request.get("account")
+
+            assert op != "resolve_instrument"
+
+            if op in {"set_tp", "set_sl"}:
+                assert request["price"] == "0"
+                assert request["dry_run"] is False
+
+                self.writes.append(dict(request))
+
+                self.protection[account][op] = None
+
+                return SimpleNamespace(
+                    success=True,
+                    data={},
+                    error=None,
+                    position_action=CanonicalPositionActionResult(
+                        operation=op,
+                        symbol=request["symbol"],
+                        verified=True,
+                        price=None,
+                        removed=True,
+                        status="success",
+                        current_side="long",
+                        message="Protection removed",
+                    ),
+                )
+
+            return super().execute(request)
+
+    desk = RemovalDesk()
+    accounts = discover_accounts(desk, "bulk")
+
+    for account in accounts:
+        desk.protection[account.alias] = {
+            "set_tp": "70000",
+            "set_sl": "50000",
+        }
+
+    snapshot = collect_positions_orders(
+        desk, "bulk", accounts
+    )
+
+    group = snapshot.positions[0]
+
+    expected_opposite = (
+        "50000" if opposite == "set_sl"
+        else "70000"
+    )
+
+    result = execute_position_operation(
+        desk,
+        "bulk",
+        accounts,
+        group,
+        position_fingerprint(group),
+        operation,
+        Decimal("0"),
+    )
+
+    assert len(desk.writes) == 2, result
+    assert "Confirmed positions: 2/2" in result, result
+
+    for account in group.accounts:
+        assert desk.protection[account.alias][operation] is None
+        assert (
+            desk.protection[account.alias][opposite]
+            == expected_opposite
+        )
+
+    assert (
+        "Remove TP Result" if operation == "set_tp"
+        else "Remove SL Result"
+    ) in result
+
+
+@pytest.mark.parametrize("exchange", ["azverse", "aster"])
+@pytest.mark.parametrize("operation", ["set_tp", "set_sl"])
+@pytest.mark.parametrize("price", ["0", "50"])
+def test_agent_live_protection_default(
+    monkeypatch, exchange, operation, price
+):
+    import importlib
+
+    agent = importlib.import_module(
+        f"plugins.trade.agents.x_{exchange}_agent"
+    )
+
+    monkeypatch.delenv(
+        f"{exchange.upper()}_WRITE_ENABLED",
+        raising=False,
+    )
+    monkeypatch.delenv(
+        f"{exchange.upper()}_DRY_RUN",
+        raising=False,
+    )
+
+    calls = []
+    sentinel = object()
+
+    def live_handler(*args, **kwargs):
+        calls.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(
+        agent, "_handle_set_protection", live_handler
+    )
+
+    request = {
+        "operation": operation,
+        "account": "test",
+        "symbol": "HYPE",
+        "side": "sell",
+        "price": price,
+    }
+
+    assert agent.execute(request) is sentinel
+    assert len(calls) == 1
+
+    # Legacy environment settings must not enable simulation.
+    monkeypatch.setenv(
+        f"{exchange.upper()}_WRITE_ENABLED", "0"
+    )
+    monkeypatch.setenv(
+        f"{exchange.upper()}_DRY_RUN", "1"
+    )
+
+    assert agent.execute(request) is sentinel
+    assert len(calls) == 2
+
+    # Explicit live requests remain supported.
+    assert agent.execute(
+        dict(request, dry_run=False)
+    ) is sentinel
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("exchange", ["azverse", "aster"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "new_order",
+        "ladder",
+        "cancel_orders",
+        "cancel_order_group",
+        "close_position",
+        "set_tp",
+        "set_sl",
+    ],
+)
+def test_agent_rejects_simulated_mutations(
+    monkeypatch, exchange, operation
+):
+    import importlib
+
+    agent = importlib.import_module(
+        f"plugins.trade.agents.x_{exchange}_agent"
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail(
+            "Simulation request reached a mutation handler"
+        )
+
+    for name in (
+        "_handle_new_order",
+        "_handle_ladder",
+        "_handle_ladder_live",
+        "_handle_cancel_order_group",
+        "_handle_close_position",
+        "_handle_set_protection",
+    ):
+        if hasattr(agent, name):
+            monkeypatch.setattr(agent, name, forbidden)
+
+    response = agent.execute({
+        "operation": operation,
+        "account": "test",
+        "symbol": "HYPE",
+        "side": "sell",
+        "price": "50",
+        "dry_run": True,
+    })
+
+    assert not response.success
+    assert response.error.code == "DRY_RUN_UNSUPPORTED"

@@ -343,6 +343,7 @@ def build_request(
         # the venue resolves its own market from the symbol it published.
         "symbol": target.symbol_for_write,
         "side": target.side,
+        "dry_run": False,
     }
     if target.chain:
         request["chain"] = target.chain

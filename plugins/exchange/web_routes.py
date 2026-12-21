@@ -202,7 +202,7 @@ def management_form(
 
     if operation in {"set_tp", "set_sl"}:
         body += (
-            '<label>Price '
+            '<label>Price (0 to remove) '
             '<input name="price" type="text" '
             'inputmode="decimal" maxlength="40" '
             'required></label> '
@@ -429,16 +429,24 @@ def prepare_management(desk, form):
 
             price = engine.parse_position_price(raw)
 
-            if not -15 <= price.adjusted() <= 15:
+            if price != 0 and not -15 <= price.adjusted() <= 15:
                 raise ValueError(
                     "Price outside supported range."
                 )
 
-            review += (
-                f"\n\n{POSITION_ACTIONS[action]}: {price}"
-                "\nApply this absolute price to every "
-                "listed account?"
-            )
+            if price == 0:
+                leg = "TP" if action == "set_tp" else "SL"
+                review += (
+                    f"\n\nRemove {leg}"
+                    f"\nNew {leg}: -"
+                    f"\nRemove {leg} from every listed account?"
+                )
+            else:
+                review += (
+                    f"\n\n{POSITION_ACTIONS[action]}: {price}"
+                    "\nApply this absolute price to every "
+                    "listed account?"
+                )
 
     return {
         "operation": AGGREGATE_CONFIRMATION,

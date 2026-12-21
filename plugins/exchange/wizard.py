@@ -457,6 +457,12 @@ class ExchangeWizard:
 
         operation = state.position_operation
         action = OPERATIONS[operation]
+        removal = (
+            operation in {"set_tp", "set_sl"}
+            and state.position_price == 0
+        )
+        if removal:
+            action = "Remove TP" if operation == "set_tp" else "Remove SL"
 
         lines = [
             "⚠️ Confirm " + action,
@@ -471,6 +477,13 @@ class ExchangeWizard:
             lines.append(
                 "Close 100% of each listed position?"
             )
+        elif removal:
+            leg = "TP" if operation == "set_tp" else "SL"
+            lines.extend([
+                f"New {leg}: -",
+                "",
+                f"Remove {leg} from every listed account?",
+            ])
         else:
             lines.extend([
                 f"{action} price: "
@@ -512,7 +525,7 @@ class ExchangeWizard:
                 state.snapshot,
                 state.selected_position,
             )
-            + f"\n\nEnter {action} price:"
+            + f"\n\nEnter {action} price (0 to remove):"
         )
 
         return text, InlineKeyboardMarkup([
@@ -539,7 +552,7 @@ class ExchangeWizard:
 
             price = parse_position_price(raw)
 
-            if price.adjusted() > 15 or price.adjusted() < -15:
+            if price != 0 and not -15 <= price.adjusted() <= 15:
                 raise ValueError("Price is outside the supported range.")
 
         except ValueError as exc:
