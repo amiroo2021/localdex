@@ -4948,7 +4948,7 @@ class TradeWizard:
                 )
             confirm_label = "Confirm Remove"
             title = "⚠️ Confirm Remove Take Profit"
-            new_line = f"Current TP: {current_tp}"
+            new_line = "New TP: -"
         else:
             confirm_label = "Confirm"
             title = "⚠️ Confirm Take Profit"
@@ -4996,7 +4996,7 @@ class TradeWizard:
                 )
             confirm_label = "Confirm Remove"
             title = "⚠️ Confirm Remove Stop Loss"
-            new_line = f"Current SL: {current_sl}"
+            new_line = "New SL: -"
         else:
             confirm_label = "Confirm"
             title = "⚠️ Confirm Stop Loss"
