@@ -975,6 +975,22 @@ def classify_write_result(
     action = getattr(response, "position_action", None)
 
     if not success:
+        if code == "PROTECTION_SUBMISSION_UNKNOWN":
+            return (
+                OUTCOME_UNCERTAIN,
+                "Protection submission outcome unknown; reconcile before retrying.",
+                False,
+            )
+        if (
+            code == "PROTECTION_VERIFICATION_PENDING"
+            and action is not None
+            and getattr(action, "status", "") == "accepted_pending"
+        ):
+            return (
+                OUTCOME_UNCERTAIN,
+                message or "accepted; verification pending",
+                False,
+            )
         if code in {"NOT_IMPLEMENTED", "UNSUPPORTED", "OPERATION_UNSUPPORTED"}:
             return OUTCOME_UNSUPPORTED, message or code, False
         if code == "RATE_LIMITED":
@@ -1000,7 +1016,7 @@ def classify_write_result(
     if removal:
         if removed and verified:
             return OUTCOME_CONFIRMED, act_msg or "removed", True
-        if status == "success" and not removed:
+        if status == "success" and not removed and verified:
             # Nothing was there to remove — the desired end state holds.
             return OUTCOME_CONFIRMED, act_msg or "nothing to remove", True
         return OUTCOME_UNCERTAIN, act_msg or "removal not verified", False

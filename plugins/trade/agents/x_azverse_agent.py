@@ -2369,19 +2369,141 @@ def _profit_items(payload: Any) -> List[Mapping[str, Any]]:
     return list(rows)
 
 
-def _fetch_open_profits(credentials: Mapping[str, str], native: str) -> List[Mapping[str, Any]]:
-    payload = _signed_get(
-        credentials,
-        PROFIT_LIST_PATH,
-        {"symbol": native, "state": "UNFINISHED", "page": 1, "size": 100},
-    )
-    open_rows: List[Mapping[str, Any]] = []
-    for row in _profit_items(payload):
-        state = str(row.get("state") or "").strip().upper()
-        if state in _TERMINAL_ORDER_STATES:
-            continue
-        open_rows.append(row)
-    return open_rows
+def _fetch_open_profits(
+    credentials: Mapping[str, str],
+    native: str,
+) -> List[Mapping[str, Any]]:
+    page = 1
+    size = 100
+    expected_total: Optional[int] = None
+    all_rows: List[Mapping[str, Any]] = []
+    seen: set[str] = set()
+
+    while True:
+        payload = _signed_get(
+            credentials,
+            PROFIT_LIST_PATH,
+            {
+                "symbol": native,
+                "state": "UNFINISHED",
+                "page": page,
+                "size": size,
+            },
+        )
+
+        rows = _profit_items(payload)
+        _, total = _order_items(payload)
+
+        for key, expected in (
+            ("page", page),
+            ("ps", size),
+        ):
+            actual = payload.get(key)
+
+            if (
+                isinstance(actual, bool)
+                or str(actual).strip() != str(expected)
+            ):
+                raise ValueError(
+                    "AZverse profit-list returned "
+                    f"unexpected pagination metadata: {key}."
+                )
+
+        if expected_total is None:
+            expected_total = total
+        elif total != expected_total:
+            raise ValueError(
+                "AZverse protection pagination "
+                "changed the reported total."
+            )
+
+        if len(rows) > size:
+            raise ValueError(
+                "AZverse protection page exceeded "
+                "the requested page size."
+            )
+
+        received = len(all_rows) + len(rows)
+
+        if received > expected_total:
+            raise ValueError(
+                "AZverse protection pagination "
+                "exceeded the reported total."
+            )
+
+        if len(rows) < size and received < expected_total:
+            raise ValueError(
+                "AZverse protection pagination "
+                "returned a short non-final page."
+            )
+
+        for row in rows:
+            profit_id = _profit_id(row)
+
+            if not profit_id:
+                raise ValueError(
+                    "AZverse protection record "
+                    "omitted its native ID."
+                )
+
+            if profit_id in seen:
+                raise ValueError(
+                    "AZverse protection pagination "
+                    "repeated a native protection ID."
+                )
+
+            row_native = str(
+                row.get("symbol") or ""
+            ).strip()
+
+            if row_native.lower() != native.lower():
+                raise ValueError(
+                    "AZverse protection list returned "
+                    "an unexpected native instrument."
+                )
+
+            row_side = str(
+                row.get("positionSide") or ""
+            ).strip().upper()
+
+            if row_side not in {"LONG", "SHORT"}:
+                raise ValueError(
+                    "AZverse protection record "
+                    "has an invalid position side."
+                )
+
+            state = str(
+                row.get("state") or ""
+            ).strip().upper()
+
+            if not state:
+                raise ValueError(
+                    "AZverse protection record "
+                    "omitted its state."
+                )
+
+            seen.add(profit_id)
+
+        all_rows.extend(rows)
+
+        if len(all_rows) == expected_total:
+            break
+
+        page += 1
+
+        if page > 100:
+            raise RuntimeError(
+                "AZverse protection pagination "
+                "exceeded 100 pages."
+            )
+
+    return [
+        row for row in all_rows
+        if str(
+            row.get("state") or ""
+        ).strip().upper()
+        not in _TERMINAL_ORDER_STATES
+    ]
 
 
 def _profits_for_position(rows: List[Mapping[str, Any]], native: str, side: str) -> List[Mapping[str, Any]]:
@@ -2389,7 +2511,7 @@ def _profits_for_position(rows: List[Mapping[str, Any]], native: str, side: str)
     matches: List[Mapping[str, Any]] = []
     for row in rows:
         row_native = str(row.get("symbol") or "").strip()
-        if row_native.lower() != native.lower() and _short_symbol(row_native).lower() != _short_symbol(native).lower():
+        if row_native.lower() != native.lower():
             continue
         row_side = str(row.get("positionSide") or "").strip().upper()
         if row_side != wanted:
@@ -2401,8 +2523,15 @@ def _profits_for_position(rows: List[Mapping[str, Any]], native: str, side: str)
 def _protection_price(row: Mapping[str, Any], kind: str) -> Optional[Decimal]:
     key = "triggerProfitPrice" if kind == "tp" else "triggerStopPrice"
     value = _optional_decimal(row.get(key))
-    if value is not None and value <= 0:
+
+    if value is not None and value < 0:
+        raise ValueError(
+            "AZverse protection price cannot be negative."
+        )
+
+    if value == 0:
         return None
+
     return value
 
 
@@ -2414,19 +2543,17 @@ def _protection_verified(
     ignored_ids: Optional[set] = None,
     cleared_ids: Optional[set] = None,
 ) -> bool:
-    ignored_ids = ignored_ids or set()
-    cleared_ids = cleared_ids or set()
-    actuals: List[Optional[Decimal]] = []
-    for row in rows:
-        profit_id = _profit_id(row)
-        if profit_id is not None and profit_id in ignored_ids:
-            continue
-        if removing and profit_id is not None and profit_id in cleared_ids:
-            continue
-        actuals.append(_protection_price(row, kind))
+    # Acknowledged cancellation or update is not
+    # evidence that an active protection disappeared.
+    # Verify the actual exchange state.
+    actuals = [
+        _protection_price(row, kind)
+        for row in rows
+    ]
     if removing:
         return all(value is None for value in actuals)
-    return any(value is not None and value == price for value in actuals)
+    active = [value for value in actuals if value is not None]
+    return len(active) == 1 and active[0] == price
 
 
 def _handle_close_position(account: str, request: Mapping[str, Any]):
@@ -2522,10 +2649,52 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
         native = str(row.get("symbol") or "").strip()
         size = abs(_required_first_decimal(row, "positionSize", "quantity"))
         profits = _profits_for_position(_fetch_open_profits(credentials, native), native, side)
+        if len(profits) > 1:
+            return make_failure(
+                operation, name, account,
+                "PROTECTION_RECORDS_AMBIGUOUS",
+                "Multiple active protection records exist. "
+                "Refresh and resolve them before changing protection. "
+                "No mutation submitted.",
+            )
+
         existing = profits[0] if profits else None
-        existing_id = _profit_id(existing) if existing is not None else _profit_id(row)
-        existing_tp = _protection_price(existing, "tp") if existing is not None else _optional_decimal(row.get("triggerProfitPrice"))
-        existing_sl = _protection_price(existing, "sl") if existing is not None else _optional_decimal(row.get("triggerStopPrice"))
+
+        if existing is not None and not _profit_id(existing):
+            return make_failure(
+                operation, name, account,
+                "PROTECTION_ID_UNAVAILABLE",
+                "Active protection has no valid native ID. "
+                "No mutation submitted.",
+            )
+        if existing is None and (
+            _profit_id(row)
+            or _protection_price(row, "tp") is not None
+            or _protection_price(row, "sl") is not None
+        ):
+            return make_failure(
+                operation, name, account,
+                "PROTECTION_SNAPSHOT_INCONSISTENT",
+                "Position data references protection absent "
+                "from the active profit-list. "
+                "Refresh positions before retrying. "
+                "No mutation submitted.",
+            )
+
+        existing_id = (
+            _profit_id(existing)
+            if existing is not None else None
+        )
+
+        existing_tp = (
+            _protection_price(existing, "tp")
+            if existing is not None else None
+        )
+
+        existing_sl = (
+            _protection_price(existing, "sl")
+            if existing is not None else None
+        )
         kind_rows = [item for item in profits if _protection_price(item, kind) is not None]
     except ValueError as exc:
         code = str(exc)
@@ -2537,7 +2706,46 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
     display = _short_symbol(native)
     current = _protection_price(kind_rows[0], kind) if kind_rows else (existing_tp if kind == "tp" else existing_sl)
     other = existing_sl if kind == "tp" else existing_tp
+    opposite_kind = "sl" if kind == "tp" else "tp"
+
+    opposite_before = sorted(
+        value
+        for item in profits
+        for value in [_protection_price(item, opposite_kind)]
+        if value is not None
+    )
+
+    if not profits and other is not None and other > 0:
+        opposite_before = [other]
+
     removing = price == 0
+
+    if (
+        not removing
+        and len(kind_rows) == 1
+        and _protection_price(kind_rows[0], kind) == price
+    ):
+        return make_success(
+            operation,
+            name,
+            credentials["account"],
+            position_action=CanonicalPositionActionResult(
+                operation=operation,
+                symbol=display,
+                verified=True,
+                price=_format_decimal(price),
+                removed=False,
+                status="success",
+                current_side=side,
+                current_size=_format_decimal(size),
+                message=(
+                    ("Take Profit" if kind == "tp" else "Stop Loss")
+                    + " already set at the requested price. "
+                    "No mutation submitted."
+                ),
+            ),
+        )
+
     if removing and current is None:
         return make_success(
             operation,
@@ -2571,6 +2779,15 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
             ),
             data={"dry_run": True},
         )
+    if removing and current is not None and other is not None:
+        return make_failure(
+            operation, name, account,
+            "PROTECTION_REMOVAL_UNQUALIFIED",
+            "Removing one leg of a combined TP/SL record "
+            "is not yet qualified. "
+            "The existing protections were left unchanged.",
+        )
+
     try:
         if removing:
             cancelled_ids = set()
@@ -2621,28 +2838,72 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
                     if existing_tp is not None:
                         body["triggerProfitPrice"] = _format_decimal(existing_tp)
                 _signed_request(credentials, "POST", PROFIT_CREATE_PATH, body=body)
-        refreshed = _profits_for_position(_fetch_open_profits(credentials, native), native, side)
-        verified = _protection_verified(
-            refreshed, kind, price, removing, ignored_ids=cancelled_ids, cleared_ids=cleared_ids
-        )
-        retries = 0
-        while not verified and retries < 3:
-            time.sleep(0.4)
-            refreshed = _profits_for_position(_fetch_open_profits(credentials, native), native, side)
-            verified = _protection_verified(
-                refreshed, kind, price, removing, ignored_ids=cancelled_ids, cleared_ids=cleared_ids
-            )
-            retries += 1
+        verified = False
+        verification_detail = "Requested protection not yet verified."
+
+        for delay in (0.0, 1.0, 2.0, 3.0, 4.0):
+            if delay:
+                time.sleep(delay)
+            try:
+                refreshed = _profits_for_position(
+                    _fetch_open_profits(credentials, native),
+                    native,
+                    side,
+                )
+                verified = _protection_verified(
+                    refreshed, kind, price, removing,
+                    ignored_ids=cancelled_ids,
+                    cleared_ids=cleared_ids,
+                )
+
+                opposite_after = sorted(
+                    value
+                    for item in refreshed
+                    for value in [
+                        _protection_price(item, opposite_kind)
+                    ]
+                    if value is not None
+                )
+
+                if opposite_after != opposite_before:
+                    verification_detail = (
+                        "WARNING: Opposite "
+                        + opposite_kind.upper()
+                        + " differs from the pre-write snapshot. "
+                        "Inspect both protection legs immediately."
+                    )
+                    verified = False
+                elif not verified:
+                    verification_detail = (
+                        "Requested protection not yet verified."
+                    )
+
+            except Exception:
+                # The mutation was already acknowledged.
+                # A failed read must not be reported as
+                # a rejected mutation or trigger resubmission.
+                verified = False
+            if verified:
+                break
         result = CanonicalPositionActionResult(
             operation=operation,
             symbol=display,
             verified=verified,
             price=None if removing else _format_decimal(price),
-            removed=removing,
-            status="success" if verified else "unknown",
+            removed=removing and verified,
+            status="success" if verified else "accepted_pending",
             current_side=side,
             current_size=_format_decimal(size),
-            message=("Take Profit removed." if removing else "Take Profit updated.") if kind == "tp" else ("Stop Loss removed." if removing else "Stop Loss updated."),
+            message=(
+                (
+                    ("Take Profit" if kind == "tp" else "Stop Loss")
+                    + (" removed." if removing else " updated.")
+                )
+                if verified else
+                "AZverse acknowledged the protection request. "
+                "Verification pending; refresh positions before retrying. "
+                + verification_detail
+            ),
         )
         if verified:
             return make_success(operation, name, credentials["account"], position_action=result)
@@ -2650,12 +2911,37 @@ def _handle_set_protection(account: str, request: Mapping[str, Any], kind: str):
             operation,
             name,
             credentials["account"],
-            "PROTECTION_STATUS_UNKNOWN",
-            "AZverse accepted the protection change, but the profit-list did not yet show it. Do not retry until Positions & Orders is reconciled.",
+            "PROTECTION_VERIFICATION_PENDING",
+            "AZverse acknowledged the protection request, "
+            "but its current state could not be verified. "
+            "Do not retry until Positions & Orders is reconciled. "
+            + verification_detail,
             position_action=result,
         )
     except Exception as exc:  # noqa: BLE001
-        return make_failure(operation, name, account, "AZVERSE_ORDER_ERROR", _redact(exc, credentials))
+        return make_failure(
+            operation,
+            name,
+            account,
+            "PROTECTION_SUBMISSION_UNKNOWN",
+            "Protection submission could not be established. "
+            "Do not retry until reconciled. "
+            + _redact(exc, credentials),
+            position_action=CanonicalPositionActionResult(
+                operation=operation,
+                symbol=display,
+                verified=False,
+                price=None if removing else _format_decimal(price),
+                removed=False,
+                status="submission_unknown",
+                current_side=side,
+                current_size=_format_decimal(size),
+                message=(
+                    "Submission outcome unknown. "
+                    "Refresh positions before retrying."
+                ),
+            ),
+        )
 
 
 def execute(request: Mapping[str, Any]):

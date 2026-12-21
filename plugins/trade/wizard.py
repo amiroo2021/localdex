@@ -5066,12 +5066,46 @@ class TradeWizard:
         lines: List[str] = []
         error = response.error
         error_code = str((error.get("code") if isinstance(error, dict) else getattr(error, "code", "")) or "")
+        action_status = str(
+            action_dict.get("status") or ""
+        ).strip().lower()
+
+        accepted_pending = (
+            error_code == "PROTECTION_VERIFICATION_PENDING"
+            and action_status == "accepted_pending"
+        )
+
+        submission_unknown = (
+            error_code == "PROTECTION_SUBMISSION_UNKNOWN"
+            and action_status == "submission_unknown"
+        )
+
         verification_pending = bool(action_dict) and (
-            response.success or error_code.endswith("_VERIFICATION_PENDING")
+            response.success
+            or error_code.endswith("_VERIFICATION_PENDING")
+            or submission_unknown
         )
         if verification_pending:
             verified = bool(action_dict.get("verified"))
-            if verified:
+            if submission_unknown:
+                verified = False
+                label = (
+                    "Take Profit" if operation == "set_tp"
+                    else "Stop Loss"
+                )
+                lines.append(
+                    f"⚠️ {label} Submission Unknown"
+                )
+            elif accepted_pending:
+                verified = False
+                label = (
+                    "Take Profit" if operation == "set_tp"
+                    else "Stop Loss"
+                )
+                lines.append(
+                    f"⚠️ {label} Accepted — Verification Pending"
+                )
+            elif verified:
                 if operation == "set_tp":
                     lines.append("✅ Take Profit Updated" if not action_dict.get("removed") else "✅ Take Profit Removed")
                 elif operation == "set_sl":
@@ -5093,6 +5127,10 @@ class TradeWizard:
             ])
             if action_dict.get("price") is not None:
                 label = "TP" if operation == "set_tp" else "SL"
+
+                if accepted_pending or submission_unknown:
+                    label = "Requested " + label
+
                 lines.append(f"{label}: {_display_or_dash(action_dict.get('price'))}")
             if action_dict.get("current_side") is not None:
                 lines.append(f"Side: {str(action_dict.get('current_side')).title()}")
@@ -5100,9 +5138,26 @@ class TradeWizard:
                 lines.append(f"Size: {_display_or_dash(action_dict.get('current_size'))}")
             if action_dict.get("message"):
                 lines.append(str(action_dict.get("message")))
-            lines.append(f"Verified: {'Passed' if verified else 'Pending'}")
+            if submission_unknown:
+                lines.append("Verification: Submission unknown")
+                lines.append(
+                    "Do not retry until Positions & Orders "
+                    "is reconciled."
+                )
+            elif accepted_pending:
+                lines.append("Verification: Pending")
+                lines.append(
+                    "Request acknowledged by exchange."
+                )
+            else:
+                lines.append(f"Verified: {'Passed' if verified else 'Pending'}")
+
             if not verified:
-                lines.append(f"Status: {str(action_dict.get('status') or 'pending').title()}")
+                status_text = str(
+                    action_dict.get("status") or "pending"
+                ).replace("_", " ").title()
+
+                lines.append(f"Status: {status_text}")
             data = response.data if isinstance(getattr(response, "data", None), dict) else {}
             if isinstance(data, dict):
                 targeted = data.get("targeted")

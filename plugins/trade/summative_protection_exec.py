@@ -563,6 +563,63 @@ class ProtectionJobResult:
         return [o for o in self.outcomes if o.outcome == OUTCOME_UNCERTAIN]
 
 
+
+def _reconcile_protection_outcomes(outcomes, verified):
+    """Reconcile each write with its independent verification.
+
+    Unknown submission outcomes remain uncertain.
+    Explicit acknowledgements can become confirmed.
+    Opposite-leg discrepancies must remain visible.
+    """
+    by_identity = {
+        item.target_identity: item
+        for item in verified
+        if item.target_identity
+    }
+
+    merged = []
+
+    for original in outcomes:
+        observed = by_identity.get(original.target_identity)
+
+        if observed is None:
+            merged.append(original)
+            continue
+
+        if original.outcome == OUTCOME_UNCERTAIN:
+            if original.code != "PROTECTION_VERIFICATION_PENDING":
+                merged.append(original)
+                continue
+
+            if observed.outcome == OUTCOME_CONFIRMED:
+                merged.append(observed)
+                continue
+
+            # Preserve acknowledgement while exposing the
+            # latest verification evidence.
+            from dataclasses import replace
+
+            merged.append(
+                replace(
+                    original,
+                    message=(
+                        original.message
+                        + "; latest verification: "
+                        + observed.message
+                    ),
+                    verified=False,
+                )
+            )
+            continue
+
+        if original.outcome == OUTCOME_CONFIRMED:
+            merged.append(observed)
+        else:
+            merged.append(original)
+
+    return merged
+
+
 def run_protection_job(
     desk: Any,
     plan: ProtectionPlan,
@@ -778,23 +835,9 @@ def run_protection_job(
         # outcome for the same target.  A target therefore ends with exactly
         # one outcome, never two.
         verified = _verify_targets(desk, plan, safe, outcomes, progress=progress)
-        # A verified target supersedes its write outcome — but only when the
-        # write itself did not already end in an unknown state.  A timed-out
-        # write stays *uncertain*: the verification read cannot prove what
-        # the venue did with a request whose fate is unknown.
-        write_unknown = {
-            o.target_identity
-            for o in outcomes
-            if o.outcome == OUTCOME_UNCERTAIN and o.target_identity
-        }
-        verified_ids = {
-            o.target_identity
-            for o in verified
-            if o.target_identity and o.target_identity not in write_unknown
-        }
-        merged = [o for o in outcomes if o.target_identity not in verified_ids]
-        merged.extend(o for o in verified if o.target_identity not in write_unknown)
-        result.outcomes.extend(merged)
+        result.outcomes.extend(
+            _reconcile_protection_outcomes(outcomes, verified)
+        )
     finally:
         reg.release(job_id)
 
@@ -1052,6 +1095,8 @@ def _verify_targets(
                     operation=plan.operation,
                     message=f"verification read failed: {error}",
                     verified=False,
+                    target_identity=target.identity,
+                    side=target.side,
                 )
             )
             continue
