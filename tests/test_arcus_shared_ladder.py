@@ -214,7 +214,7 @@ def test_impossible_maximum(distribution):
 
 
 def test_batch_size():
-    assert agent._ARCUS_BATCH_SIZE == 100
+    assert agent._ARCUS_BATCH_SIZE == 50
 
 
 def test_documented_minimum_fallback():
