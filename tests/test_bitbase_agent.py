@@ -10,7 +10,7 @@ from urllib.parse import parse_qs
 
 from plugins.trade.agents import x_bitbase_agent as A
 
-from plugins.trade.agents.bitbase_client import (
+from plugins.trade.agents.x_bitbase_agent import (
     BitbaseClient,
     signed_headers,
 )
@@ -65,7 +65,7 @@ class BitbaseTests(unittest.TestCase):
     def test_exact_batch_body_signing(self):
 
         with patch(
-            "plugins.trade.agents.bitbase_client.credential_map",
+            "plugins.trade.agents.x_bitbase_agent.credential_map",
             return_value={
                 "test": {
                     "accesskey": "mock-access",
