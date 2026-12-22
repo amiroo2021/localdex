@@ -599,6 +599,7 @@ def uses_agent_ladder_planning(exchange):
         "arcus",
         "aster",
         "arch",
+        "bitbase",
         "bullet",
         "azverse",
         "pacifica",
