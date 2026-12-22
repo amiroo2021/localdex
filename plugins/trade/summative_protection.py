@@ -48,6 +48,7 @@ ELIGIBLE_EXCHANGES: Dict[str, str] = {
     "apex": "cancels the same-kind position TP/SL only, then re-places",
     "arcus": "cancels the same-kind position TPSL class only, then re-places",
     "aster": "verifies replacement before cancelling same-kind protection only",
+    "arch": "verifies replacement before cancelling same-kind protection only",
     "bullet": "verifies new protection before cancelling same-kind triggers only",
     "azverse": "updates the same-kind profit/stop entrust only",
     "bulk": "scoped protection plan; the other leg survives the OCO rebuild",
@@ -109,7 +110,7 @@ SERIALIZED_EXCHANGES = frozenset({"mt5"})
 #: Concurrency BETWEEN independent venues is unaffected: apex, bulk,
 #: pacifica and rise still run concurrently with each other and with
 #: Nado.
-SERIALIZED_VENUE_OPERATIONS = frozenset({"mt5", "nado", "aster"})
+SERIALIZED_VENUE_OPERATIONS = frozenset({"mt5", "nado", "aster", "arch"})
 
 #: Seconds to wait between two consecutive aggregate protection
 #: operations on the SAME venue.  Zero means "no extra pause"; the value

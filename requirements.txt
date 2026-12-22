@@ -97,3 +97,6 @@ zipp==4.1.2
 # Pacifica authenticated signing
 jsonalias==0.1.1
 solders==0.26.0
+
+# Arch Prime Schnorr signing
+coincurve==21.0.0
