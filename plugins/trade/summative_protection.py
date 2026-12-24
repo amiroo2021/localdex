@@ -68,6 +68,10 @@ ELIGIBLE_EXCHANGES: Dict[str, str] = {
 #: Exchanges that advertise a protection operation but are excluded, with the
 #: reason shown to the user.  Exclusion is explicit — never silent.
 EXCLUDED_EXCHANGES: Dict[str, str] = {
+    "blinktest": (
+        "testnet venue excluded from aggregate protection; "
+        "use individual account protection operations"
+    ),
     "ondoperps": (
         "native trigger replacement is not proven to preserve the opposite leg"
     ),

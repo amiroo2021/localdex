@@ -600,6 +600,7 @@ def uses_agent_ladder_planning(exchange):
         "aster",
         "arch",
         "bitbase",
+        "blinktest",
         "bullet",
         "azverse",
         "pacifica",

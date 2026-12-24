@@ -806,6 +806,19 @@ def collect_portfolio_snapshot(
             max_workers=max_workers,
         )
 
+    # Testnet accounts must not contribute to live
+    # portfolio equity, PnL or exposure.
+    testnet_exchanges = {"blinktest"}
+
+    if exchanges is None or any(
+        str(ex).lower() not in testnet_exchanges
+        for ex in exchange_names
+    ):
+        exchange_names = [
+            ex for ex in exchange_names
+            if str(ex).lower() not in testnet_exchanges
+        ]
+
     for exchange in exchange_names:
         try:
             accounts = list(desk.list_accounts(exchange) or [])
