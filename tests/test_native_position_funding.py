@@ -209,6 +209,45 @@ class TestNativePositionFunding(unittest.TestCase):
             "0.0498336",
         )
 
+    def test_raydium_native_funding(self):
+        from plugins.trade.agents import x_raydium_agent as R
+
+        base = {
+            "symbol": "PERP_BTC_USDC",
+            "position_qty": "0.07328",
+            "average_open_price": "45093.7317822",
+            "mark_price": "49000",
+            "settle_price": "45000",
+            "cost_position": "3300",
+            "unsettled_pnl": "250",
+        }
+
+        for native, expected in (
+            ("5.261504", "5.261504"),
+            ("-0.805092", "-0.805092"),
+            ("0", "0"),
+            (None, None),
+        ):
+            row = dict(base, accrued_funding_fee=native)
+            positions = R._normalize_positions([row])
+
+            self.assertEqual(len(positions), 1)
+            position = positions[0]
+            self.assertEqual(position.funding_amount, expected)
+
+            baseline = R._normalize_positions([base])[0]
+            self.assertEqual(position.pnl, baseline.pnl)
+            self.assertIsNone(baseline.funding_amount)
+
+            enriched = R._overlay_position_protection(
+                positions, []
+            )
+            self.assertEqual(
+                enriched[0].funding_amount, expected
+            )
+            self.assertEqual(enriched[0].pnl, position.pnl)
+
+
 
 
 if __name__ == "__main__":

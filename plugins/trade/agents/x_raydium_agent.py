@@ -52,6 +52,7 @@ from ..canonical import (
     normalize_balance,
     sanitize_error_message,
 )
+from plugins.trade.canonical import native_funding_text
 
 logger = logging.getLogger(__name__)
 
@@ -530,6 +531,7 @@ def _normalize_positions(rows: Any, symbol_rules: Optional[Dict[str, Dict[str, A
             size=_format_decimal_places(abs(size), size_precision),
             entry_price=_format_decimal_places(entry, price_precision) if entry > 0 else "0",
             pnl=pnl_text, pnl_usd=pnl_text,
+            funding_amount=native_funding_text(row.get("accrued_funding_fee")),
             mark=_format_decimal_places(mark, price_precision) if mark > 0 else None,
             exchange_instrument=orderly_symbol or None,
         ))
@@ -762,6 +764,8 @@ def _overlay_position_protection(positions: List[CanonicalPosition], algo_orders
             size=position.size,
             entry_price=position.entry_price,
             pnl=position.pnl, pnl_usd=getattr(position, 'pnl_usd', None),
+            funding_amount=position.funding_amount,
+            funding_currency=position.funding_currency,
             mark=position.mark,
             exchange_instrument=position.exchange_instrument,
             tp=str(tp_orders[0].get("trigger_price")) if tp_orders and tp_orders[0].get("trigger_price") is not None else None,
