@@ -2443,11 +2443,34 @@ def _execute_ladder(account, request):
                     ladder=result,
                 )
 
+            native_errors = list(dict.fromkeys(
+                str(report.get("error"))
+                for report in reports
+                if report.get("error")
+                and re.fullmatch(
+                    r"BLINKTEST_TX_HTTP_[0-9]{3}:[a-zA-Z0-9_]+",
+                    str(report["error"]),
+                )
+            ))
+
+            exchange_reason = (
+                "; ".join(native_errors)
+                if native_errors else None
+            )
+
+            message = (
+                f"Exchange error: {exchange_reason}. "
+                "Review individual receipts before retrying."
+                if exchange_reason
+                else "Review individual receipts before retrying."
+            )
+
             return make_failure(
                 "ladder", name, account,
                 "BLINKTEST_LADDER_INCOMPLETE",
-                "Review individual receipts before retrying.",
+                message,
                 ladder=result,
+                exchange_reason=exchange_reason,
             )
 
 
