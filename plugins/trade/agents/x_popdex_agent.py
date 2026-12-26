@@ -5,6 +5,8 @@ receipt specifications have been checked. The private key is never transmitted.
 """
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from collections import defaultdict
 from decimal import Decimal, ROUND_DOWN
 import json
@@ -399,6 +401,8 @@ def _positions(client, orders=None):
         token = str(row.get("settleToken") or market.get("settlementToken") or "")
         rate = Decimal(1) if token == "USD" else rates.get(token)
         result.append(CanonicalPosition(
+            funding_amount=native_funding_text(row.get("fundingFee")),
+            funding_currency=(token or None) if row.get("fundingFee") not in (None, "") else None,
             symbol=market["baseToken"], exchange_instrument=market["symbol"], side=side,
             size=_fmt(abs(_d(row["holdQty"]))), entry_price=_fmt(row["avgOpenPrice"]),
             mark=_optional_fmt(row.get("markPrice")), pnl=_fmt(pnl),

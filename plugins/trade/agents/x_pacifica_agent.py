@@ -42,6 +42,8 @@ payloads.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
@@ -2811,6 +2813,8 @@ def _attach_pacifica_protection(
         )
         out.append(
             CanonicalPosition(
+                funding_amount=getattr(position, "funding_amount", None),
+                funding_currency=getattr(position, "funding_currency", None),
                 symbol=position.symbol,
                 side=position.side,
                 size=position.size,
@@ -3046,6 +3050,7 @@ def _execute_positions_management(
                 stop_children, symbol, side_canonical, entry_dec,
             )
             positions.append(CanonicalPosition(
+                funding_amount=native_funding_text(row.get("funding")),
                 symbol=symbol,
                 side=side_canonical,
                 size=format(size_dec, "f"),
@@ -4512,6 +4517,7 @@ def _normalize_positions(
         )
         out.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("funding")),
                 symbol=symbol,
                 side=side,
                 size=format(size_dec, "f"),

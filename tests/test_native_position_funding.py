@@ -145,5 +145,71 @@ class TestNativePositionFunding(unittest.TestCase):
         self.assertIn("Funding:</strong> +386.22", html)
 
 
+    def test_native_funding_text(self):
+        from plugins.trade.canonical import native_funding_text
+
+        for value in ("0", "-1.235", "386.220032992"):
+            self.assertEqual(native_funding_text(value), value)
+
+        for value in (None, "", "NaN", "Infinity", "invalid", True):
+            self.assertIsNone(native_funding_text(value))
+
+    def test_native_funding_denomination(self):
+        from decimal import Decimal
+        from plugins.trade.canonical import native_funding_text
+
+        self.assertEqual(
+            native_funding_text(
+                "-123456",
+                lambda raw: Decimal(str(raw)) / Decimal("1000000"),
+            ),
+            "-0.123456",
+        )
+
+        def invalid_conversion(_):
+            raise ValueError("Malformed denomination")
+
+        self.assertIsNone(
+            native_funding_text("123", invalid_conversion)
+        )
+
+    def test_bulk_native_funding(self):
+        from plugins.trade.agents import x_bulk_agent as B
+
+        positions = B._positions_from_account({
+            "positions": [{
+                "symbol": "BTC-USD",
+                "size": "1",
+                "price": "100",
+                "unrealizedPnl": "2",
+                "funding": "-0.106328739",
+            }],
+            "openOrders": [],
+        })
+
+        self.assertEqual(
+            positions[0].funding_amount,
+            "-0.106328739",
+        )
+
+    def test_qfex_native_funding(self):
+        from plugins.trade.agents import x_qfex_agent as Q
+
+        positions = Q._normalize_positions([{
+            "symbol": "BTC",
+            "position": "1",
+            "average_price": "100",
+            "unrealised_pnl": "2",
+            "realised_pnl": "0",
+            "net_funding": "0.0498336",
+        }])
+
+        self.assertEqual(
+            positions[0].funding_amount,
+            "0.0498336",
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main()

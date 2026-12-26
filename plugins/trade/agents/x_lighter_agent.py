@@ -15,6 +15,8 @@ parse ``LIGHTER_*`` environment variables or Lighter-native payloads.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import (
     env_file,
     checked_path,
@@ -6881,6 +6883,7 @@ def _normalize_positions(
             pnl_text = f"+{pnl_text}"
         rows.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(item.get("total_funding_paid_out")),
                 symbol=symbol,
                 side=side,
                 size=_decimal_text(abs(size_value)),
@@ -6995,6 +6998,8 @@ def _augment_positions_with_protection(
         tp_price = _format_decimal_places(_decimal_or_none(tp_orders[0].get("trigger_price") or tp_orders[0].get("price")) or Decimal("0"), price_precision) if tp_orders else None
         sl_price = _format_decimal_places(_decimal_or_none(sl_orders[0].get("trigger_price") or sl_orders[0].get("price")) or Decimal("0"), price_precision) if sl_orders else None
         enriched.append(CanonicalPosition(
+            funding_amount=getattr(position, "funding_amount", None),
+            funding_currency=getattr(position, "funding_currency", None),
             symbol=position.symbol,
             side=position.side,
             size=position.size,

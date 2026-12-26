@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 import inspect
 import time
 import uuid
@@ -688,6 +690,7 @@ def _positions(rows, orders=None):
         pnl = _position_pnl(row)
 
         result.append(CanonicalPosition(
+            funding_amount=native_funding_text(row.get("totalFundFee")),
             symbol=_base(row["symbol"]),
             side=row["positionSide"].lower(),
             size=_fmt(_position_size(row)),

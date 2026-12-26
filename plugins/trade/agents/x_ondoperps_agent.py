@@ -38,6 +38,8 @@ response parsing, symbol translation — lives in this module.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
@@ -1175,6 +1177,7 @@ def _normalize_positions(
         sl_text = protection.get("sl") if isinstance(protection, dict) else None
         positions.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("netFundingSinceNeutral")),
                 symbol=symbol,
                 side=direction,
                 size=size_text,
@@ -4739,6 +4742,7 @@ def _position_state(account: str, request: Dict[str, Any]) -> CanonicalResponse:
 
     side_canonical = "long" if direction == "long" else "short"
     position = CanonicalPosition(
+        funding_amount=native_funding_text(row.get("netFundingSinceNeutral")),
         symbol=requested_symbol,
         side=side_canonical,
         size=_decimal_text(row.get("netQuantity")),

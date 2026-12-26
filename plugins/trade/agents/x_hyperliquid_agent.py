@@ -26,6 +26,8 @@ module's responsibility.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
@@ -2034,6 +2036,7 @@ def _normalize_positions_orders_positions(payload: Any, protection_orders_by_sym
         sl_orders = list(symbol_protections.get("sl") or [])
         rows.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(position["cumFunding"].get("sinceOpen")) if isinstance(position.get("cumFunding"), dict) else None,
                 symbol=symbol,
                 side=side,
                 size=_positive_decimal_text(size_raw),

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 import base64
 import re
 import time
@@ -868,6 +870,8 @@ def _positions(client, orders=None):
 
         result.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("funding_quote_lots"), lambda raw: _fmt(_quote(market, raw))),
+                funding_currency=market.get("quote_token") if isinstance(market.get("quote_token"), str) and row.get("funding_quote_lots") not in (None, "") else None,
                 symbol=market["symbol"].upper(),
                 side=direction,
                 size=_fmt(quantity),

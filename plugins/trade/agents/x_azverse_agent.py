@@ -14,6 +14,8 @@ and cancel-all endpoints are never used.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import (
     env_file,
     journal_dir,
@@ -785,6 +787,7 @@ def _normalize_positions(payload: Any) -> List[CanonicalPosition]:
             raise ValueError("AZverse position has invalid triggerStopPrice.")
         positions.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("totalFundFee")),
                 symbol=_short_symbol(symbol_native),
                 side=side,
                 size=_format_decimal(size),

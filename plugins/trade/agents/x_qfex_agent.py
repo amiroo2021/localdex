@@ -18,6 +18,8 @@ QFEX HMAC auth per docs:
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
@@ -347,6 +349,7 @@ def _normalize_positions(rows: Any) -> list[CanonicalPosition]:
         pnl = _decimal_or_zero(row.get("unrealised_pnl")) + _decimal_or_zero(row.get("realised_pnl"))
         out.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("net_funding")),
                 symbol=_display_symbol(symbol),
                 side=side,
                 size=_format_decimal(abs(qty)),

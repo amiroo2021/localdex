@@ -13,6 +13,8 @@ was verified end-to-end with the shared-venv package set.
 """
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import env_file
 from plugins.trade.candles import handle_candles_operation, has_native_candles
 
@@ -484,6 +486,7 @@ def _positions_orders(account: str) -> CanonicalResponse:
             detail = asset_by_contract.get(cid, {})
             tp, sl = protection_by_contract.get(cid, (None, None))
             positions.append(CanonicalPosition(
+                funding_amount=native_funding_text(row.get("fundingFee")),
                 symbol=symbols.get(cid, cid),
                 side="long" if size > 0 else "short",
                 size=str(abs(size)),

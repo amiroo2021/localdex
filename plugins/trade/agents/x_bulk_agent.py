@@ -33,6 +33,8 @@ framings.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 from paths import env_file
 
 import json
@@ -1204,6 +1206,7 @@ def _positions_from_account(full_account: Mapping[str, Any]) -> list[CanonicalPo
         prot = protection.get((display, side), {})
         out.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("funding")),
                 symbol=display,
                 side=side,
                 size=_plain_decimal(abs(size)),

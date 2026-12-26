@@ -126,7 +126,7 @@ class CanonicalPosition:
     pnl_usd: str | None = None
 
     # Native cumulative funding for the currently open position.
-    # Positive = received, negative = paid. None = unavailable.
+    # Preserve the venue's native sign convention. None = unavailable.
     # Never inferred from rates, duration, position size or history.
     funding_amount: str | None = None
     funding_currency: str | None = None
@@ -918,3 +918,29 @@ def format_position_funding(position):
         text += " " + str(currency).strip()
 
     return text
+
+
+def native_funding_text(value, convert=None):
+    """Preserve native funding; optionally decode protocol denominations."""
+    from decimal import Decimal
+
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+
+    try:
+        text = str(value).strip()
+
+        if not Decimal(text).is_finite():
+            return None
+
+        if convert is not None:
+            text = str(convert(value)).strip()
+
+        if not Decimal(text).is_finite():
+            return None
+
+        return text
+
+    except Exception:
+        # Optional funding data must never break position reporting.
+        return None

@@ -6,6 +6,8 @@ Arch wire quantities are integer lots; prices are atoms per lot.
 
 from __future__ import annotations
 
+from plugins.trade.canonical import native_funding_text
+
 import fcntl
 import hashlib
 import json
@@ -832,6 +834,7 @@ def _positions(ctx, state):
 
         result.append(
             CanonicalPosition(
+                funding_amount=native_funding_text(row.get("funding_received"), lambda raw: _fmt(_money(ctx, raw))),
                 symbol=_base(market),
                 side=side,
                 size=_fmt(_size(market, abs(signed_lots))),
