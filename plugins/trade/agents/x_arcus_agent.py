@@ -852,6 +852,29 @@ def _resolve_identity(symbol: str) -> Dict[str, Any]:
     return _identity_from_market(market, symbol)
 
 
+def _arcus_position_funding(row):
+    """Return native since-open funding, without calculating it."""
+    funding = row.get("cumulativeFunding")
+
+    if not isinstance(funding, dict):
+        return None
+
+    raw = funding.get("sinceOpen")
+
+    if raw is None or raw == "":
+        return None
+
+    try:
+        value = Decimal(str(raw))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+    if not value.is_finite():
+        return None
+
+    return str(raw).strip()
+
+
 def _normalize_positions(
     positions_payload: Any,
     protections: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -882,6 +905,7 @@ def _normalize_positions(
                 size=_format_decimal_places(abs(size), size_precision),
                 entry_price=_format_decimal_places(_decimal_or_zero(row.get("averageEntryPrice")), price_precision),
                 pnl=_decimal_text(row.get("unrealizedPnl")), pnl_usd=_decimal_text(row.get("unrealizedPnl")),
+                funding_amount=_arcus_position_funding(row),
                 tp=prot.get("tp"),
                 sl=prot.get("sl"),
                 tp_count=prot.get("tp_count"),
@@ -3577,6 +3601,8 @@ def _execute_position_state(request: Dict[str, Any]) -> CanonicalResponse:
                     size=_decimal_text(size),
                     entry_price=str(d.get("entry_price") or "0"),
                     pnl=str(d.get("pnl") or "0"), pnl_usd=str(d.get("pnl") or "0"),
+                    funding_amount=d.get("funding_amount"),
+                    funding_currency=d.get("funding_currency"),
                     tp=d.get("tp"),
                     sl=d.get("sl"),
                     exchange_instrument=str(d.get("exchange_instrument") or native) or None,

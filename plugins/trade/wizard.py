@@ -35,6 +35,8 @@ does not use a plugin-handler registry for /trade.
 
 from __future__ import annotations
 
+from .position_presentation import format_position_funding
+
 import asyncio
 import logging
 import re
@@ -4616,6 +4618,7 @@ class TradeWizard:
                                     f"Size: {_display_or_dash(position.size)}",
                                     f"Entry: {_display_or_dash(position.entry_price)}",
                                     f"PnL: {_pnl_format(position.pnl)}",
+                                    f"Funding: {format_position_funding(position)}",
                                     f"TP: {_display_protection(position.tp, getattr(position, 'tp_count', None))}",
                                     f"SL: {_display_protection(position.sl, getattr(position, 'sl_count', None))}",
                                 ]
@@ -4753,6 +4756,7 @@ class TradeWizard:
                                     f"Size: {_display_or_dash(getattr(position, 'size', None))}"
                                     f"  Entry: {_display_or_dash(getattr(position, 'entry_price', None))}"
                                     f"  PnL: {_pnl_format(getattr(position, 'pnl', None))}"
+                                    f"  Funding: {format_position_funding(position)}"
                                 ),
                                 f"TP: {_display_protection(getattr(position, 'tp', None), getattr(position, 'tp_count', None))}",
                                 f"SL: {_display_protection(getattr(position, 'sl', None), getattr(position, 'sl_count', None))}",
@@ -4847,6 +4851,7 @@ class TradeWizard:
             f"Size: {_display_or_dash(position.get('size'))}",
             f"Entry: {_display_or_dash(position.get('entry_price'))}",
             f"PnL: {_pnl_format(position.get('pnl'))}",
+            f"Funding: {format_position_funding(position)}",
             f"TP: {_display_protection(position.get('tp'), position.get('tp_count'))}",
             f"SL: {_display_protection(position.get('sl'), position.get('sl_count'))}",
         ]
@@ -5514,6 +5519,7 @@ class TradeWizard:
                                 f"Size: {_display_or_dash(position.size)}",
                                 f"Entry: {_display_or_dash(position.entry_price)}",
                                 f"PnL: {_pnl_format(position.pnl)}",
+                                f"Funding: {format_position_funding(position)}",
                                 f"TP: {_display_protection(position.tp, getattr(position, 'tp_count', None))}",
                                 f"SL: {_display_protection(position.sl, getattr(position, 'sl_count', None))}",
                             ]

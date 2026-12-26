@@ -125,6 +125,12 @@ class CanonicalPosition:
     # None means the adapter has not supplied it.
     pnl_usd: str | None = None
 
+    # Native cumulative funding for the currently open position.
+    # Positive = received, negative = paid. None = unavailable.
+    # Never inferred from rates, duration, position size or history.
+    funding_amount: str | None = None
+    funding_currency: str | None = None
+
     def to_dict(self) -> Dict[str, Any]:
         data: Dict[str, Any] = {
             "symbol": self.symbol,
@@ -147,6 +153,10 @@ class CanonicalPosition:
             data["max_price"] = self.max_price
         if self.tickets is not None:
             data["tickets"] = list(self.tickets)
+        if self.funding_amount is not None:
+            data["funding_amount"] = self.funding_amount
+        if self.funding_currency is not None:
+            data["funding_currency"] = self.funding_currency
         return data
 
 

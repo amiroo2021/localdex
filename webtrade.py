@@ -3,6 +3,8 @@
 This foundation deliberately exposes no trading execution endpoints.
 """
 
+from plugins.trade.position_presentation import format_position_funding
+
 import argparse
 import hmac
 import html
@@ -531,6 +533,8 @@ def futures_positions(positions):
             ])
             + '<p><strong>PnL:</strong> '
             + read_pnl(position.pnl) + '</p>'
+            + '<p><strong>Funding:</strong> '
+            + esc(format_position_funding(position)) + '</p>'
             + '<p><strong>TP:</strong> '
             + read_protection(
                 position.tp,
