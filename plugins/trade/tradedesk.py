@@ -592,6 +592,7 @@ __all__ = [
 def uses_agent_ladder_planning(exchange):
     """Return whether authoritative adapter planning is qualified."""
     return str(exchange or "").strip().lower() in {
+        "popdex",
         "nado",
         "bulk",
         "hyperliquid",

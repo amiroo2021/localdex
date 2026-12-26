@@ -1218,6 +1218,16 @@ class TestPopdex(unittest.TestCase):
         self.assertEqual(result["default_leverage"], "5")
         self.assertEqual(result["maximum_leverage"], "5")
 
+    def test_native_central_ladder_routing(self):
+        from plugins.trade.tradedesk import (
+            uses_agent_ladder_planning,
+        )
+
+        self.assertTrue(
+            uses_agent_ladder_planning("popdex")
+        )
+
+
 
 
 if __name__ == '__main__': unittest.main()
