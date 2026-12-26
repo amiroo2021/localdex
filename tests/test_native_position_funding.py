@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from plugins.trade.canonical import CanonicalPosition
-from plugins.trade.position_presentation import format_position_funding
+from plugins.trade.canonical import format_position_funding
 from plugins.trade.agents import x_arcus_agent as A
 
 

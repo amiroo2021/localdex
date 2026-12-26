@@ -3,7 +3,7 @@
 This foundation deliberately exposes no trading execution endpoints.
 """
 
-from plugins.trade.position_presentation import format_position_funding
+from plugins.trade.canonical import format_position_funding
 
 import argparse
 import hmac

@@ -35,7 +35,7 @@ does not use a plugin-handler registry for /trade.
 
 from __future__ import annotations
 
-from .position_presentation import format_position_funding
+from .canonical import format_position_funding
 
 import asyncio
 import logging
