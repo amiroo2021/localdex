@@ -3277,6 +3277,90 @@ def _ladder_progress(
         pass
 
 
+def _await_cross_leverage_binding(
+    client, symbol, selected, previous
+):
+
+    target = Decimal(str(selected))
+    previous = Decimal(str(previous))
+
+    if not (
+        target.is_finite()
+        and previous.is_finite()
+        and target > 0
+        and previous > 0
+    ):
+
+        raise ValueError(
+            "IMPERIAL_INVALID_LEVERAGE_OBSERVATION"
+        )
+
+    # The accepted transaction may become visible
+    # before the leverage read endpoint catches up.
+    # Retry only the authoritative GET, never the order.
+
+    deadline = time.monotonic() + 15.0
+
+    delays = (
+        0.0, 0.25, 0.5, 1.0,
+        1.5, 2.0, 3.0, 4.0,
+    )
+
+    for delay in delays:
+
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            break
+
+        if delay:
+
+            time.sleep(min(delay, remaining))
+
+        if time.monotonic() >= deadline:
+            break
+
+        try:
+
+            observed = _cross_leverage_context(
+                client, symbol
+            )
+
+            actual = Decimal(
+                str(observed["current"])
+            )
+
+        except (
+            ImperialAPIError,
+            ValueError,
+            TypeError,
+            KeyError,
+            ArithmeticError,
+        ):
+
+            continue
+
+        if not actual.is_finite() or actual <= 0:
+            continue
+
+        if actual == target:
+
+            return str(observed["current"])
+
+        if actual != previous:
+
+            # A third leverage value suggests another
+            # change, not merely delayed propagation.
+
+            raise ValueError(
+                "IMPERIAL_CROSS_LEVERAGE_CONFLICT"
+            )
+
+    raise ValueError(
+        "IMPERIAL_LEVERAGE_CONFIRMATION_TIMEOUT"
+    )
+
+
 def _execute_ladder(account, request):
 
     plan = request.get("confirmed_plan")
@@ -3474,43 +3558,27 @@ def _execute_ladder(account, request):
 
                     try:
 
-                        observed = _cross_leverage_context(
-                            client, fresh["symbol"]
+                        leverage_seen = (
+                            _await_cross_leverage_binding(
+                                client,
+                                fresh["symbol"],
+                                fresh["selected_leverage"],
+                                payload["crossLeverageSeen"],
+                            )
                         )
 
-                        actual = Decimal(
-                            str(observed["current"])
-                        )
-
-                    except Exception:
+                    except ValueError as exc:
 
                         return {
                             "status": "rejected",
-                            "code": "CrossLeverageChanged",
+                            "code": str(exc),
                             "message": (
-                                "Unable to verify changed leverage; "
-                                "next child was not submitted."
+                                "Next child was not submitted; "
+                                "selected leverage could not "
+                                "be safely confirmed."
                             ),
                             "source": "local_validation",
                         }
-
-                    if actual != Decimal(
-                        fresh["selected_leverage"]
-                    ):
-
-                        return {
-                            "status": "rejected",
-                            "code": "CrossLeverageChanged",
-                            "message": (
-                                "Selected leverage was not confirmed; "
-                                "next child was not submitted."
-                            ),
-                            "source": "local_validation",
-                        }
-
-                    leverage_seen = str(
-                        observed["current"]
-                    )
 
                     refresh_leverage = False
 
