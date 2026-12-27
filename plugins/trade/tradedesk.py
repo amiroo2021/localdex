@@ -602,6 +602,7 @@ def uses_agent_ladder_planning(exchange):
         "arch",
         "bitbase",
         "blinktest",
+        "imperial",
         "bullet",
         "azverse",
         "pacifica",
