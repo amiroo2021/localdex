@@ -914,6 +914,72 @@ def _order_classification(row: Mapping[str, Any]) -> Tuple[str, str]:
     return "entry_limit", "LIMIT"
 
 
+
+def _reya_funding_key(row):
+    """Match native risk data to the exact open position."""
+    if not isinstance(row, dict):
+        return None
+
+    account = row.get("accountId")
+    sequence = row.get("lastTradeSequenceNumber")
+    symbol = str(row.get("symbol") or "").strip().upper()
+    side = str(row.get("side") or "").strip().upper()
+
+    if account is None or sequence is None or not symbol or not side:
+        return None
+
+    try:
+        qty = Decimal(str(row.get("qty")))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+    if not qty.is_finite() or qty == 0:
+        return None
+
+    return str(account), symbol, side, qty, str(sequence)
+
+
+def _fetch_reya_position_funding(owner):
+    """Read Reya's native cumulative funding for open positions."""
+    from plugins.trade.canonical import native_funding_text
+
+    try:
+        rows = _as_rows(_get(f"/wallet/{owner}/positionRisk"))
+
+        result = {}
+        duplicates = set()
+
+        for row in rows:
+            key = _reya_funding_key(row)
+
+            if key is None:
+                continue
+
+            if key in result or key in duplicates:
+                result.pop(key, None)
+                duplicates.add(key)
+                continue
+
+            amount = native_funding_text(
+                row.get("fundingSinceOpen")
+            )
+
+            if amount is not None:
+                result[key] = amount
+
+        return result
+
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Reya native funding unavailable (%s)",
+            type(exc).__name__,
+        )
+
+        return {}
+
+
 def _positions_orders(account: str, operation: str = "positions_orders") -> CanonicalResponse:
     creds, err = _need_creds(account, operation)
     if err:
@@ -921,6 +987,12 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
     assert creds is not None
     try:
         raw_positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
+
+        funding_by_position = {}
+
+        if any(_reya_funding_key(row) is not None for row in raw_positions):
+            funding_by_position = _fetch_reya_position_funding(creds["owner"])
+
         raw_orders = _open_order_rows(creds)
         positions: List[CanonicalPosition] = []
         for row in raw_positions:
@@ -945,12 +1017,18 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
                     sl = px
             pnl = _position_unrealized_pnl(row, market, abs(qty), side == "long")
             mark = str(market.get("markPrice") or row.get("markPrice") or "") or None
+            funding_amount = funding_by_position.get(
+                _reya_funding_key(row)
+            )
+
             positions.append(CanonicalPosition(
                 symbol=display,
                 side=side,
                 size=format(abs(qty), "f"),
                 entry_price=_display_entry_price(raw_entry, tick),
                 pnl="" if pnl is None else pnl, pnl_usd="" if pnl is None else pnl,
+                funding_amount=funding_amount,
+                funding_currency="rUSD" if funding_amount is not None else None,
                 tp=tp, sl=sl,
                 exchange_instrument=native,
                 mark=mark,
