@@ -130,6 +130,9 @@ class CanonicalPosition:
     # Never inferred from rates, duration, position size or history.
     funding_amount: str | None = None
     funding_currency: str | None = None
+    # Optional: "expense" means positive paid, negative received.
+    # Native funding_amount remains unchanged.
+    funding_sign_convention: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         data: Dict[str, Any] = {
@@ -157,6 +160,8 @@ class CanonicalPosition:
             data["funding_amount"] = self.funding_amount
         if self.funding_currency is not None:
             data["funding_currency"] = self.funding_currency
+        if self.funding_sign_convention is not None:
+            data["funding_sign_convention"] = self.funding_sign_convention
         return data
 
 
@@ -902,6 +907,10 @@ def format_position_funding(position):
 
     if not amount.is_finite():
         return "—"
+
+    # Convert expense convention to user-facing cash flow.
+    if field("funding_sign_convention") == "expense":
+        amount = amount.copy_negate()
 
     if amount == 0:
         text = "0.00"

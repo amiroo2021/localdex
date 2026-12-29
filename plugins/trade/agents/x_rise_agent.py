@@ -663,6 +663,7 @@ def _normalize_positions(
                 pnl=pnl_text, pnl_usd=pnl_text,
                 funding_amount=funding_amount,
                 funding_currency="USDC" if funding_amount is not None else None,
+                funding_sign_convention="expense" if funding_amount is not None else None,
                 mark=mark_text,
                 tp=str(tp_price) if tp_price not in (None, "") else None,
                 sl=str(sl_price) if sl_price not in (None, "") else None,
