@@ -2019,7 +2019,89 @@ def _single_trigger_price(rows):
     return None
 
 
-def _canonical_positions(rows, orders):
+
+def _bullet_funding_key(row, size):
+    if not isinstance(row, dict):
+        return None
+
+    market = row.get("marketId")
+    symbol = str(row.get("symbol") or "").strip().upper()
+
+    if market is None or not symbol or size is None:
+        return None
+
+    try:
+        quantity = _amount(size)
+    except Exception:
+        return None
+
+    if not quantity.is_finite() or quantity == 0:
+        return None
+
+    return str(market), symbol, quantity
+
+
+def _fetch_bullet_position_funding(session, credentials):
+    """Read native funding from Bullet's extended account endpoint."""
+    from plugins.trade.canonical import native_funding_text
+
+    try:
+        payload = _get_json(
+            session,
+            "/api/v1/account",
+            {"address": credentials["address"]},
+        )
+
+        rows = payload.get("positions")
+
+        if not isinstance(rows, list):
+            raise ValueError("Invalid Bullet extended account payload")
+
+        result = {}
+        duplicates = set()
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+
+            position = row.get("position")
+
+            if not isinstance(position, dict):
+                continue
+
+            key = _bullet_funding_key(
+                row, position.get("size")
+            )
+
+            if key is None:
+                continue
+
+            if key in result or key in duplicates:
+                result.pop(key, None)
+                duplicates.add(key)
+                continue
+
+            amount = native_funding_text(
+                position.get("fundingPaymentsOnPosition")
+            )
+
+            if amount is not None:
+                result[key] = amount
+
+        return result
+
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Bullet native funding unavailable (%s)",
+            type(exc).__name__,
+        )
+
+        return {}
+
+
+def _canonical_positions(rows, orders, funding_by_position=None):
 
     positions = []
 
@@ -2049,6 +2131,10 @@ def _canonical_positions(rows, orders):
 
         pnl = _amount_text(row["unrealizedProfit"])
 
+        funding_amount = (funding_by_position or {}).get(
+            _bullet_funding_key(row, row.get("positionAmt"))
+        )
+
         positions.append(CanonicalPosition(
             symbol=_display_symbol(native),
             exchange_instrument=native,
@@ -2057,6 +2143,8 @@ def _canonical_positions(rows, orders):
             entry_price=_amount_text(row["entryPrice"]),
             pnl=pnl,
             pnl_usd=pnl,
+            funding_amount=funding_amount,
+            funding_currency="USDC" if funding_amount is not None else None,
             mark=_amount_text(row["markPrice"]),
             tp=_single_trigger_price(tp),
             sl=_single_trigger_price(sl),
@@ -2197,12 +2285,25 @@ def _handle_positions_orders(account, operation):
             session, credentials
         )
 
+        funding_by_position = {}
+
+        if any(
+            isinstance(row, dict)
+            and _bullet_funding_key(
+                row, row.get("positionAmt")
+            ) is not None
+            for row in payload["positions"]
+        ):
+            funding_by_position = _fetch_bullet_position_funding(
+                session, credentials
+            )
+
         rows = _open_orders(
             session, credentials
         )
 
     positions = _canonical_positions(
-        payload["positions"], rows
+        payload["positions"], rows, funding_by_position
     )
 
     if operation == "positions_management":
