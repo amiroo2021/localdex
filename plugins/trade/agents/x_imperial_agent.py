@@ -686,6 +686,7 @@ from plugins.trade.canonical import (
     make_success,
     make_failure,
 )
+from plugins.trade.canonical import native_funding_text
 
 from plugins.trade.ladder_math import (
     prepare_futures_ladder_plan,
@@ -971,6 +972,10 @@ def _positions(client, rows):
 
         tp, sl = _position_protections(row)
 
+        funding_amount = native_funding_text(
+            row.get("accruedFundingUsd")
+        )
+
         result.append(
             CanonicalPosition(
                 symbol=row["asset"],
@@ -989,8 +994,9 @@ def _positions(client, rows):
                 sl=sl[0] if len(sl) == 1 else None,
                 tp_count=len(tp),
                 sl_count=len(sl),
-                funding_amount=None,
-                funding_currency=None,
+                funding_amount=funding_amount,
+                funding_currency="USD" if funding_amount is not None else None,
+                funding_sign_convention="expense" if funding_amount is not None else None,
             )
         )
 
