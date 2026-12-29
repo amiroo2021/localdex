@@ -53,6 +53,7 @@ from ..canonical import (
     make_failure,
     make_success,
     normalize_balance,
+    native_funding_text,
     sanitize_error_message,
 )
 
@@ -491,10 +492,115 @@ def _index_tpsl_orders(
     return indexed
 
 
+
+def _rise_funding_key(item):
+    if not isinstance(item, dict):
+        return None
+
+    market = str(item.get("market_id") or "").strip()
+    size = _decimal_or_none(item.get("size"))
+
+    if not market or size is None:
+        return None
+
+    if not size.is_finite() or size == 0:
+        return None
+
+    try:
+        side = _rise_side(item.get("side"), item.get("size"))
+    except ValueError:
+        return None
+
+    return market, side, size.copy_abs()
+
+
+def _fetch_rise_position_funding(wallet: str):
+    """Retrieve native unsettled funding without estimating it."""
+    try:
+        from websockets.sync.client import connect
+
+        deadline = time.monotonic() + 8.0
+
+        with connect(
+            "wss://ws.rise.trade/ws",
+            open_timeout=5,
+            close_timeout=1,
+        ) as ws:
+
+            ws.send(json.dumps({
+                "method": "subscribe",
+                "params": {
+                    "channel": "positions",
+                    "makers": [wallet],
+                },
+            }))
+
+            while time.monotonic() < deadline:
+                payload = json.loads(ws.recv(
+                    timeout=max(0.1, deadline-time.monotonic())
+                ))
+
+                if not isinstance(payload, dict):
+                    continue
+
+                if payload.get("channel") != "positions":
+                    continue
+
+                if (
+                    payload.get("type") != "snapshot"
+                    and payload.get("method") != "snapshot"
+                ):
+                    continue
+
+                rows = payload.get("data")
+
+                if not isinstance(rows, list):
+                    raise ValueError("Invalid positions snapshot")
+
+                result = {}
+                duplicates = set()
+
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+
+                    if str(row.get("account") or "").lower() != wallet.lower():
+                        continue
+
+                    key = _rise_funding_key(row)
+
+                    if key is None:
+                        continue
+
+                    if key in result or key in duplicates:
+                        result.pop(key, None)
+                        duplicates.add(key)
+                        continue
+
+                    amount = native_funding_text(
+                        row.get("unsettled_funding")
+                    )
+
+                    if amount is not None:
+                        result[key] = amount
+
+                return result
+
+            raise TimeoutError("No Rise positions snapshot")
+
+    except Exception as exc:
+        logger.warning(
+            "Rise native funding unavailable (%s)",
+            type(exc).__name__,
+        )
+        return {}
+
+
 def _normalize_positions(
     data: Dict[str, Any],
     market_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     tpsl_index: Optional[Dict[Tuple[str, str], Dict[str, List[Dict[str, Any]]]]] = None,
+    funding_by_position=None,
 ) -> List[CanonicalPosition]:
     raw_positions = data.get("positions")
     if not isinstance(raw_positions, list):
@@ -545,6 +651,9 @@ def _normalize_positions(
         tp_price = tp_orders[0].get("_normalized_stop_price") if tp_orders else None
         sl_price = sl_orders[0].get("_normalized_stop_price") if sl_orders else None
         symbol = _rise_symbol(item.get("market_name"))
+        funding_amount = (funding_by_position or {}).get(
+            _rise_funding_key(item)
+        )
         positions.append(
             CanonicalPosition(
                 symbol=symbol,
@@ -552,6 +661,8 @@ def _normalize_positions(
                 size=size_text,
                 entry_price=entry_price_text,
                 pnl=pnl_text, pnl_usd=pnl_text,
+                funding_amount=funding_amount,
+                funding_currency="USDC" if funding_amount is not None else None,
                 mark=mark_text,
                 tp=str(tp_price) if tp_price not in (None, "") else None,
                 sl=str(sl_price) if sl_price not in (None, "") else None,
@@ -3702,7 +3813,21 @@ def _execute_positions_orders(account: str) -> CanonicalResponse:
         cache = _market_cache(markets_payload, portfolio_data)
         tpsl_payload = _fetch_tpsl_orders_payload(wallet)
         tpsl_index = _index_tpsl_orders(tpsl_payload, cache)
-        positions = _normalize_positions(portfolio_data, cache, tpsl_index)
+        raw_positions = portfolio_data.get("positions")
+        funding_by_position = {}
+
+        if isinstance(raw_positions, list) and any(
+            _rise_funding_key(row) is not None
+            for row in raw_positions
+        ):
+            funding_by_position = _fetch_rise_position_funding(wallet)
+
+        positions = _normalize_positions(
+            portfolio_data,
+            cache,
+            tpsl_index,
+            funding_by_position,
+        )
         open_orders_payload = _fetch_open_orders_payload(wallet)
         normalized_orders = _normalize_open_orders(open_orders_payload, cache)
         order_groups = _aggregate_open_orders(normalized_orders)
