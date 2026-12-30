@@ -119,48 +119,6 @@ def test_unsafe_directory_ignored(tmp_path):
     assert discover(tmp_path) == []
 
 
-def test_configuration_only_git_installation(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-
-    target = create_config(tmp_path, "a-dex")
-    original = (target / ".env").read_bytes()
-
-    def git(directory, *args):
-        return subprocess.run(
-            ["git", "-C", str(directory), *args],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-
-    git(source, "init", "-b", "main")
-    git(source, "config", "user.name", "Test")
-    git(source, "config", "user.email", "test@example.invalid")
-
-    (source / ".gitignore").write_text(".env\n")
-    (source / "application.py").write_text("# Test\n")
-
-    git(source, "add", ".")
-    git(source, "commit", "-m", "Synthetic source")
-
-    git(target, "init", "-b", "main")
-    git(target, "remote", "add", "origin", str(source))
-    git(target, "fetch", "origin", "main")
-
-    git(
-        target, "checkout", "-b", "main",
-        "--track", "origin/main",
-    )
-
-    assert (target / ".env").read_bytes() == original
-    assert (target / "application.py").exists()
-
-    git(target, "check-ignore", "-q", ".env")
-
-    assert git(target, "status", "--porcelain").stdout == ""
-
-
 def test_existing_values_require_no_prompts(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()

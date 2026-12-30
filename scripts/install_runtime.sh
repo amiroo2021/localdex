@@ -202,7 +202,6 @@ apt-get update
 apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    git \
     python3.12 \
     python3.12-venv \
     python3.12-dev \
@@ -535,7 +534,7 @@ echo "Telegram service: $SERVICE_NAME.service"
 echo "WebTrade service: $SERVICE_NAME-webtrade.service"
 echo "WebTrade port: $WEB_PORT"
 echo "Python: $(.venv/bin/python --version)"
-echo "Git revision: $(git rev-parse --short HEAD)"
+echo "Runtime revision: ${LOCALDEX_BOOTSTRAP_REVISION:-not recorded}"
 echo
 echo "Telegram commands:"
 echo "  /trade"

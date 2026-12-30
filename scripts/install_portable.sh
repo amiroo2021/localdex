@@ -2,54 +2,8 @@
 set -Eeuo pipefail
 umask 077
 
-REPOSITORY="https://github.com/amiroo2021/localdex.git"
+REPOSITORY="https://github.com/amiroo2021/localdex"
 DEFAULT_ROOT="/root/portabledex"
-
-# Shared production checkout policy.
-RUNTIME_EXCLUDED_DIRS=(
-    "tests"
-    "archive"
-    "docs"
-    "plugins/backtest/GoldenFib/tests"
-    "plugins/backtest/GoldenFib/reference"
-)
-
-runtime_sparse_patterns() {
-    printf '%s\n' '/*'
-
-    local directory
-    for directory in "${RUNTIME_EXCLUDED_DIRS[@]}"; do
-        printf '!/%s/\n' "$directory"
-    done
-}
-
-configure_runtime_checkout() {
-    runtime_sparse_patterns |
-        git sparse-checkout set --no-cone --stdin
-}
-
-runtime_checkout_is_clean() {
-    [ "$(git config --bool core.sparseCheckout || true)" = true ] ||
-        return 1
-
-    [ "$(git config --bool core.sparseCheckoutCone || true)" = false ] ||
-        return 1
-
-    local actual expected directory
-
-    actual="$(git sparse-checkout list)" || return 1
-    expected="$(runtime_sparse_patterns)" || return 1
-
-    [ "$actual" = "$expected" ] || return 1
-
-    for directory in "${RUNTIME_EXCLUDED_DIRS[@]}"; do
-        [ ! -e "$directory" ] || return 1
-        [ ! -L "$directory" ] || return 1
-    done
-
-    return 0
-}
-
 
 if [ "${EUID}" -ne 0 ]; then
     echo "Run this installer as root or with sudo."
@@ -298,439 +252,240 @@ if [ "$(ps -p 1 -o comm=)" != systemd ]; then
     exit 1
 fi
 
+# All source is fetched by immutable commit; no Git network operations.
+TARGET_REVISION="${LOCALDEX_BOOTSTRAP_REVISION:-}"
+WORK="${LOCALDEX_BOOTSTRAP_WORK:-}"
+if [[ ! "$TARGET_REVISION" =~ ^[0-9a-f]{40}$ ]] ||
+   [ ! -f "$WORK/runtime_deploy.py" ] || [ ! -f "$WORK/tree.json" ]; then
+    echo "STOP: Run the public install.sh bootstrap."
+    exit 1
+fi
 
 RESUME=0
 PRECONFIGURED=0
 
 if [ -e "$INSTALL_ROOT" ]; then
-    if [ ! -d "$INSTALL_ROOT" ]; then
-        echo "Installation path is not a directory."
-        exit 1
-    fi
-
+    test -d "$INSTALL_ROOT"
     if [ -n "$(ls -A -- "$INSTALL_ROOT")" ]; then
-
-        if [ -d "$INSTALL_ROOT/.git" ] &&
-           [ -f "$INSTALL_ROOT/install_dependencies.sh" ] &&
-           [ -f "$INSTALL_ROOT/scripts/install_runtime.sh" ]; then
-
-            EXISTING_REMOTE="$(git -C "$INSTALL_ROOT" \
-                remote get-url origin 2>/dev/null || true)"
-
-            case "$EXISTING_REMOTE" in
-                https://github.com/amiroo2021/localdex.git|\
-                https://github.com/amiroo2021/localdex|\
-                git@github.com:amiroo2021/localdex.git)
-                    ;;
-                *)
-                    echo "Unrecognized repository."
-                    exit 1
-                    ;;
-            esac
-
-            if [ -n "$(git -C "$INSTALL_ROOT" status \
-                --porcelain --untracked-files=no)" ]; then
-                echo "Existing source contains local modifications."
-                echo "Refusing to overwrite them."
-                exit 1
-            fi
-
+        if [ -f "$INSTALL_ROOT/.portable-runtime.json" ] ||
+           [ -f "$INSTALL_ROOT/.portable-runtime-pending.json" ] ||
+           { [ -d "$INSTALL_ROOT/.git" ] &&
+             [ -f "$INSTALL_ROOT/install_dependencies.sh" ] &&
+             [ -f "$INSTALL_ROOT/scripts/install_runtime.sh" ]; }; then
             RESUME=1
-
             echo "Existing PortableDex installation detected."
-            echo "Installation will resume without deleting files."
-
         elif [ -f "$INSTALL_ROOT/.env" ] &&
              [ ! -L "$INSTALL_ROOT/.env" ] &&
              [ "$(find "$INSTALL_ROOT" -mindepth 1 -maxdepth 1 ! -name .env -printf x)" = "" ]; then
-
             PRECONFIGURED=1
-
             echo "Existing configuration-only directory detected."
-            echo "The existing .env will be preserved."
-
         else
-            echo "Unrelated nonempty directory detected."
-            echo "Existing files have been preserved."
+            echo "Unrelated nonempty directory detected. Existing files preserved."
             exit 1
         fi
     fi
 fi
 
-# Require a verified revision from the public bootstrap.
-TARGET_REVISION="${LOCALDEX_BOOTSTRAP_REVISION:-}"
+# The lock lives outside the application tree and works before fresh install.
+LOCK_ID="$(printf '%s' "$INSTALL_ROOT" | sha256sum | awk '{print $1}')"
+exec 9>"/run/lock/portable-runtime-$LOCK_ID.lock"
+flock -n 9 || { echo "Another installer is already running."; exit 1; }
 
-if [[ ! "$TARGET_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "STOP: Run the public install.sh bootstrap."
-    exit 1
-fi
+deploy() {
+    python3 "$WORK/runtime_deploy.py" "$1" "$INSTALL_ROOT" "$WORK" "$TARGET_REVISION"
+}
 
-# Completed installations use the unified upgrade path.
+# Existing service ownership and layout checks are unchanged.
+UPGRADE=0
 if [ "$RESUME" -eq 1 ]; then
-
-    read -r -p "Existing service base name [$SERVICE_NAME]: " \
-        EXISTING_SERVICE <&3
-
+    read -r -p "Existing service base name [$SERVICE_NAME]: " EXISTING_SERVICE <&3
     SERVICE_NAME="${EXISTING_SERVICE:-$SERVICE_NAME}"
-
     if [[ ! "$SERVICE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$ ]] ||
        [[ "$SERVICE_NAME" == *.service ]]; then
         echo "Invalid service name."
         exit 1
     fi
-
     TELEGRAM_UNIT="$SERVICE_NAME.service"
     WEBTRADE_UNIT="$SERVICE_NAME-webtrade.service"
-
     if systemctl cat "$TELEGRAM_UNIT" >/dev/null 2>&1 ||
        systemctl cat "$WEBTRADE_UNIT" >/dev/null 2>&1; then
-
-        echo "===== EXISTING INSTALLATION UPGRADE ====="
-
-        cd "$INSTALL_ROOT"
-
+        UPGRADE=1
         UNITS=("$TELEGRAM_UNIT" "$WEBTRADE_UNIT")
-
         for UNIT in "${UNITS[@]}"; do
-
-            test "$(systemctl show "$UNIT" \
-                -p LoadState --value)" = loaded
-
-            test "$(systemctl show "$UNIT" \
-                -p WorkingDirectory --value)" = "$INSTALL_ROOT"
-
-            test "$(systemctl show "$UNIT" \
-                -p User --value)" = root
-
+            test "$(systemctl show "$UNIT" -p LoadState --value)" = loaded
+            test "$(systemctl show "$UNIT" -p WorkingDirectory --value)" = "$INSTALL_ROOT"
+            test "$(systemctl show "$UNIT" -p User --value)" = root
             if [ "$UNIT" = "$TELEGRAM_UNIT" ]; then
                 ENTRYPOINT=localdex_bot.py
             else
                 ENTRYPOINT=webtrade.py
             fi
-
-            EXEC_START="$(systemctl show "$UNIT" \
-                -p ExecStart --value)"
-
+            EXEC_START="$(systemctl show "$UNIT" -p ExecStart --value)"
             [[ "$EXEC_START" == *"$INSTALL_ROOT/.venv/bin/python"* ]]
             [[ "$EXEC_START" == *"$INSTALL_ROOT/$ENTRYPOINT"* ]]
-
-            systemctl is-active --quiet "$UNIT" || {
-                echo "STOP: Both services must be active."
-                echo "Review the existing installation first."
-                exit 1
-            }
-
+            # A pending deployment can be resumed with stopped services.
+            if [ ! -f "$INSTALL_ROOT/.portable-runtime-pending.json" ]; then
+                systemctl is-active --quiet "$UNIT" || {
+                    echo "STOP: Both services must be active before a normal upgrade."
+                    exit 1
+                }
+            fi
         done
+        test -x "$INSTALL_ROOT/.venv/bin/python"
+        test ! -L "$INSTALL_ROOT/.venv"
+        test -f "$INSTALL_ROOT/.env"
+        test ! -L "$INSTALL_ROOT/.env"
+        test "$(stat -c '%h' "$INSTALL_ROOT/.env")" = 1
+    fi
+fi
 
-        test "$(git branch --show-current)" = main
-        test -z "$(git status --porcelain --untracked-files=no)"
-        test -x .venv/bin/python
-        test -f .env
-        test ! -L .env
-        test "$(stat -c '%h' .env)" = 1
+if [ "$UPGRADE" -eq 0 ] &&
+   [ "$TARGET_REVISION" != "${LOCALDEX_BOOTSTRAP_ENGINE_REVISION:-$TARGET_REVISION}" ]; then
+    echo "Historical deployment is only supported for existing service recovery."
+    exit 1
+fi
 
-        # Prevent concurrent installer upgrades.
-        exec 9>"$(git rev-parse --absolute-git-dir)/portable-upgrade.lock"
-        flock -n 9 || {
-            echo "Another upgrade is already running."
-            exit 1
-        }
-
-        OLD="$(git rev-parse HEAD)"
-
-        git fetch --no-tags origin \
-            refs/heads/main:refs/remotes/origin/main
-
-        NEW="$(git rev-parse origin/main)"
-
-        if [ "$NEW" != "$TARGET_REVISION" ]; then
-            echo "GitHub main changed during installation."
-            echo "Please rerun the standard installer command."
+if [ "$UPGRADE" -eq 0 ]; then
+    for UNIT in "$SERVICE_NAME.service" "$SERVICE_NAME-webtrade.service"; do
+        if systemctl cat "$UNIT" >/dev/null 2>&1 ||
+           systemctl is-active --quiet "$UNIT"; then
+            echo "Existing service detected: $UNIT"
             exit 1
         fi
+    done
+fi
 
-        echo "Current revision: $OLD"
-        echo "Latest revision:  $NEW"
+# Stage and hash-check only missing or changed runtime files before stopping
+# services. The temporary download directory is removed by install.sh.
+echo "===== PREPARE INCREMENTAL RUNTIME DEPLOYMENT ====="
+deploy prepare
+read -r OLD CHANGE_COUNT REMOVE_COUNT DEPENDENCIES_CHANGED LEGACY WAS_PENDING < <(deploy summary)
+echo "Current revision: $OLD"
+echo "Target revision:  $TARGET_REVISION"
+echo "Files to update:  $CHANGE_COUNT"
+echo "Managed obsolete files to remove: $REMOVE_COUNT"
 
-        if [ "$OLD" = "$NEW" ] &&
-           runtime_checkout_is_clean; then
+if [ "$UPGRADE" -eq 1 ] &&
+   [ "$CHANGE_COUNT" -eq 0 ] && [ "$REMOVE_COUNT" -eq 0 ] &&
+   [ "$DEPENDENCIES_CHANGED" -eq 0 ] && [ "$LEGACY" -eq 0 ] &&
+   [ "$WAS_PENDING" -eq 0 ]; then
+    if [ "$OLD" != "$TARGET_REVISION" ]; then
+        # A development-only commit can advance the revision without
+        # altering a single runtime byte or restarting the services.
+        deploy begin
+        deploy apply
+        deploy finalize
+        echo "Runtime revision metadata updated: $TARGET_REVISION"
+    fi
+    echo "Installation is already up to date. No service restart required."
+    exit 0
+fi
 
-            echo "Installation is already up to date."
-            echo "Production checkout is already clean."
-            echo "No service restart required."
+if [ "$LEGACY" -eq 1 ]; then
+    echo "This will convert the existing production Git checkout into a runtime deployment."
+    echo "After successful validation, its local .git directory will be removed."
+    echo "Do NOT migrate a development Git repository."
+    if [ "$WAS_PENDING" -eq 0 ]; then
+        read -r -p "Type MIGRATE to authorize conversion: " MIGRATE <&3
+        if [ "$MIGRATE" != MIGRATE ]; then
+            echo "Migration cancelled."
             exit 0
         fi
+    fi
+fi
 
-        git merge-base --is-ancestor "$OLD" "$NEW" || {
-            echo "STOP: Update is not a verified fast-forward."
-            exit 1
-        }
+if [ "$DEPENDENCIES_CHANGED" -eq 1 ]; then
+    if [ "$UPGRADE" -eq 1 ]; then command -v python3.12 >/dev/null; fi
+    echo "Dependencies will be installed/updated in the existing virtual environment."
+else
+    echo "Dependencies unchanged; no reinstall required."
+fi
+echo "No source backup or replacement virtual environment will be created."
+echo "Persistent configuration, journals and databases are not managed source."
+echo "A failure after deployment begins requires retry/recovery from GitHub."
 
-        DEPENDENCIES_CHANGED=0
+if [ "$UPGRADE" -eq 1 ]; then
+    echo "Existing systemd definitions and HTTPS configuration will be preserved."
+    echo "Ensure no ladder submission or backtest is running."
+    read -r -p "Proceed with upgrade? [y/N]: " ANSWER <&3
+    case "$ANSWER" in
+        y|Y|yes|YES) ;;
+        *) echo "Upgrade cancelled."; exit 0 ;;
+    esac
 
-        if ! git diff --quiet "$OLD" "$NEW" -- \
-            requirements.txt install_dependencies.sh; then
-            DEPENDENCIES_CHANGED=1
-        fi
+    cd "$INSTALL_ROOT"
+    ENV_HASH="$(sha256sum .env | awk '{print $1}')"
 
-        if [ "$DEPENDENCIES_CHANGED" -eq 1 ]; then
-            command -v python3.12 >/dev/null
-            test ! -L .venv
+    failed_upgrade() {
+        local rc="${1:-1}"
+        trap - ERR INT TERM
+        set +e
+        systemctl stop "${UNITS[@]}" || echo "WARNING: Unable to stop both services; inspect service state."
+        echo "Upgrade incomplete. No local backup was created."
+        echo "The pending deployment metadata has been preserved."
+        echo "Rerun the universal installer to finish the update."
+        echo "The previous revision was: $OLD"
+        echo "For recovery, redeploy a supported known-good GitHub revision."
+        echo "Services remain stopped until deployment validation succeeds."
+        exit "$rc"
+    }
 
-            if [ -e .venv.previous ] || [ -L .venv.previous ]; then
-                test -d .venv.previous
-                test ! -L .venv.previous
-                test -f .venv.previous/pyvenv.cfg
-            fi
-        fi
+    deploy begin
+    trap 'failed_upgrade $?' ERR
+    trap 'failed_upgrade 130' INT
+    trap 'failed_upgrade 143' TERM
+    systemctl stop "${UNITS[@]}"
+    for UNIT in "${UNITS[@]}"; do
+        test "$(systemctl show "$UNIT" -p ActiveState --value)" = inactive
+    done
 
-        if git cat-file -e "$NEW:.env" 2>/dev/null; then
-            echo "STOP: Target revision unexpectedly tracks .env."
-            exit 1
-        fi
+    deploy apply
+    test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
 
-        # Refuse newly tracked files that collide with local data.
-        python3 - "$OLD" "$NEW" <<'PY_COLLISIONS'
-import os
-import subprocess
-import sys
+    if [ "$DEPENDENCIES_CHANGED" -eq 1 ]; then
+        command -v python3.12 >/dev/null
+        PIP_NO_CACHE_DIR=1 PYTHON_BIN=python3.12 bash install_dependencies.sh
+    fi
 
-raw = subprocess.check_output([
-    "git", "diff", "--no-renames", "--name-only",
-    "--diff-filter=A", "-z", sys.argv[1], sys.argv[2]
-])
+    test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
+    .venv/bin/python webtrade.py --check-config
 
-for value in raw.split(b"\0"):
-    if value and os.path.lexists(os.fsdecode(value)):
-        raise SystemExit(
-            "STOP: New tracked file conflicts with local storage."
-        )
-PY_COLLISIONS
-
-        echo
-        echo "Existing configuration and services will be preserved."
-        if [ "$DEPENDENCIES_CHANGED" -eq 1 ]; then
-            echo "Dependencies changed; a new environment will be prepared."
-            echo "The existing environment will be retained for recovery."
-        else
-            echo "Dependencies unchanged; no reinstall required."
-        fi
-        echo "No certificate regeneration."
-        echo "Development files will be excluded."
-        echo
-        echo "Ensure no ladder submission or backtest is running."
-
-        read -r -p "Proceed with upgrade? [y/N]: " \
-            ANSWER <&3
-
-        case "$ANSWER" in
-            y|Y|yes|YES) ;;
-            *) echo "Upgrade cancelled."; exit 0 ;;
-        esac
-
-        ENV_HASH="$(sha256sum .env | awk '{print $1}')"
-
-        # Existing SDK metadata conflicts must not block
-        # source-only upgrades with unchanged dependencies.
-        PIP_BASELINE="$({ .venv/bin/python -m pip check 2>&1 || true; } | LC_ALL=C sort)"
-
-        RECOVERY_DIR=""
-
-        rollback_upgrade() {
-            local rc="${1:-1}"
-
-            trap - ERR INT TERM
-            set +e
-
-            echo "Upgrade failed. Restoring previous source."
-
-            if ! systemctl stop "${UNITS[@]}"; then
-                echo "STOP: Unable to stop services safely."
-                exit "$rc"
-            fi
-
-            for UNIT in "${UNITS[@]}"; do
-                if [ "$(systemctl show "$UNIT" \
-                    -p ActiveState --value)" != inactive ]; then
-                    echo "STOP: Service did not stop safely: $UNIT"
-                    exit "$rc"
-                fi
-            done
-
-            if [ -n "$RECOVERY_DIR" ] &&
-               [ -d "$RECOVERY_DIR/original" ]; then
-
-                if [ -e .venv ] || [ -L .venv ]; then
-                    mv -- .venv "$RECOVERY_DIR/failed" || exit "$rc"
-                fi
-
-                mv -- "$RECOVERY_DIR/original" .venv || exit "$rc"
-
-                echo "Previous Python environment restored."
-            fi
-
-            if git reset --keep "$OLD" &&
-               test "$(git rev-parse HEAD)" = "$OLD" &&
-               test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"; then
-
-                systemctl start "${UNITS[@]}"
-
-                for UNIT in "${UNITS[@]}"; do
-                    systemctl is-active --quiet "$UNIT" ||
-                        echo "Manual service recovery required: $UNIT"
-                done
-
-                echo "Previous source restored."
-
-            else
-                echo "Automatic rollback could not complete."
-                echo "Manual recovery required."
-            fi
-
-            exit "$rc"
-        }
-
-        trap 'rollback_upgrade $?' ERR
-        trap 'rollback_upgrade 130' INT
-        trap 'rollback_upgrade 143' TERM
-
-        echo "Stopping existing services..."
-        systemctl stop "${UNITS[@]}"
-
-        for UNIT in "${UNITS[@]}"; do
-            test "$(systemctl show "$UNIT" \
-                -p ActiveState --value)" = inactive
-        done
-
-        if [ "$OLD" != "$NEW" ]; then
-            git merge --ff-only --no-overwrite-ignore "$NEW"
-        fi
-
-        configure_runtime_checkout
-        runtime_checkout_is_clean
-
-        test "$(git rev-parse HEAD)" = "$NEW"
-        test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
-        test -z "$(git status --porcelain --untracked-files=no)"
-
-        if [ "$DEPENDENCIES_CHANGED" -eq 1 ]; then
-
-            echo "===== PREPARE REPLACEMENT DEPENDENCIES ====="
-
-            RECOVERY_DIR="$(mktemp -d "$INSTALL_ROOT/.upgrade-env.XXXXXXXX")"
-            chmod 700 "$RECOVERY_DIR"
-
-            mv -- .venv "$RECOVERY_DIR/original"
-
-            PYTHON_BIN=python3.12 bash install_dependencies.sh
-
-            test -x .venv/bin/python
-
-            echo "Replacement dependency environment validated."
-
-        else
-
-            PIP_AFTER="$({ .venv/bin/python -m pip check 2>&1 || true; } | LC_ALL=C sort)"
-
-            if [ "$PIP_AFTER" != "$PIP_BASELINE" ]; then
-                echo "STOP: Dependency validation changed during upgrade."
-                printf '%s\n' "$PIP_AFTER"
-                false
-            fi
-
-            if [ "$PIP_AFTER" != "No broken requirements found." ]; then
-                echo "WARNING: Pre-existing dependency diagnostics unchanged."
-                printf '%s\n' "$PIP_AFTER"
-            else
-                echo "Dependency validation passed."
-            fi
-
-        fi
-
-        test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
-
-        .venv/bin/python webtrade.py --check-config
-
-        .venv/bin/python - <<'PY_UPGRADE'
+    .venv/bin/python - <<'PY_UPGRADE'
 import importlib
 from pathlib import Path
 
 root = Path.cwd().resolve()
-
-adapters = sorted(
-    Path("plugins/trade/agents").glob("x_*_agent.py")
-)
-
+adapters = sorted(Path("plugins/trade/agents").glob("x_*_agent.py"))
 assert adapters, "No exchange adapters found"
-
 for path in adapters:
     name = ".".join(path.with_suffix("").parts)
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve().is_relative_to(root)
 
 import localdex_bot
-
 assert localdex_bot.TOKEN
 assert localdex_bot.ALLOWED_USERS
-
 print("Exchange adapter imports:", len(adapters))
 print("Telegram configuration valid")
 PY_UPGRADE
 
-        systemctl start "${UNITS[@]}"
+    systemctl start "${UNITS[@]}"
+    sleep 5
+    for UNIT in "${UNITS[@]}"; do
+        systemctl is-active --quiet "$UNIT"
+    done
+    deploy finalize
+    trap - ERR INT TERM
 
-        sleep 5
-
-        for UNIT in "${UNITS[@]}"; do
-            systemctl is-active --quiet "$UNIT"
-        done
-
-        if [ "$OLD" != "$NEW" ]; then
-            git update-ref refs/localdex/previous "$OLD"
-        fi
-
-        trap - ERR INT TERM
-
-        if [ -n "$RECOVERY_DIR" ] &&
-           [ -d "$RECOVERY_DIR/original" ]; then
-
-            if [ -d .venv.previous ]; then
-                mv -- .venv.previous "$RECOVERY_DIR/older"
-            fi
-
-            mv -- "$RECOVERY_DIR/original" .venv.previous
-
-            rm -rf -- "$RECOVERY_DIR"
-
-            echo "One previous Python environment retained."
-        fi
-
-        echo
-        echo "===== PORTABLE UPGRADE COMPLETE ====="
-        echo "Installation: $INSTALL_ROOT"
-        echo "Revision: $(git rev-parse HEAD)"
-        echo "Existing configuration preserved."
-        echo "Existing systemd definitions preserved."
-        echo "No full installation backup created."
-        echo "No test trades submitted."
-
-        exit 0
-    fi
+    echo "===== PORTABLE UPGRADE COMPLETE ====="
+    echo "Installation: $INSTALL_ROOT"
+    echo "Revision: $TARGET_REVISION"
+    echo "Existing configuration and systemd definitions preserved."
+    echo "No source or virtual environment backup created."
+    echo "No test trades submitted."
+    exit 0
 fi
 
-for UNIT in \
-    "$SERVICE_NAME.service" \
-    "$SERVICE_NAME-webtrade.service"
-do
-    if systemctl cat "$UNIT" >/dev/null 2>&1 ||
-       systemctl is-active --quiet "$UNIT"; then
-        echo "Existing service detected: $UNIT"
-        echo "Choose another service name."
-        exit 1
-    fi
-done
-
-echo
 echo "===== INSTALLATION SUMMARY ====="
 echo "Directory: $INSTALL_ROOT"
 echo "Telegram: $SERVICE_NAME.service"
@@ -741,116 +496,29 @@ echo "WebTrade: public HTTPS by default"
 echo "An explicit WEB_HTTPS=0 retains private HTTP."
 echo "Public HTTPS requires reachable TCP port 80"
 echo "and the configured WebTrade port."
-echo
-
-read -r -p "Proceed with installation? [Y/n]: " \
-    ANSWER <&3
-
+read -r -p "Proceed with installation? [Y/n]: " ANSWER <&3
 case "${ANSWER:-y}" in
     y|Y|yes|YES) ;;
     *) echo "Installation cancelled."; exit 0 ;;
 esac
 
-echo "===== PREPARE GITHUB ACCESS ====="
-
-export DEBIAN_FRONTEND=noninteractive
-
-apt-get update
-
-apt-get install -y --no-install-recommends \
-    ca-certificates \
-    git \
-    curl
-
-echo "===== CLONE APPLICATION ====="
-
-mkdir -p -- "$(dirname "$INSTALL_ROOT")"
-
-
-if [ "$RESUME" -eq 1 ]; then
-
-    echo "Updating interrupted installation."
-
-    git -C "$INSTALL_ROOT" fetch origin main
-
-    test "$(git -C "$INSTALL_ROOT" rev-parse origin/main)" = "$TARGET_REVISION"
-
-    git -C "$INSTALL_ROOT" merge --ff-only --no-overwrite-ignore "$TARGET_REVISION"
-
-elif [ "$PRECONFIGURED" -eq 1 ]; then
-
-    echo "Installing source alongside existing configuration."
-
-    chmod 600 "$INSTALL_ROOT/.env"
-
+ENV_HASH=""
+if [ -f "$INSTALL_ROOT/.env" ]; then
+    test ! -L "$INSTALL_ROOT/.env"
+    test "$(stat -c '%h' "$INSTALL_ROOT/.env")" = 1
     ENV_HASH="$(sha256sum "$INSTALL_ROOT/.env" | awk '{print $1}')"
-
-    git -C "$INSTALL_ROOT" init -b main
-    git -C "$INSTALL_ROOT" remote add origin "$REPOSITORY"
-    git -C "$INSTALL_ROOT" fetch --depth 1 origin main
-
-    test "$(git -C "$INSTALL_ROOT" rev-parse origin/main)" = "$TARGET_REVISION"
-
-    if git -C "$INSTALL_ROOT" cat-file -e origin/main:.env 2>/dev/null; then
-        echo "STOP: Repository unexpectedly tracks .env."
-        exit 1
-    fi
-
-    git -C "$INSTALL_ROOT" checkout -b main \
-        --track origin/main
-
-    test "$(sha256sum "$INSTALL_ROOT/.env" | awk '{print $1}')" = "$ENV_HASH"
-
-    git -C "$INSTALL_ROOT" check-ignore -q .env
-
-    echo "Existing .env preserved byte-for-byte."
-
-else
-
-    git clone --depth 1 --branch main --single-branch \
-        "$REPOSITORY" "$INSTALL_ROOT"
-
 fi
-
+deploy begin
+deploy apply
 cd "$INSTALL_ROOT"
-
-if [ "$(git rev-parse HEAD)" != "$TARGET_REVISION" ]; then
-    echo "STOP: GitHub main changed during installation."
-    echo "Rerun the standard installer command."
-    exit 1
+if [ -n "$ENV_HASH" ]; then
+    test "$(sha256sum .env | awk '{print $1}')" = "$ENV_HASH"
 fi
 
-echo "===== CONFIGURE PRODUCTION CHECKOUT ====="
-
-configure_runtime_checkout
-runtime_checkout_is_clean || {
-    echo "STOP: Production checkout policy verification failed."
-    exit 1
-}
-
-test -f localdex_bot.py
-test -f webtrade.py
-test -f paths.py
-test -f requirements.txt
-test -f install_dependencies.sh
-test -f scripts/install_runtime.sh
-test -d plugins/trade
-test -d plugins/tradespot
-test -d plugins/backtest/GoldenFib/goldenfibo
-
-echo "Production checkout configured."
-echo "Development tests, archives, documentation and legacy research excluded."
-
-echo "Installed source revision:"
-git log -1 --oneline
-
-test -f scripts/install_runtime.sh
-
-bash scripts/install_runtime.sh \
-    --service-name "$SERVICE_NAME" <&3
-
-echo
+PIP_NO_CACHE_DIR=1 bash scripts/install_runtime.sh --service-name "$SERVICE_NAME" <&3
+deploy finalize
 echo "===== BOOTSTRAP COMPLETE ====="
-echo "Installation directory: $INSTALL_ROOT"
+echo "Installation: $INSTALL_ROOT"
+echo "Revision: $TARGET_REVISION"
 echo "Telegram service: $SERVICE_NAME.service"
 echo "WebTrade service: $SERVICE_NAME-webtrade.service"
