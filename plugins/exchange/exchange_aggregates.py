@@ -945,6 +945,7 @@ def hyperliquid_entry_order_ids(group, account):
 EXPLICIT_ID_CANCEL_EXCHANGES = frozenset({
     "hyperliquid",
     "lighter",
+    "pacifica",
 })
 
 
@@ -1407,7 +1408,7 @@ def execute_hyperliquid_cancellation(
     desk, exchange, current, *, progress=None,
 ):
     if (
-        exchange.lower() == "hyperliquid"
+        exchange.lower() in EXPLICIT_ID_CANCEL_EXCHANGES
         and _scoped_management_available(
             desk, exchange, "cancel_order_group"
         )

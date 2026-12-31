@@ -323,6 +323,7 @@ def record_pacifica_ratelimit_headers(
         else:
             parsed["get_cost_source"] = "documented_max"
         parsed["last_remaining"] = parsed["remaining"]
+        parsed["last_reliable_at"] = captured
         _pacifica_rate_limit.clear()
         _pacifica_rate_limit.update(parsed)
     else:
@@ -1557,230 +1558,450 @@ def _count_open_limit_by_side(
     return counts
 
 
-def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalResponse:
-    """Cancel every open limit order for ``(symbol, side)`` on the account.
+CONFIRMED_MANAGEMENT_OPERATIONS = frozenset({
+    "cancel_order_group",
+})
 
-    Wizard contract:
-      - ``request["symbol"]`` : str, required, uppercase
-      - ``request["side"]``   : str, required, order side (``buy``/``sell``)
-                               or position side (``long``/``short``)
-                               from the positions view.
+PACIFICA_CREDIT_PER_CANCEL = Decimal("0.5")
 
-    Pacifica doesn't expose a per-(symbol, side) bulk-cancel
-    endpoint. The ``/orders/cancel_all`` endpoint takes a symbol but
-    no side filter — calling it would cancel resting orders on BOTH
-    sides of the same symbol, which is wrong if the user has both
-    sides open. To stay safe, we cancel per-order via
-    ``/orders/cancel`` and parallelise with a small thread pool.
 
-    Pipeline:
-      1. Snapshot the open-orders list.
-      2. Filter to (symbol, canonical-side) targets; remember their
-         Pacifica order_ids.
-      3. Cancel each order in parallel; record per-order outcome.
-      4. Re-snapshot and confirm the targets are gone. This is the
-         authoritative verification — the per-order cancel ack can
-         be misleading if the order was filled between our snapshot
-         and our cancel POST.
-    """
-    creds = _lookup_credentials(account)
-    if creds is None:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="UNKNOWN_ACCOUNT",
-            message="Unknown or incomplete Pacifica account credentials.",
+def _pacifica_cancel_wait_budget(required):
+    """Wait for credits using headers and the local ledger, without GET probes."""
+    required = Decimal(str(required))
+
+    for attempt in range(3):
+        now = time.monotonic()
+        snap = dict(_pacifica_rate_limit)
+
+        window = float(
+            snap.get("window_seconds")
+            or PACIFICA_LADDER_CREDIT_WINDOW_SECONDS
         )
+
+        captured = snap.get("captured_at")
+
+        fresh = (
+            snap.get("reliable") is True
+            and captured is not None
+            and now - float(captured)
+                <= PACIFICA_RATELIMIT_HEADER_MAX_AGE_SECONDS
+        )
+
+        if fresh:
+            quota = Decimal(str(
+                snap.get("quota") or PACIFICA_LADDER_DEFAULT_QUOTA
+            ))
+
+            if required > quota:
+                return False
+
+            remaining = Decimal(str(snap["remaining"]))
+
+            if remaining >= required:
+                return True
+
+            age = max(0.0, now - float(captured))
+
+            wait = max(
+                window - age,
+                float(snap.get("reset_seconds") or 0) - age,
+                0.0,
+            )
+
+        else:
+            quota = min(
+                Decimal(str(
+                    snap.get("quota") or PACIFICA_LADDER_DEFAULT_QUOTA
+                )),
+                Decimal(str(PACIFICA_LADDER_DEFAULT_QUOTA)),
+            )
+
+            budget = required + Decimal(str(
+                PACIFICA_LADDER_SHARED_TRAFFIC_RESERVE
+            ))
+
+            if budget > quota:
+                return False
+
+            wait = _pacifica_local_wait_for_budget(
+                now, budget, quota, window
+            )
+
+            last_at = snap.get("last_reliable_at")
+            last_remaining = snap.get("last_remaining")
+
+            if (
+                last_at is not None
+                and last_remaining is not None
+                and now - float(last_at) < window
+            ):
+                later_spend = sum(
+                    Decimal(str(amount))
+                    for ts, amount in _pacifica_credit_spends
+                    if ts >= float(last_at)
+                )
+
+                available = Decimal(str(last_remaining)) - later_spend
+
+                if available < budget:
+                    wait = max(
+                        wait,
+                        window - (now - float(last_at)),
+                    )
+
+            if wait <= 0:
+                return True
+
+        if attempt == 2 or wait > 65:
+            return False
+
+        logger.info(
+            "Pacifica cancellation credit pacing: waiting %.1fs",
+            wait,
+        )
+
+        time.sleep(wait + 0.2)
+
+    return False
+
+
+def _pacifica_cancel_read(address, symbol):
+    cost = Decimal(str(PACIFICA_CREDIT_HEAVY_GET))
+
+    if not _pacifica_cancel_wait_budget(cost):
+        raise RuntimeError("PACIFICA_CREDIT_BUDGET_UNAVAILABLE")
+
+    try:
+        rows = _pacifica_read_order_rows(address)
+    finally:
+        record_pacifica_credit_spend(float(cost))
+
+    result = {}
+
+    for row in rows:
+        native_symbol = str(row.get("symbol") or "").strip().upper()
+
+        if not native_symbol:
+            raise RuntimeError("Order snapshot contains an unknown symbol")
+
+        if native_symbol != symbol:
+            continue
+
+        oid = _pacifica_management_order_id(row.get("order_id"))
+
+        if oid is None or oid in result:
+            raise RuntimeError("Invalid or duplicate target-market order ID")
+
+        result[oid] = row
+
+    return result
+
+
+def _pacifica_cancel_rate_limited(exc):
+    if isinstance(exc, _PacificaHTTPError) and exc.status == 429:
+        return True
+
+    reason = str(exc).casefold()
+
+    return any(token in reason for token in (
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "too many requests",
+    ))
+
+
+def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    """Shared /trade and confirmed /exchange batch cancellation engine."""
+    creds = _lookup_credentials(account)
 
     symbol = str(request.get("symbol") or "").strip().upper()
-    request_side = str(request.get("side") or "").strip().lower()
-    if not symbol:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="MISSING_SYMBOL", message="Symbol is required.",
-        )
-    if request_side in {"buy", "long"}:
-        canonical_side = "buy"
-    elif request_side in {"sell", "short"}:
-        canonical_side = "sell"
-    else:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="INVALID_SIDE", message="Side must be 'buy' or 'sell'.",
-        )
-    try:
-        canonical = _canonical_market_symbol(symbol)
-    except ValueError:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="INSTRUMENT_NOT_FOUND",
-            message=f"Instrument not found: {symbol}",
-        )
-    except Exception as exc:  # noqa: BLE001
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="INSTRUMENT_RESOLUTION_UNAVAILABLE",
-            message=sanitize_error_message(str(exc)),
-        )
-    pacific_side = _pacifica_book_side(canonical_side)
+    side = str(request.get("side") or "").strip().lower()
 
-    # --- 1. snapshot open orders ---
-    try:
-        before = _get_open_orders(creds["address"])
-    except Exception as exc:  # noqa: BLE001
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="ORDERS_UNAVAILABLE",
-            message=sanitize_error_message(str(exc)),
-        )
+    side = {"long": "buy", "short": "sell"}.get(side, side)
 
-    # --- 2. identify targets (same symbol/side rules as display) ---
-    target_ids = _select_open_limit_targets(before, canonical, pacific_side)
-    same_symbol = _count_open_limit_by_side(before, canonical)
+    scoped = request.get("confirmed_route_scope") is True
 
-    # Empty target set is NOT a verified success. Display uses bid=buy
-    # / ask=sell; a mapping bug here used to report remaining=0 Passed.
-    if not target_ids:
-        opposite = "ask" if pacific_side == "bid" else "bid"
-        reason = (
-            "No matching open %s %s (%s) limit orders. Snapshot: %s open "
-            "limit orders; %s bid=%s ask=%s."
-            % (
-                canonical,
-                canonical_side,
-                pacific_side,
-                len(before),
-                canonical,
-                same_symbol.get("bid", 0),
-                same_symbol.get("ask", 0),
-            )
-        )
-        status = "selection_mismatch" if same_symbol.get(opposite, 0) else "already_absent"
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=creds["account"],
-            code="NO_MATCHING_ORDERS",
-            message=reason,
-            cancel_group=CanonicalCancelGroupResult(
-                symbol=symbol, side=canonical_side,
-                targeted_order_count=0, cancelled_order_count=0,
-                confirmed_absent_count=0, remaining_target_count=0,
-                verified=False, partial=False, status=status,
-                batch_count=0, batches=[],
-                requested_cancel_count=0,
-                exchange_reason=reason,
-            ),
-            data={
-                "snapshot_open_limit": len(before),
-                "symbol_bid": same_symbol.get("bid", 0),
-                "symbol_ask": same_symbol.get("ask", 0),
-                "book_side": pacific_side,
-            },
-        )
-
-    # --- 3. cancel each target in parallel ---
-    batches: List[Dict[str, Any]] = []
+    target_ids = []
     accepted = 0
-    # Per-order outcomes keyed by order_id (so the post-cancel
-    # verification can count "targets that we believe we cancelled").
-    per_order_outcome: Dict[int, Tuple[bool, str]] = {}
+    absent = 0
+    batches = []
+    attempted = False
+    complete = False
 
-    def _cancel_one(order_id: int) -> Tuple[int, bool, str]:
-        ok, reason = _signed_cancel_order(creds, canonical, order_id)
-        return order_id, ok, reason
+    resolved_account = creds["account"] if creds else account
 
-    with ThreadPoolExecutor(max_workers=PACIFICA_CANCEL_CONCURRENCY) as pool:
-        futures = [pool.submit(_cancel_one, oid) for oid in target_ids]
-        for fut in as_completed(futures):
-            order_id, ok, reason = fut.result()
-            per_order_outcome[order_id] = (ok, reason)
-            if ok:
-                accepted += 1
-                batches.append({
-                    "submitted": 1, "accepted": 1, "ok": True,
-                    "order_id": order_id,
-                })
-            else:
-                batches.append({
-                    "submitted": 1, "accepted": 0, "ok": False,
-                    "order_id": order_id,
-                    "reason": reason,
-                })
+    def finish(code=None, message=""):
+        count = len(target_ids)
+        verified = complete and count > 0 and absent == count
 
-    # --- 4. re-snapshot and confirm the targets are absent ---
-    after_open: List[Dict[str, Any]] = []
-    snapshot_error: Optional[str] = None
-    for attempt in range(PACIFICA_CANCEL_VERIFY_ATTEMPTS):
-        try:
-            after_open = _get_open_orders(creds["address"])
-            snapshot_error = None
-            break
-        except Exception as exc:  # noqa: BLE001
-            snapshot_error = sanitize_error_message(str(exc))
-            if attempt < PACIFICA_CANCEL_VERIFY_ATTEMPTS - 1:
-                time.sleep(PACIFICA_CANCEL_VERIFY_DELAY_SECONDS * (attempt + 1))
+        result = CanonicalCancelGroupResult(
+            symbol=symbol,
+            side=side,
+            targeted_order_count=count,
+            cancelled_order_count=accepted,
+            confirmed_absent_count=absent,
+            remaining_target_count=count - absent,
+            verified=verified,
+            partial=not verified and attempted,
+            status="success" if verified else (
+                "partial" if attempted else "selection_mismatch"
+            ),
+            batch_count=len(batches),
+            batches=batches,
+            requested_cancel_count=count,
+            verified_cancel_count=absent,
+            exchange_reason=message,
+        )
 
-    if snapshot_error is not None:
-        # Verification itself failed. The cancels were issued; we just
-        # can't prove they succeeded. Report partial.
+        data = {
+            "confirmed_route_scope": scoped,
+            "route": symbol,
+            "write_attempted": attempted,
+            "verification_complete": complete,
+            "reported_cancelled": accepted,
+        }
+
+        kwargs = dict(
+            operation="cancel_order_group",
+            exchange=name,
+            account=resolved_account,
+            cancel_group=result,
+            data=data,
+        )
+
+        if verified:
+            return make_success(**kwargs)
+
         return make_failure(
-            operation="cancel_order_group", exchange=name, account=creds["account"],
-            code="VERIFICATION_FAILED",
-            message=(
-                f"Cancellation was issued but verification could not "
-                f"complete: {snapshot_error}"
-            ),
-            cancel_group=CanonicalCancelGroupResult(
-                symbol=symbol, side=canonical_side,
-                targeted_order_count=len(target_ids),
-                cancelled_order_count=accepted,
-                confirmed_absent_count=0,
-                remaining_target_count=len(target_ids),
-                verified=False, partial=True, status="partial",
-                batch_count=len(batches), batches=batches,
-                requested_cancel_count=len(target_ids),
-                exchange_reason=snapshot_error,
-            ),
+            **kwargs,
+            code=code or "PARTIAL_CANCELLATION",
+            message=message or "Not all target orders verified absent.",
         )
 
-    still_open_ids = set(_select_open_limit_targets(after_open, canonical, pacific_side))
+    if creds is None:
+        return finish("UNKNOWN_ACCOUNT", "Account credentials unavailable")
 
-    confirmed_absent = sum(1 for oid in target_ids if oid not in still_open_ids)
-    remaining = len(target_ids) - confirmed_absent
-    verified = remaining == 0
-    partial = not verified
+    if not symbol or side not in {"buy", "sell"}:
+        return finish("INVALID_SCOPE", "Invalid instrument or side")
 
-    result = CanonicalCancelGroupResult(
-        symbol=symbol, side=canonical_side,
-        targeted_order_count=len(target_ids),
-        cancelled_order_count=accepted,
-        confirmed_absent_count=confirmed_absent,
-        remaining_target_count=remaining,
-        verified=verified,
-        partial=partial,
-        status="success" if verified else "partial",
-        batch_count=len(batches),
-        batches=batches,
-        requested_cancel_count=len(target_ids),
-        verified_cancel_count=confirmed_absent,
-    )
-    if verified:
-        return make_success(
-            operation="cancel_order_group", exchange=name,
-            account=creds["account"], cancel_group=result,
+    book_side = _pacifica_book_side(side)
+
+    if scoped:
+        supplied = request.get("order_ids")
+
+        if (
+            not isinstance(supplied, (list, tuple))
+            or not supplied
+            or any(type(oid) is not int or oid <= 0 for oid in supplied)
+            or len(set(supplied)) != len(supplied)
+            or request.get("classification") != "entry_limit"
+        ):
+            return finish(
+                "INVALID_CONFIRMED_SCOPE",
+                "Complete, unique entry-limit order IDs required",
+            )
+
+        target_ids = list(supplied)
+
+    # Exactly one preflight order read.
+    try:
+        before = _pacifica_cancel_read(creds["address"], symbol)
+    except Exception as exc:
+        return finish(
+            "PACIFICA_RATE_LIMITED"
+            if _pacifica_cancel_rate_limited(exc)
+            else "ORDERS_UNAVAILABLE",
+            sanitize_error_message(str(exc)),
         )
-    # Still on the book: this shouldn't normally happen. The
-    # per-order POSTs all returned success but the snapshot disagrees
-    # — possibly a race, or a child that just got re-created by a
-    # concurrent session. We surface partial, not failure, so the
-    # wizard can show the residual list.
-    return make_failure(
-        operation="cancel_order_group", exchange=name,
-        account=creds["account"],
-        code="PARTIAL_CANCELLATION",
-        message=(
-            f"{confirmed_absent}/{len(target_ids)} orders confirmed cancelled. "
-            f"{remaining} still on the book."
+
+    def eligible(row):
+        return (
+            row is not None
+            and _pacifica_entry_limit(row)
+            and str(row.get("side") or "").strip().lower() == book_side
+        )
+
+    if not scoped:
+        target_ids = [
+            oid for oid, row in before.items()
+            if eligible(row)
+        ]
+
+    if not target_ids:
+        return finish("NO_MATCHING_ORDERS", "No matching entry orders")
+
+    if not all(eligible(before.get(oid)) for oid in target_ids):
+        return finish(
+            "CONFIRMED_ORDERS_CHANGED",
+            "A confirmed order is missing or no longer matches its scope",
+        )
+
+    error_code = None
+    error_message = ""
+
+    # Native batches: at most 10 individually signed cancel actions.
+    for offset in range(0, len(target_ids), PACIFICA_LADDER_BATCH_SIZE):
+        chunk = target_ids[offset:offset + PACIFICA_LADDER_BATCH_SIZE]
+
+        cost = (
+            Decimal(len(chunk)) * PACIFICA_CREDIT_PER_CANCEL
+            + Decimal(str(PACIFICA_CREDIT_BATCH_ENVELOPE))
+        )
+
+        # Keep enough credit for the final verification read.
+        required = cost + Decimal(str(PACIFICA_CREDIT_HEAVY_GET))
+
+        if not _pacifica_cancel_wait_budget(required):
+            error_code = "PACIFICA_RATE_LIMITED"
+            error_message = "Insufficient API credits; remaining batches not sent"
+            break
+
+        try:
+            actions = [
+                {
+                    "type": "Cancel",
+                    "data": _build_signed_body(
+                        credentials=creds,
+                        operation_type="cancel_order",
+                        payload={
+                            "symbol": symbol,
+                            "order_id": oid,
+                        },
+                    ),
+                }
+                for oid in chunk
+            ]
+        except Exception as exc:
+            error_code = "SIGNING_FAILED"
+            error_message = sanitize_error_message(str(exc))
+            break
+
+        batch = {
+            "submitted": len(chunk),
+            "accepted": 0,
+            "order_ids": chunk,
+            "ok": False,
+        }
+
+        batches.append(batch)
+        attempted = True
+
+        try:
+            envelope = _post_ladder_batch(actions)
+        except Exception as exc:
+            error_code = (
+                "PACIFICA_RATE_LIMITED"
+                if _pacifica_cancel_rate_limited(exc)
+                else "CANCELLATION_UNCERTAIN"
+            )
+            error_message = sanitize_error_message(str(exc))
+            batch["reason"] = error_message
+            break
+        finally:
+            record_pacifica_credit_spend(float(cost))
+
+        body = (
+            envelope.get("data")
+            if isinstance(envelope, dict)
+            else None
+        )
+
+        results = (
+            body.get("results")
+            if isinstance(body, dict)
+            else None
+        )
+
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("success") is not True
+            or not isinstance(results, list)
+            or len(results) != len(chunk)
+        ):
+            error_message = sanitize_error_message(str(
+                envelope.get("error")
+                or envelope.get("message")
+                or "Invalid cancellation batch response"
+            )) if isinstance(envelope, dict) else "Invalid batch response"
+
+            error_code = (
+                "PACIFICA_RATE_LIMITED"
+                if _pacifica_cancel_rate_limited(error_message)
+                else "CANCELLATION_UNCERTAIN"
+            )
+            batch["reason"] = error_message
+            break
+
+        for oid, item in zip(chunk, results):
+            if not isinstance(item, dict):
+                continue
+
+            returned_id = item.get("order_id")
+
+            if (
+                item.get("success") is True
+                and (
+                    returned_id is None
+                    or _pacifica_management_order_id(returned_id) == oid
+                )
+            ):
+                accepted += 1
+                batch["accepted"] += 1
+            else:
+                reason = sanitize_error_message(str(
+                    item.get("error")
+                    or item.get("message")
+                    or "Cancellation not individually acknowledged"
+                ))
+
+                if _pacifica_cancel_rate_limited(reason):
+                    error_code = "PACIFICA_RATE_LIMITED"
+                    error_message = reason
+
+        batch["ok"] = batch["accepted"] == len(chunk)
+
+        logger.info(
+            "Pacifica cancellation account=%s symbol=%s "
+            "processed=%s/%s acknowledged=%s",
+            resolved_account,
+            symbol,
+            offset + len(chunk),
+            len(target_ids),
+            accepted,
+        )
+
+        if not batch["ok"]:
+            error_code = error_code or "PARTIAL_CANCELLATION"
+            error_message = error_message or "Batch not fully acknowledged"
+            break
+
+    if not attempted:
+        return finish(error_code, error_message)
+
+    # A rate-limit rejection must not trigger more API requests.
+    if error_code == "PACIFICA_RATE_LIMITED":
+        return finish(error_code, error_message)
+
+    # Exactly one final verification read. No cancellation replay.
+    try:
+        after = _pacifica_cancel_read(creds["address"], symbol)
+    except Exception as exc:
+        return finish(
+            "PACIFICA_RATE_LIMITED"
+            if _pacifica_cancel_rate_limited(exc)
+            else "VERIFICATION_FAILED",
+            sanitize_error_message(str(exc)),
+        )
+
+    complete = True
+    absent = sum(oid not in after for oid in target_ids)
+
+    return finish(
+        error_code,
+        error_message or (
+            f"{absent}/{len(target_ids)} confirmed target orders absent"
         ),
-        cancel_group=result,
     )
 
 
@@ -2951,35 +3172,9 @@ def _cancel_stop_child(
 
 
 def _get_stop_child_orders(address: str) -> List[Dict[str, Any]]:
-    """Fetch ``GET /api/v1/orders?account=...`` and return stop / TP / SL rows.
-
-    Pacifica's ``/orders`` endpoint carries ALL order types (limit,
-    take_profit_market, stop_market, stop_limit, etc.) but is
-    flat — there's no separate endpoint for the protection orders.
-    We pull the full list and keep only rows that are *not* plain
-    limit orders, since the ladder / open-order path is served by
-    a separate helper (``_get_open_orders``) that intentionally
-    filters those out.
-
-    Used by the TP / SL verify paths: after a ``set_position_tpsl``
-    POST, the server creates one or more ``take_profit_*`` /
-    ``stop_*`` rows; we look them up here to confirm the placement
-    actually landed.
-    """
-    payload = _http_get_json(f"{_api_base()}/orders", params={"account": address})
-    if not isinstance(payload, dict):
-        raise RuntimeError("Pacifica /orders returned a non-object payload")
-    if payload.get("success") is False:
-        code = payload.get("code")
-        message = payload.get("error") or payload.get("message") or "Pacifica /orders failed"
-        raise RuntimeError(f"{message} (code={code})")
-    data = payload.get("data")
-    if not isinstance(data, list):
-        raise RuntimeError("Pacifica /orders response missing data list")
     return [
-        row for row in data
-        if isinstance(row, dict)
-        and str(row.get("order_type") or "").strip().lower() != "limit"
+        row for row in _pacifica_read_order_rows(address)
+        if str(row.get("order_type") or "").strip().lower() != "limit"
     ]
 
 
@@ -4186,7 +4381,7 @@ def _is_open_limit_order(row: Dict[str, Any]) -> bool:
     order_type = str(row.get("order_type") or "").strip().lower()
     if order_type != PACIFICA_LIMIT_ORDER_TYPE:
         return False
-    if row.get("stop_parent_order_id") not in (None, "", "0"):
+    if row.get("stop_parent_order_id") not in (None, "", "0", 0):
         return False
     try:
         initial = Decimal(str(row.get("initial_amount") or 0))
@@ -4197,26 +4392,59 @@ def _is_open_limit_order(row: Dict[str, Any]) -> bool:
     return (filled + cancelled) < initial
 
 
-def _get_open_orders(address: str) -> List[Dict[str, Any]]:
-    """Fetch ``GET /api/v1/orders?account=...`` and return the open rows.
+def _pacifica_read_order_rows(address: str) -> List[Dict[str, Any]]:
+    """One authoritative order snapshot, including protective orders."""
+    payload = _http_get_json(
+        f"{_api_base()}/orders",
+        params={"account": address},
+    )
 
-    Pacifica returns the full history; this filters down to live
-    resting limit orders via ``_is_open_limit_order``. The list comes
-    back in reverse-chronological order from the API; we keep that
-    ordering since it's already what a user wants to see (newest
-    first).
-    """
-    payload = _http_get_json(f"{_api_base()}/orders", params={"account": address})
     if not isinstance(payload, dict):
-        raise RuntimeError("Pacifica /orders returned a non-object payload")
-    if payload.get("success") is False:
-        code = payload.get("code")
-        message = payload.get("error") or payload.get("message") or "Pacifica /orders failed"
-        raise RuntimeError(f"{message} (code={code})")
-    data = payload.get("data")
-    if not isinstance(data, list):
-        raise RuntimeError("Pacifica /orders response missing data list")
-    return [row for row in data if _is_open_limit_order(row)]
+        raise RuntimeError("Invalid Pacifica orders response")
+
+    if payload.get("success") is not True:
+        raise RuntimeError(str(
+            payload.get("error")
+            or payload.get("message")
+            or "Pacifica orders request unsuccessful"
+        ))
+
+    rows = payload.get("data")
+
+    if not isinstance(rows, list):
+        raise RuntimeError("Pacifica orders data unavailable")
+
+    if any(not isinstance(row, dict) for row in rows):
+        raise RuntimeError("Malformed Pacifica order rows")
+
+    return rows
+
+
+def _get_open_orders(address: str) -> List[Dict[str, Any]]:
+    return [
+        row for row in _pacifica_read_order_rows(address)
+        if _is_open_limit_order(row)
+    ]
+
+
+
+def _pacifica_management_order_id(value):
+    if type(value) is int and value > 0:
+        return value
+
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        number = int(value)
+        if number > 0:
+            return number
+
+    return None
+
+
+def _pacifica_entry_limit(row):
+    return (
+        _is_open_limit_order(row)
+        and row.get("reduce_only") is False
+    )
 
 
 def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderGroup]:
@@ -4239,7 +4467,7 @@ def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderG
     and sizes at the per-market tick / lot precision so a $0.0001 HYPE
     size and a $61590 BTC VWAP both render cleanly.
     """
-    grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    grouped: Dict[Tuple[str, str, bool], Dict[str, Any]] = {}
     for order in orders:
         if not isinstance(order, dict):
             continue
@@ -4264,12 +4492,17 @@ def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderG
         remaining = initial - filled - cancelled
         if remaining <= 0 or price <= 0:
             continue
-        key = (symbol, raw_side)
+        reduce_only = order.get("reduce_only") is True
+
+        key = (symbol, raw_side, reduce_only)
         bucket = grouped.setdefault(
             key,
             {
                 "symbol": symbol,
                 "raw_side": raw_side,
+                "reduce_only": reduce_only,
+                "order_ids": [],
+                "ids_complete": True,
                 "order_count": 0,
                 "total_size": Decimal("0"),
                 "notional": Decimal("0"),
@@ -4278,6 +4511,18 @@ def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderG
             },
         )
         bucket["order_count"] += 1
+
+        oid = _pacifica_management_order_id(order.get("order_id"))
+
+        if (
+            oid is None
+            or oid in bucket["order_ids"]
+            or not _pacifica_entry_limit(order)
+        ):
+            bucket["ids_complete"] = False
+        else:
+            bucket["order_ids"].append(oid)
+
         bucket["total_size"] += remaining
         bucket["notional"] += price * remaining
         if bucket["min_price"] is None or price < bucket["min_price"]:
@@ -4286,6 +4531,8 @@ def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderG
             bucket["max_price"] = price
 
     out: List[CanonicalOrderGroup] = []
+    market_lookup_available = True
+
     for bucket in grouped.values():
         total_size = bucket["total_size"]
         if total_size <= 0:
@@ -4303,10 +4550,13 @@ def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderG
         vwap_text = _format_decimal_for_wizard(vwap)
         min_text = _format_decimal_for_wizard(bucket["min_price"])
         max_text = _format_decimal_for_wizard(bucket["max_price"])
-        try:
-            market = _get_market_info(bucket["symbol"])
-        except Exception:  # noqa: BLE001
-            market = None
+        market = None
+
+        if market_lookup_available:
+            try:
+                market = _get_market_info(bucket["symbol"])
+            except Exception:
+                market_lookup_available = False
         if market is not None:
             tick = _decimal_or_zero(market.get("tick_size"))
             lot = _decimal_or_zero(market.get("lot_size"))
@@ -4326,6 +4576,20 @@ def _aggregate_open_orders(orders: List[Dict[str, Any]]) -> List[CanonicalOrderG
                 vwap=vwap_text,
                 min_price=min_text,
                 max_price=max_text,
+                classification=(
+                    "reduce_only_limit"
+                    if bucket["reduce_only"]
+                    else "entry_limit"
+                ),
+                display_type="LIMIT",
+                reduce_only=bucket["reduce_only"],
+                exchange_instrument=bucket["symbol"],
+                order_ids=(
+                    bucket["order_ids"]
+                    if bucket["ids_complete"]
+                    and len(bucket["order_ids"]) == bucket["order_count"]
+                    else None
+                ),
             )
         )
     # Sort: alphabetical by symbol, with buys before sells within a
@@ -4827,6 +5091,7 @@ def _execute_balance(account: str) -> CanonicalResponse:
 
 def _execute_positions_orders(account: str) -> CanonicalResponse:
     creds = _lookup_credentials(account)
+
     if creds is None:
         return make_failure(
             operation="positions_orders",
@@ -4835,44 +5100,60 @@ def _execute_positions_orders(account: str) -> CanonicalResponse:
             code="UNKNOWN_ACCOUNT",
             message="Unknown or incomplete Pacifica account credentials.",
         )
+
     try:
         rows = _get_positions(creds["address"])
-        # Mark prices are required to compute uPnL — fetch them alongside
-        # positions. We treat a mark-price failure as soft: positions
-        # still come back, just with PnL=0.
+
         try:
             mark_by_symbol = _get_mark_prices()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
+            if isinstance(exc, _PacificaHTTPError) and exc.status == 429:
+                raise
             logger.warning("Pacifica mark prices unavailable: %s", exc)
             mark_by_symbol = {}
+
         positions = _normalize_positions(rows, mark_by_symbol)
 
-        # Open orders are a separate read; the wizard's positions screen
-        # renders both. We do the fetch + aggregation inline so the
-        # wizard gets one response to render. A failure here is also
-        # soft — the positions block still ships, just with an empty
-        # orders block.
         open_order_count = 0
-        order_groups: List[CanonicalOrderGroup] = []
-        stop_children: List[Dict[str, Any]] = []
+        order_groups = []
+        partial = False
+
         try:
-            open_orders = _get_open_orders(creds["address"])
-            open_order_count = len(open_orders)
+            raw_orders = _pacifica_read_order_rows(creds["address"])
+
+            open_orders = [
+                row for row in raw_orders
+                if _is_open_limit_order(row)
+            ]
+
+            stop_children = [
+                row for row in raw_orders
+                if str(row.get("order_type") or "").strip().lower() != "limit"
+            ]
+
             order_groups = _aggregate_open_orders(open_orders)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Pacifica open-orders fetch failed: %s", exc)
+            open_order_count = len(open_orders)
 
-        # Soft-fetch stop/TP/SL children and merge into positions + order groups.
-        try:
-            stop_children = _get_stop_child_orders(creds["address"])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Pacifica stop-child fetch failed: %s", exc)
-            stop_children = []
+            if stop_children:
+                positions = _attach_pacifica_protection(
+                    positions, stop_children
+                )
 
-        if stop_children:
-            positions = _attach_pacifica_protection(positions, stop_children)
-            order_groups = list(order_groups) + _aggregate_pacifica_protection_orders(stop_children, positions)
-            open_order_count = int(open_order_count) + len(stop_children)
+                order_groups += _aggregate_pacifica_protection_orders(
+                    stop_children, positions
+                )
+
+                open_order_count += len(stop_children)
+
+        except Exception as exc:
+            if isinstance(exc, _PacificaHTTPError) and exc.status == 429:
+                raise
+
+            logger.warning("Pacifica orders unavailable: %s", exc)
+
+            partial = True
+            order_groups = []
+            open_order_count = 0
 
         return make_success(
             operation="positions_orders",
@@ -4881,14 +5162,32 @@ def _execute_positions_orders(account: str) -> CanonicalResponse:
             positions=positions,
             open_order_count=open_order_count,
             order_groups=order_groups,
+            data={
+                "orders_partial": partial,
+                "positions_partial": partial,
+            },
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Pacifica positions fetch failed for %s: %s", creds["account"], exc)
+
+    except Exception as exc:
+        rate_limited = (
+            isinstance(exc, _PacificaHTTPError)
+            and exc.status == 429
+        )
+
+        logger.warning(
+            "Pacifica account snapshot failed for %s: %s",
+            creds["account"], exc,
+        )
+
         return make_failure(
             operation="positions_orders",
             exchange=name,
             account=creds["account"],
-            code="POSITIONS_ORDERS_UNAVAILABLE",
+            code=(
+                "PACIFICA_RATE_LIMITED"
+                if rate_limited
+                else "POSITIONS_ORDERS_UNAVAILABLE"
+            ),
             message=sanitize_error_message(str(exc)),
         )
 
