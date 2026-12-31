@@ -2453,66 +2453,109 @@ def _rise_market_price(account: str, requested_symbol: str) -> Decimal:
     return Decimal("0")
 
 
-def _rise_position_snapshot(wallet: str, requested_symbol: str) -> Dict[str, Any]:
-    """Return a snapshot of the position row for *requested_symbol*.
+def _rise_validate_live_positions(portfolio_data):
+    """Missing or malformed positions are never a flat portfolio."""
+    if not isinstance(portfolio_data, dict):
+        raise RuntimeError("RISE_INVALID_PORTFOLIO")
 
-    Fetch/parse failures raise. INSTRUMENT_NOT_FOUND is ValueError.
-    A flat result is returned only after a successful portfolio read of a
-    resolved Rise market with no matching position row.
-    """
+    rows = portfolio_data.get("positions")
+
+    if not isinstance(rows, list):
+        raise RuntimeError("RISE_POSITIONS_DATA_MISSING")
+
+    live = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RuntimeError("RISE_INVALID_POSITION_ROW")
+
+        size = _decimal_or_none(row.get("size"))
+
+        if size is None or not size.is_finite():
+            raise RuntimeError("RISE_INVALID_POSITION_SIZE")
+
+        if size == 0:
+            continue
+
+        market_id = str(row.get("market_id") or "").strip()
+        symbol = _rise_symbol(row.get("market_name"))
+
+        entry = _decimal_or_none(row.get("avg_entry_price"))
+
+        if (
+            not market_id
+            or symbol == "UNKNOWN"
+            or entry is None
+            or not entry.is_finite()
+            or entry <= 0
+        ):
+            raise RuntimeError("RISE_INCOMPLETE_POSITION_IDENTITY")
+
+        _rise_side(row.get("side"), size)
+
+        live.append(row)
+
+    return live
+
+
+def _rise_position_snapshot(
+    wallet: str,
+    requested_symbol: str,
+    *,
+    market=None,
+) -> Dict[str, Any]:
+    """Strict target-position read; reuse an already resolved market."""
     payload = _fetch_portfolio(wallet)
-    if not isinstance(payload, dict):
-        raise RuntimeError("Rise portfolio response was not an object")
     portfolio_data = _extract_portfolio_payload(payload)
-    markets_error: Optional[BaseException] = None
-    try:
-        markets_payload = _fetch_markets_payload()
-        if not isinstance(markets_payload, dict):
-            markets_error = RuntimeError("Rise markets response was not an object")
-            markets_payload = {}
-    except Exception as exc:  # noqa: BLE001
-        markets_error = exc
-        markets_payload = {}
-    cache = _market_cache(markets_payload if isinstance(markets_payload, dict) else {}, portfolio_data)
-    market = _resolve_market_by_symbol(requested_symbol, cache)
+
+    positions = _rise_validate_live_positions(portfolio_data)
+
     if market is None:
-        if markets_error is not None:
-            raise RuntimeError("MARKETS_READ_FAILED") from markets_error
+        try:
+            markets_payload = _fetch_markets_payload()
+        except Exception:
+            markets_payload = {}
+
+        cache = _market_cache(
+            markets_payload, portfolio_data
+        )
+
+        market = _resolve_market_by_symbol(
+            requested_symbol, cache
+        )
+
+    if market is None:
         raise ValueError("INSTRUMENT_NOT_FOUND")
+
     market_id = str(market.get("market_id") or "").strip()
     canonical = str(market.get("symbol") or "").strip().upper()
-    positions_payload = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    positions = positions_payload.get("positions") if isinstance(positions_payload, dict) else None
-    if not isinstance(positions, list):
-        positions = payload.get("positions") if isinstance(payload.get("positions"), list) else []
-    matched_item = None
-    for item in positions:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("market_id") or "").strip()
-        item_sym = _rise_symbol(item.get("market_name") or item.get("symbol") or item.get("market"))
-        if (market_id and item_id == market_id) or (canonical and item_sym == canonical):
-            matched_item = item
-            break
-    if matched_item is None:
-        return {"side": "flat", "size": Decimal("0"), "entry_price": Decimal("0"), "symbol": canonical}
-    raw_size = _decimal_or_none(matched_item.get("size"))
-    side_field = matched_item.get("side")
-    abs_size = abs(raw_size) if raw_size is not None else Decimal("0")
-    if abs_size <= 0:
-        side_norm = "flat"
-    else:
-        try:
-            side_norm = _rise_side(side_field, raw_size)
-        except ValueError as exc:
-            raise RuntimeError("RISE_POSITION_SIDE_UNKNOWN") from exc
-    entry = _decimal_or_none(matched_item.get("avg_entry_price"))
-    if entry is None:
-        entry = Decimal("0")
+
+    if not market_id or not canonical or canonical == "UNKNOWN":
+        raise RuntimeError("RISE_INVALID_TARGET_MARKET")
+
+    matched = [
+        row for row in positions
+        if str(row.get("market_id") or "").strip() == market_id
+    ]
+
+    if len(matched) > 1:
+        raise RuntimeError("RISE_AMBIGUOUS_TARGET_POSITION")
+
+    if not matched:
+        return {
+            "side": "flat",
+            "size": Decimal("0"),
+            "entry_price": Decimal("0"),
+            "symbol": canonical,
+        }
+
+    row = matched[0]
+    size = _decimal_or_none(row["size"])
+
     return {
-        "side": side_norm,
-        "size": abs_size,
-        "entry_price": entry,
+        "side": _rise_side(row.get("side"), size),
+        "size": abs(size),
+        "entry_price": _decimal_or_none(row["avg_entry_price"]),
         "symbol": canonical,
     }
 
@@ -3211,7 +3254,7 @@ def _execute_close_position(account: str, request: Dict[str, Any]) -> CanonicalR
 
     # PRE: read live position snapshot for THIS symbol.
     try:
-        pre = _rise_position_snapshot(wallet, requested_symbol)
+        pre = _rise_position_snapshot(wallet, requested_symbol, market=market)
     except ValueError as exc:
         code = str(exc) if str(exc) in {"INSTRUMENT_NOT_FOUND"} else "POSITIONS_UNAVAILABLE"
         return make_failure(
@@ -3261,7 +3304,41 @@ def _execute_close_position(account: str, request: Dict[str, Any]) -> CanonicalR
         )
 
     # Compute slip-bound price for the immediate fill.
-    reference = _rise_market_price(account, requested_symbol)
+    reference = Decimal("0")
+
+    for raw_market in markets_payload.get("markets", []):
+        if not isinstance(raw_market, dict):
+            continue
+
+        if str(raw_market.get("market_id") or "") != str(
+            market.get("market_id") or ""
+        ):
+            continue
+
+        for key in (
+            "last_price",
+            "last_traded_price",
+            "mark_price",
+            "mid_price",
+            "index_price",
+            "oracle_price",
+        ):
+            value = _decimal_or_none(raw_market.get(key))
+
+            if (
+                value is not None
+                and value.is_finite()
+                and value > 0
+            ):
+                reference = value
+                break
+
+        break
+
+    if reference <= 0:
+        reference = _rise_market_price(
+            account, requested_symbol
+        )
     if reference <= 0:
         return make_failure(
             operation="close_position",
@@ -3316,7 +3393,7 @@ def _execute_close_position(account: str, request: Dict[str, Any]) -> CanonicalR
     last_post = pre
     while _t.time() < deadline:
         try:
-            post = _rise_position_snapshot(wallet, requested_symbol)
+            post = _rise_position_snapshot(wallet, requested_symbol, market=market)
         except Exception:
             post = last_post  # transient read failure: stay with what we know
         last_post = post
@@ -3797,57 +3874,295 @@ def _execute_balance(account: str) -> CanonicalResponse:
         )
 
 
-def _execute_positions_orders(account: str) -> CanonicalResponse:
-    wallet, _signer_private = _lookup_credentials(account)
-    if not wallet:
+def _rise_snapshot_error_code(exc):
+    status = getattr(exc, "status", None)
+
+    if str(status) == "429":
+        return "RISE_RATE_LIMITED"
+
+    if str(status) in {"401", "403"}:
+        return "RISE_ACCESS_DENIED"
+
+    return "RISE_SNAPSHOT_UNAVAILABLE"
+
+
+def _rise_log_snapshot_error(account, stage, exc):
+    code = _rise_snapshot_error_code(exc)
+
+    logger.warning(
+        "Rise snapshot account=%s stage=%s code=%s "
+        "status=%s exception=%s",
+        account,
+        stage,
+        code,
+        getattr(exc, "status", None),
+        type(exc).__name__,
+    )
+
+    return code
+
+
+def _execute_rise_account_snapshot(
+    account: str,
+    *,
+    include_orders: bool,
+) -> CanonicalResponse:
+
+    operation = (
+        "positions_orders"
+        if include_orders
+        else "positions_management"
+    )
+
+    credentials = _lookup_credentials(account)
+
+    if not credentials or not credentials[0]:
+        logger.warning(
+            "Rise snapshot account=%s stage=credentials "
+            "code=UNKNOWN_ACCOUNT",
+            account,
+        )
+
         return make_failure(
-            operation="positions_orders",
+            operation=operation,
             exchange=name,
             account=account,
             code="UNKNOWN_ACCOUNT",
             message="Unknown or incomplete Rise account credentials.",
         )
+
+    wallet = credentials[0]
+
     try:
         portfolio_payload = _fetch_portfolio(wallet)
-        portfolio_data = _extract_portfolio_payload(portfolio_payload)
+
+        portfolio_data = _extract_portfolio_payload(
+            portfolio_payload
+        )
+
+        live = _rise_validate_live_positions(
+            portfolio_data
+        )
+
+    except Exception as exc:
+        code = _rise_log_snapshot_error(
+            account, "portfolio", exc
+        )
+
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code=code,
+            message=sanitize_error_message(str(exc)),
+        )
+
+    if not live and not include_orders:
+        return make_success(
+            operation=operation,
+            exchange=name,
+            account=account,
+            positions=[],
+            data={"positions_partial": False},
+        )
+
+    positions_partial = False
+    orders_partial = False
+    protection_partial = False
+    rate_limited = False
+
+    failures = {}
+
+    # Portfolio data itself remains useful without market formatting.
+    cache = _market_cache({}, portfolio_data)
+    markets_available = False
+
+    try:
         markets_payload = _fetch_markets_payload()
-        cache = _market_cache(markets_payload, portfolio_data)
-        tpsl_payload = _fetch_tpsl_orders_payload(wallet)
-        tpsl_index = _index_tpsl_orders(tpsl_payload, cache)
-        raw_positions = portfolio_data.get("positions")
-        funding_by_position = {}
 
-        if isinstance(raw_positions, list) and any(
-            _rise_funding_key(row) is not None
-            for row in raw_positions
-        ):
-            funding_by_position = _fetch_rise_position_funding(wallet)
+        if not isinstance(markets_payload.get("markets"), list):
+            raise RuntimeError("RISE_MARKETS_DATA_MISSING")
 
+        cache = _market_cache(
+            markets_payload, portfolio_data
+        )
+
+        markets_available = True
+
+    except Exception as exc:
+        code = _rise_log_snapshot_error(
+            account, "markets", exc
+        )
+
+        failures["markets"] = code
+        rate_limited = code == "RISE_RATE_LIMITED"
+
+    # TP/SL data is relevant only if positions exist.
+    tpsl_index = {}
+
+    if live:
+        if rate_limited:
+            protection_partial = True
+        else:
+            try:
+                payload = _fetch_tpsl_orders_payload(wallet)
+
+                if not isinstance(
+                    payload.get("data"), (dict, list)
+                ):
+                    raise RuntimeError(
+                        "RISE_TPSL_DATA_MISSING"
+                    )
+
+                tpsl_index = _index_tpsl_orders(
+                    payload, cache
+                )
+
+            except Exception as exc:
+                code = _rise_log_snapshot_error(
+                    account, "protection", exc
+                )
+
+                failures["protection"] = code
+                protection_partial = True
+                rate_limited = code == "RISE_RATE_LIMITED"
+
+    normalized_orders = []
+    order_groups = []
+
+    if include_orders:
+        if not markets_available or rate_limited:
+            orders_partial = True
+        else:
+            try:
+                payload = _fetch_open_orders_payload(wallet)
+
+                data = payload.get("data")
+
+                if not isinstance(data, dict):
+                    raise RuntimeError(
+                        "RISE_ORDERS_DATA_MISSING"
+                    )
+
+                raw_orders = data.get("orders")
+
+                if not isinstance(raw_orders, list):
+                    raise RuntimeError(
+                        "RISE_ORDERS_LIST_MISSING"
+                    )
+
+                normalized_orders = _normalize_open_orders(
+                    payload, cache
+                )
+
+                order_groups = _aggregate_open_orders(
+                    normalized_orders
+                )
+
+                if len(normalized_orders) != len(raw_orders):
+                    orders_partial = True
+                    failures["orders"] = (
+                        "RISE_ORDER_NORMALIZATION_INCOMPLETE"
+                    )
+
+            except Exception as exc:
+                code = _rise_log_snapshot_error(
+                    account, "open_orders", exc
+                )
+
+                failures["open_orders"] = code
+                orders_partial = True
+                rate_limited = code == "RISE_RATE_LIMITED"
+
+    # Funding is optional enrichment, never position coverage.
+    funding_by_position = {}
+
+    if live and not rate_limited:
+        try:
+            funding_by_position = (
+                _fetch_rise_position_funding(wallet)
+            )
+        except Exception:
+            funding_by_position = {}
+
+    try:
         positions = _normalize_positions(
             portfolio_data,
             cache,
             tpsl_index,
             funding_by_position,
         )
-        open_orders_payload = _fetch_open_orders_payload(wallet)
-        normalized_orders = _normalize_open_orders(open_orders_payload, cache)
-        order_groups = _aggregate_open_orders(normalized_orders)
+
+        if len(positions) != len(live):
+            positions_partial = True
+
+    except Exception as exc:
+        code = _rise_log_snapshot_error(
+            account, "position_normalization", exc
+        )
+
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code=code,
+            message=sanitize_error_message(str(exc)),
+        )
+
+    # Do not present unavailable TP/SL as confirmed absent.
+    positions_partial = (
+        positions_partial or protection_partial
+    )
+
+    coverage = {
+        "positions_partial": positions_partial,
+        "orders_partial": orders_partial,
+        "protection_partial": protection_partial,
+        "rate_limited": rate_limited,
+        "coverage_failures": failures,
+    }
+
+    if not include_orders:
+        if positions_partial:
+            return make_failure(
+                operation=operation,
+                exchange=name,
+                account=account,
+                code=(
+                    "RISE_RATE_LIMITED"
+                    if rate_limited
+                    else "RISE_POSITION_PROTECTION_INCOMPLETE"
+                ),
+                message="Position or protection data is incomplete.",
+                data=coverage,
+            )
+
         return make_success(
-            operation="positions_orders",
+            operation=operation,
             exchange=name,
             account=account,
             positions=positions,
-            open_order_count=len(normalized_orders),
-            order_groups=order_groups,
+            data=coverage,
         )
-    except Exception as exc:  # noqa: BLE001
-        return make_failure(
-            operation="positions_orders",
-            exchange=name,
-            account=account,
-            code="POSITIONS_ORDERS_UNAVAILABLE",
-            message=sanitize_error_message(str(exc)),
-        )
+
+    return make_success(
+        operation=operation,
+        exchange=name,
+        account=account,
+        positions=positions,
+        open_order_count=(
+            None if orders_partial
+            else len(normalized_orders)
+        ),
+        order_groups=order_groups,
+        data=coverage,
+    )
+
+
+def _execute_positions_orders(account: str) -> CanonicalResponse:
+    return _execute_rise_account_snapshot(
+        account, include_orders=True
+    )
 
 
 def _execute_new_order(account: str, request: Dict[str, Any]) -> CanonicalResponse:
@@ -4470,14 +4785,8 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
 
 
 def _execute_positions_management(account: str) -> CanonicalResponse:
-    response = _execute_positions_orders(account)
-    if not response.success:
-        return response
-    return make_success(
-        operation="positions_management",
-        exchange=name,
-        account=account,
-        positions=response.positions,
+    return _execute_rise_account_snapshot(
+        account, include_orders=False
     )
 
 

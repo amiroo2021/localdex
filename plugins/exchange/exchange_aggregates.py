@@ -474,6 +474,14 @@ def read_account_snapshot(desk, exchange, account, coverage=None):
 
             positions_ok, orders_ok = response_coverage(response)
 
+            coverage_data = getattr(response, "data", None)
+
+            if (
+                isinstance(coverage_data, dict)
+                and coverage_data.get("rate_limited") is True
+            ):
+                return response
+
             if coverage == "positions" and positions_ok:
                 return response
 
