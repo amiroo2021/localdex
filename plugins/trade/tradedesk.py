@@ -550,12 +550,23 @@ class TradeDesk:
         try:
             response = agent.execute(request)
         except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Agent exception: exchange=%s account=%s "
+                "operation=%s type=%s",
+                exchange, account, operation,
+                type(exc).__name__,
+            )
+
             return make_failure(
                 operation=operation,
                 exchange=exchange,
                 account=account,
                 code="AGENT_EXCEPTION",
-                message=sanitize_error_message(str(exc)),
+                message=sanitize_error_message(
+                    f"{type(exc).__name__}: {exc}"
+                ),
             )
 
         if not isinstance(response, CanonicalResponse):

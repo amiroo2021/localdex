@@ -2540,6 +2540,8 @@ def _execute_positions_orders(account: str, request: Dict[str, Any]) -> Canonica
         data=(
             {
                 "partial_coverage": True,
+                "positions_partial": True,
+                "orders_partial": True,
                 "dexes_queried": list(dex_names),
                 "dexes_failed": len(dex_failures),
                 "dex_failures": dex_failures,
@@ -3910,7 +3912,24 @@ def _verify_close_position(
         return {"outcome": "unknown", "verify_signed_size": None,
                 "reduced_by": None, "original_signed_size": original_signed_size}
 
-    positions = list(getattr(post_positions_response, "positions", None) or [])
+    post_data = getattr(post_positions_response, "data", None) or {}
+
+    if (
+        getattr(post_positions_response, "positions", None) is None
+        or not isinstance(post_data, dict)
+        or post_data.get(
+            "positions_partial",
+            post_data.get("partial_coverage", False),
+        )
+    ):
+        return {
+            "outcome": "unknown",
+            "verify_signed_size": None,
+            "reduced_by": None,
+            "original_signed_size": original_signed_size,
+        }
+
+    positions = list(post_positions_response.positions)
     # Match the re-read position by its full route identifier (e.g.
     # ``xyz:SP500``) OR its dex-stripped alias (e.g. ``SP500``). HIP-3
     # positions surface with the prefixed coin, while ``symbol`` here may be
@@ -4646,11 +4665,13 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
     try:
         post_orders = _fetch_open_orders_snapshot(wallet)
     except Exception as exc:  # noqa: BLE001
-        post_orders = []
-        partial = True
-        if not status_code:
-            status_code = "VERIFY_UNAVAILABLE"
-            status_message = sanitize_error_message(str(exc))
+        return make_failure(
+            operation="cancel_order_group",
+            exchange=name,
+            account=account,
+            code="VERIFY_UNAVAILABLE",
+            message=sanitize_error_message(str(exc)),
+        )
 
     post_oids: set[int] = set()
     for order in post_orders:

@@ -427,7 +427,81 @@ class ExchangeSnapshot:
     order_count_complete: bool = False
 
 
-def collect_positions_orders(desk, exchange, accounts):
+def response_coverage(response):
+    """Interpret canonical and legacy partial-coverage indicators."""
+    if response is None or not response.success:
+        return False, False
+
+    data = response.data or {}
+    if not isinstance(data, dict):
+        return False, False
+
+    legacy_partial = bool(data.get("partial_coverage"))
+
+    positions_complete = (
+        response.positions is not None
+        and not data.get("positions_partial", legacy_partial)
+    )
+
+    orders_complete = (
+        response.order_groups is not None
+        and not data.get("orders_partial", legacy_partial)
+        and str(data.get("pending_orders", "")).upper()
+        not in {"NOT_IMPLEMENTED", "UNSUPPORTED"}
+    )
+
+    return positions_complete, orders_complete
+
+
+def read_account_snapshot(desk, exchange, account, coverage=None):
+    """Retry incomplete reads only. Never retry a write operation."""
+    import logging
+    import time
+
+    logger = logging.getLogger(__name__)
+    delays = (0, 1, 2) if coverage else (0,)
+    response = None
+    reason = "UNKNOWN"
+
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+
+        try:
+            response = desk.execute(
+                account.request(exchange, "positions_orders")
+            )
+
+            positions_ok, orders_ok = response_coverage(response)
+
+            if coverage == "positions" and positions_ok:
+                return response
+
+            if coverage == "orders" and orders_ok:
+                return response
+
+            if coverage is None:
+                return response
+
+            error = getattr(response, "error", None)
+            reason = field_value(error, "code") or "PARTIAL_COVERAGE"
+
+        except Exception as exc:
+            response = None
+            reason = type(exc).__name__
+
+    logger.warning(
+        "Exchange snapshot incomplete: exchange=%s account=%s "
+        "coverage=%s reason=%s",
+        exchange, account.alias, coverage, reason,
+    )
+
+    return response
+
+
+def collect_positions_orders(
+    desk, exchange, accounts, *, retry_coverage=None
+):
     positions = {}
     orders = {}
     position_failures = []
@@ -436,17 +510,11 @@ def collect_positions_orders(desk, exchange, accounts):
     order_count_complete = True
 
     for account in accounts:
-        try:
-            response = desk.execute(
-                account.request(exchange, "positions_orders")
-            )
-        except Exception:
-            position_failures.append(account)
-            order_failures.append(account)
-            order_count_complete = False
-            continue
+        response = read_account_snapshot(
+            desk, exchange, account, retry_coverage
+        )
 
-        if not response.success:
+        if response is None or not response.success:
             position_failures.append(account)
             order_failures.append(account)
             order_count_complete = False
@@ -456,17 +524,12 @@ def collect_positions_orders(desk, exchange, accounts):
         if not isinstance(data, dict):
             data = {}
 
-        if response.positions is None or data.get(
-            "positions_partial"
-        ):
+        positions_ok, orders_ok = response_coverage(response)
+
+        if not positions_ok:
             position_failures.append(account)
 
-        if (
-            response.order_groups is None
-            or data.get("orders_partial")
-            or str(data.get("pending_orders", "")).upper()
-            in {"NOT_IMPLEMENTED", "UNSUPPORTED"}
-        ):
+        if not orders_ok:
             order_failures.append(account)
 
         reported = getattr(response, 'open_order_count', None)
@@ -693,7 +756,40 @@ def render_cancel_confirmation(snapshot, group):
         "",
         f"Cancel this {group.symbol} "
         f"{group.side.title()} group?",
-    ])
+    ] + (
+        [
+            "",
+            "⚠️ Other accounts with incomplete order data: "
+            + str(len({
+                a for a in snapshot.order_failures
+                if a not in group.accounts
+            })),
+            "Only the listed confirmed accounts are targeted.",
+        ]
+        if any(
+            a not in group.accounts
+            for a in snapshot.order_failures
+        )
+        else []
+    ))
+
+
+def fingerprint_number(value):
+    """Normalize equivalent numeric representations without rounding."""
+    number = decimal_value(value)
+
+    if number is None:
+        return str(value)
+
+    if number == 0:
+        return "0"
+
+    result = format(number, "f")
+
+    if "." in result:
+        result = result.rstrip("0").rstrip(".")
+
+    return result
 
 
 def cancellation_fingerprint(group):
@@ -706,10 +802,10 @@ def cancellation_fingerprint(group):
             account.alias,
             account.chain,
             int(field_value(row, "order_count", 0) or 0),
-            str(field_value(row, "total_size", "")),
-            str(field_value(row, "vwap", "")),
-            str(field_value(row, "min_price", "")),
-            str(field_value(row, "max_price", "")),
+            fingerprint_number(field_value(row, "total_size", "")),
+            fingerprint_number(field_value(row, "vwap", "")),
+            fingerprint_number(field_value(row, "min_price", "")),
+            fingerprint_number(field_value(row, "max_price", "")),
             tuple(sorted(str(i) for i in (ids or []))),
         ))
 
@@ -794,8 +890,34 @@ EXPLICIT_ID_CANCEL_EXCHANGES = frozenset({
 })
 
 
+def confirmed_accounts(all_accounts, selected):
+    """Select only accounts included in the original confirmation."""
+    if selected is None or not selected.accounts:
+        raise ValueError("No confirmed accounts.")
+
+    owners = list(selected.accounts)
+
+    if any(account not in all_accounts for account in owners):
+        raise ValueError("Confirmed account identity changed.")
+
+    return [
+        account for account in all_accounts
+        if account in owners
+    ]
+
+
 def cancellation_scope_safe(snapshot, selected):
-    if snapshot.order_failures:
+    try:
+        targets = confirmed_accounts(
+            snapshot.accounts, selected
+        )
+    except ValueError:
+        return False
+
+    if any(
+        account in snapshot.order_failures
+        for account in targets
+    ):
         return False
 
     if selected.count <= 0 or selected.reduce_only:
@@ -833,8 +955,17 @@ def cancellation_scope_safe(snapshot, selected):
 
         return True
 
-    if selected.display_type.strip().upper() != "LIMIT":
-        return False
+    display = selected.display_type.strip().upper()
+
+    # Some agents, including Raydium, report BUY LIMIT or
+    # SELL LIMIT instead of the generic LIMIT label.
+    if display != "LIMIT":
+        if (
+            selected.classification != "entry_limit"
+            or selected.side not in {"buy", "sell"}
+            or display != f"{selected.side.upper()} LIMIT"
+        ):
+            return False
 
     if snapshot.exchange.lower() == "mt5":
         return False
@@ -1158,9 +1289,26 @@ def execute_group_cancellation(
         if current_accounts != accounts:
             return "⚠️ Account selection changed. Refresh and confirm again."
 
+        try:
+            targets = confirmed_accounts(
+                current_accounts, selected
+            )
+        except ValueError as exc:
+            return f"⚠️ {exc}"
+
         fresh = collect_positions_orders(
-            desk, exchange, current_accounts
+            desk, exchange, targets,
+            retry_coverage="orders",
         )
+
+        if fresh.order_failures:
+            names = ", ".join(
+                account_name(a) for a in fresh.order_failures
+            )
+            return (
+                "⚠️ Order coverage incomplete: " + names
+                + ". No cancellation submitted."
+            )
 
         matches = [
             group for group in fresh.orders
@@ -1203,7 +1351,8 @@ def execute_group_cancellation(
         for account in current.accounts:
             # Recheck each account immediately before its write.
             latest = collect_positions_orders(
-                desk, exchange, [account]
+                desk, exchange, [account],
+                retry_coverage="orders",
             )
 
             candidates = [
@@ -1389,13 +1538,13 @@ def position_fingerprint(group):
         members.append((
             account.alias,
             account.chain,
-            str(field_value(row, "size", "")),
-            str(field_value(row, "entry_price", "")),
-            str(field_value(row, "tp", "")),
-            str(field_value(row, "sl", "")),
-            str(field_value(row, "tp_count", "")),
-            str(field_value(row, "sl_count", "")),
-            str(field_value(row, "count", "")),
+            fingerprint_number(field_value(row, "size", "")),
+            fingerprint_number(field_value(row, "entry_price", "")),
+            fingerprint_number(field_value(row, "tp", "")),
+            fingerprint_number(field_value(row, "sl", "")),
+            fingerprint_number(field_value(row, "tp_count", "")),
+            fingerprint_number(field_value(row, "sl_count", "")),
+            fingerprint_number(field_value(row, "count", "")),
             tuple(sorted(
                 str(t) for t in
                 (field_value(row, "tickets") or [])
@@ -1433,6 +1582,9 @@ def render_position_detail(snapshot, group):
         ),
         f"Accounts: {len(group.accounts)}"
         f"/{len(snapshot.accounts)}",
+        f"Position reads: "
+        f"{len(snapshot.accounts) - len(set(snapshot.position_failures))}"
+        f"/{len(snapshot.accounts)} complete",
         "",
         "PnL by account:",
     ]
@@ -1506,11 +1658,26 @@ def parse_position_price(value):
 
 
 def validate_group(snapshot, group):
-    if snapshot.position_failures:
-        raise ValueError("Position coverage is incomplete.")
-
     if group is None or not group.members:
         raise ValueError("Position group no longer exists.")
+
+    targets = confirmed_accounts(
+        snapshot.accounts, group
+    )
+
+    failures = [
+        account for account in targets
+        if account in snapshot.position_failures
+    ]
+
+    if failures:
+        names = ", ".join(
+            account_name(a) for a in failures
+        )
+        raise ValueError(
+            "Position coverage is incomplete. "
+            "Failed accounts: " + names
+        )
 
     if group.side not in {"buy", "sell"}:
         raise ValueError("Unknown position direction.")
@@ -1884,6 +2051,11 @@ def execute_full_close(desk, exchange, group):
                 "expected_close_side": group.side,
             })
 
+        if exchange.lower() == "blinktest":
+            request["expected_position_size"] = str(
+                abs(decimal_value(field_value(row, "size")))
+            )
+
         tickets = list(
             field_value(row, "tickets") or []
         )
@@ -1952,6 +2124,13 @@ def execute_full_close(desk, exchange, group):
 
         if code:
             lines.append(f"Exchange result: {code}")
+
+        if code == "AGENT_EXCEPTION":
+            detail = field_value(error, "message")
+            if detail:
+                lines.append(
+                    "Agent detail: " + str(detail)[:250]
+                )
 
         if after is None or after.position_failures:
             lines.append(
@@ -2029,9 +2208,37 @@ def execute_position_operation(
                     "Account selection changed."
                 )
 
-            snapshot = collect_positions_orders(
-                desk, exchange, accounts
+            targets = confirmed_accounts(
+                accounts, selected
             )
+
+            # Preserve the original account-identity safeguard
+            # even though we are reading only confirmed accounts.
+            for target in targets:
+                aliases = [
+                    account for account in accounts
+                    if account.alias.casefold()
+                    == target.alias.casefold()
+                ]
+
+                if len(aliases) != 1 or aliases[0] != target:
+                    raise ValueError("Ambiguous account identity.")
+
+            snapshot = collect_positions_orders(
+                desk, exchange, targets,
+                retry_coverage="positions",
+            )
+
+            if snapshot.position_failures:
+                names = ", ".join(
+                    account_name(a)
+                    for a in snapshot.position_failures
+                )
+
+                raise ValueError(
+                    "Position coverage is incomplete. "
+                    "Failed accounts: " + names
+                )
 
             current = matching_group(snapshot, selected)
 
