@@ -281,6 +281,30 @@ class TradeDesk:
         return sorted(normalized, key=_sort_key)
 
     @coordinated
+    def supports_confirmed_management_scope(
+        self, exchange: str, operation: str
+    ) -> bool:
+        """Whether the agent has qualified confirmed-scope execution."""
+        self._ensure_loaded()
+
+        agent = self._agents.get(exchange)
+
+        if agent is None:
+            return False
+
+        operations = getattr(
+            agent,
+            "CONFIRMED_MANAGEMENT_OPERATIONS",
+            (),
+        )
+
+        return (
+            isinstance(
+                operations, (list, tuple, set, frozenset)
+            )
+            and operation in operations
+        )
+
     def capabilities(self, exchange: str) -> List[str]:
         """Return the list of operations the agent supports."""
         self._ensure_loaded()

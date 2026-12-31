@@ -4012,7 +4012,383 @@ def _verify_close_position(
     }
 
 
+def _fetch_confirmed_route_position(wallet, route):
+    """Read only the target perp clearinghouse and instrument."""
+    route, dex = _management_route_parts(route)
+
+    payload = {
+        "type": "clearinghouseState",
+        "user": wallet,
+    }
+
+    if dex:
+        payload["dex"] = dex
+
+    raw = _post_info(payload)
+
+    if not isinstance(raw, dict):
+        raise RuntimeError("TARGET_POSITION_INVALID_RESPONSE")
+
+    positions = raw.get("assetPositions")
+
+    if not isinstance(positions, list):
+        raise RuntimeError("TARGET_POSITION_LIST_UNAVAILABLE")
+
+    matching = []
+
+    for item in positions:
+        if not isinstance(item, dict):
+            raise RuntimeError("TARGET_POSITION_INVALID_ROW")
+
+        pos = item.get("position")
+
+        if not isinstance(pos, dict):
+            pos = item
+
+        coin = str(pos.get("coin") or "")
+
+        if not coin:
+            raise RuntimeError("TARGET_POSITION_SYMBOL_MISSING")
+
+        if coin != route:
+            if coin.casefold() == route.casefold():
+                raise RuntimeError("TARGET_POSITION_SYMBOL_MISMATCH")
+            continue
+
+        matching.append(item)
+
+    if len(matching) > 1:
+        raise RuntimeError("TARGET_POSITION_AMBIGUOUS")
+
+    if not matching:
+        return None
+
+    item = matching[0]
+    pos = item.get("position")
+
+    if not isinstance(pos, dict):
+        pos = item
+
+    size = _decimal_or_none(pos.get("szi"))
+
+    if size is None or not size.is_finite():
+        raise RuntimeError("TARGET_POSITION_SIZE_INVALID")
+
+    if size == 0:
+        return None
+
+    normalized = _normalize_positions_orders_positions(
+        {"assetPositions": [item]},
+        {},
+    )
+
+    if len(normalized) != 1:
+        raise RuntimeError("TARGET_POSITION_NORMALIZATION_FAILED")
+
+    return normalized[0]
+
+
+def _execute_confirmed_route_close(account, request):
+    """Close the confirmed position without unrelated account reads."""
+
+    data = {
+        "confirmed_route_scope": True,
+        "route": "",
+        "write_attempted": False,
+        "verification_complete": False,
+    }
+
+    def failure(code, message, action=None):
+        return make_failure(
+            operation="close_position",
+            exchange=name,
+            account=account,
+            code=code,
+            message=message,
+            position_action=action,
+            data=data,
+        )
+
+    try:
+        route, dex = _management_route_parts(
+            request.get("symbol")
+        )
+    except ValueError:
+        return failure(
+            "CONFIRMED_ROUTE_INVALID",
+            "Invalid confirmed position route.",
+        )
+
+    data["route"] = route
+
+    side_map = {
+        "buy": "long",
+        "sell": "short",
+        "long": "long",
+        "short": "short",
+    }
+
+    expected_side = side_map.get(
+        str(request.get("expected_close_side") or "").lower()
+    )
+
+    requested_side = side_map.get(
+        str(request.get("side") or "").lower()
+    )
+
+    expected_size = _decimal_or_none(
+        request.get("expected_close_size")
+    )
+
+    expected_entry = _decimal_or_none(
+        request.get("expected_close_entry_price")
+    )
+
+    if (
+        expected_side not in {"long", "short"}
+        or requested_side != expected_side
+        or expected_size is None
+        or not expected_size.is_finite()
+        or expected_size <= 0
+        or expected_entry is None
+        or not expected_entry.is_finite()
+        or expected_entry <= 0
+    ):
+        return failure(
+            "CONFIRMED_POSITION_SCOPE_INVALID",
+            "Confirmed direction, size and entry price are required.",
+        )
+
+    alias = _normalize_account_alias(account)
+    wallet, secret = _lookup_credentials(alias)
+
+    if wallet is None or secret is None:
+        return failure(
+            "ACCOUNT_NOT_CONFIGURED",
+            "Account is not configured.",
+        )
+
+    def record_route_error(exc):
+        detail = _dex_failure(dex, exc)
+
+        data["dex_failures"] = [detail]
+
+        logging.warning(
+            "Hyperliquid target position operation failed: "
+            "account=%s route=%s category=%s",
+            alias, route, detail.get("category"),
+        )
+
+    # One target-route position preflight. No order reads.
+    try:
+        position = _fetch_confirmed_route_position(
+            wallet, route
+        )
+    except Exception as exc:
+        record_route_error(exc)
+
+        return failure(
+            "TARGET_POSITION_UNAVAILABLE",
+            "Target position read failed.",
+        )
+
+    if position is None:
+        return failure(
+            "POSITION_NOT_FOUND",
+            "The confirmed position no longer exists.",
+        )
+
+    current_size = _decimal_or_none(position.size)
+    current_entry = _decimal_or_none(position.entry_price)
+    current_side = str(position.side or "").lower()
+
+    if (
+        current_size != expected_size
+        or current_side != expected_side
+        or current_entry != expected_entry
+    ):
+        return failure(
+            "CONFIRMED_POSITION_CHANGED",
+            "Position size, direction or entry changed after confirmation.",
+        )
+
+    original_signed = (
+        current_size if current_side == "long"
+        else -current_size
+    )
+
+    # Reuse the SDK's own market-close price calculation.
+    # Unlike market_close(), submit the confirmed reduce-only
+    # direction directly, without refreshing the position again.
+    try:
+        from inspect import signature
+
+        default_slippage = signature(
+            Exchange.market_close
+        ).parameters["slippage"].default
+
+        if (
+            not isinstance(default_slippage, (float, int))
+            or not 0 <= default_slippage < 1
+        ):
+            raise RuntimeError("SDK_CLOSE_SLIPPAGE_UNAVAILABLE")
+
+        client = _build_management_exchange_client(
+            account, route
+        )
+
+        is_buy = current_side == "short"
+
+        price = client._slippage_price(
+            route,
+            is_buy,
+            default_slippage,
+            None,
+        )
+
+        checked_price = _decimal_or_none(price)
+
+        if (
+            checked_price is None
+            or not checked_price.is_finite()
+            or checked_price <= 0
+        ):
+            raise RuntimeError("TARGET_CLOSE_PRICE_INVALID")
+
+    except Exception as exc:
+        record_route_error(exc)
+
+        return failure(
+            "TARGET_CLOSE_CLIENT_UNAVAILABLE",
+            "Target SDK client or execution price unavailable.",
+        )
+
+    verdict = None
+    submission_uncertain = False
+    data["write_attempted"] = True
+
+    try:
+        response = client.order(
+            route,
+            is_buy,
+            float(current_size),
+            price,
+            order_type={"limit": {"tif": "Ioc"}},
+            reduce_only=True,
+        )
+
+        verdict = _classify_close_response(response)
+
+    except Exception as exc:
+        submission_uncertain = True
+        record_route_error(exc)
+
+    # A definitive exchange rejection needs no further read.
+    if verdict is not None and verdict.kind == "rejected":
+        return failure(
+            verdict.code or "EXCHANGE_REJECTED",
+            "The exchange rejected the close request.",
+            _position_action_result(
+                operation="close_position",
+                symbol=route,
+                verified=False,
+                status="rejected",
+                current_side=current_side,
+                current_size=current_size,
+            ),
+        )
+
+    # One target-route post-submission read, including uncertain
+    # submissions. Never submit the close again.
+    try:
+        after = _fetch_confirmed_route_position(
+            wallet, route
+        )
+    except Exception as exc:
+        record_route_error(exc)
+
+        return failure(
+            "TARGET_CLOSE_VERIFY_UNAVAILABLE",
+            "Post-close target position read failed.",
+        )
+
+    verification = _verify_close_position(
+        make_success(
+            operation="positions_orders",
+            exchange=name,
+            account=account,
+            positions=[] if after is None else [after],
+        ),
+        route,
+        original_signed,
+    )
+
+    outcome = verification["outcome"]
+
+    data["verification_complete"] = outcome != "unknown"
+
+    if outcome == "flat":
+        return make_success(
+            operation="close_position",
+            exchange=name,
+            account=account,
+            data=data,
+            position_action=_position_action_result(
+                operation="close_position",
+                symbol=route,
+                verified=True,
+                status="success",
+                current_side=current_side,
+                current_size=Decimal("0"),
+                message=(
+                    "Flat position verified despite uncertain submission."
+                    if submission_uncertain
+                    else "Position closed."
+                ),
+            ),
+        )
+
+    remaining_signed = verification["verify_signed_size"]
+
+    remaining_size = (
+        abs(remaining_signed)
+        if remaining_signed is not None else None
+    )
+
+    remaining_side = (
+        "long" if remaining_signed > 0 else "short"
+    ) if remaining_signed else current_side
+
+    codes = {
+        "partial": "CLOSE_PARTIALLY_FILLED",
+        "unchanged": "CLOSE_OUTCOME_UNCONFIRMED",
+        "increased_or_reversed": "CLOSE_POSITION_MISMATCH",
+    }
+
+    return failure(
+        codes.get(outcome, "TARGET_CLOSE_VERIFY_UNAVAILABLE"),
+        "Target position is not confirmed flat. No automatic retry.",
+        _position_action_result(
+            operation="close_position",
+            symbol=route,
+            verified=False,
+            status=(
+                "mismatch"
+                if outcome == "increased_or_reversed"
+                else outcome
+            ),
+            current_side=remaining_side,
+            current_size=remaining_size,
+        ),
+    )
+
+
 def _execute_close_position(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    if request.get("confirmed_route_scope") is True:
+        return _execute_confirmed_route_close(
+            account, request
+        )
+
     """Single-position close for Hyperliquid.
 
     Flow:
@@ -4487,7 +4863,378 @@ def _cancel_response_statuses(response: Any, expected_count: int) -> Tuple[bool,
     return success_count == expected_count, success_count, ""
 
 
+# Operations qualified to enforce confirmed management scope.
+CONFIRMED_MANAGEMENT_OPERATIONS = frozenset({
+    "cancel_order_group",
+    "close_position",
+})
+
+
+def _management_route_parts(symbol):
+    """Use the exact confirmed native or HIP-3 instrument."""
+    route = str(symbol or "").strip()
+
+    if (
+        not route
+        or any(c.isspace() for c in route)
+        or route.count(":") > 1
+    ):
+        raise ValueError("Invalid confirmed instrument route.")
+
+    if ":" in route:
+        dex, coin = route.split(":", 1)
+        if not dex or not coin:
+            raise ValueError("Invalid confirmed HIP-3 route.")
+    else:
+        dex = ""
+
+    return route, dex
+
+
+def _build_management_exchange_client(account, route):
+    """Load SDK metadata for the selected perp DEX only."""
+    route, dex = _management_route_parts(route)
+
+    alias = _normalize_account_alias(account)
+    wallet, secret = _lookup_credentials(alias)
+
+    if wallet is None or secret is None:
+        raise RuntimeError("ACCOUNT_NOT_CONFIGURED")
+
+    signer = Account.from_key(secret)
+
+    client = Exchange(
+        wallet=signer,
+        base_url=_api_base(),
+        account_address=wallet,
+        perp_dexs=[dex] if dex else None,
+    )
+
+    # Let the installed SDK resolve native/HIP-3 asset IDs.
+    # Never infer an asset offset or accept an alias collision.
+    if (
+        route not in client.info.coin_to_asset
+        or client.info.name_to_coin.get(route) != route
+    ):
+        raise RuntimeError("TARGET_ROUTE_NOT_REGISTERED")
+
+    return client
+
+
+def _fetch_confirmed_route_orders(wallet, route):
+    """Strictly read the target instrument's open orders."""
+    route, dex = _management_route_parts(route)
+
+    payload = {
+        "type": "frontendOpenOrders",
+        "user": wallet,
+    }
+
+    if dex:
+        payload["dex"] = dex
+
+    raw = _post_info(payload)
+
+    if not isinstance(raw, list):
+        raise RuntimeError("TARGET_ROUTE_ORDERS_INVALID_RESPONSE")
+
+    result = []
+    seen = set()
+
+    for item in raw:
+        if not isinstance(item, dict):
+            raise RuntimeError("TARGET_ROUTE_ORDERS_INVALID_ROW")
+
+        order = item.get("order")
+        if not isinstance(order, dict):
+            order = item
+
+        coin = str(order.get("coin") or "")
+
+        if not coin:
+            raise RuntimeError("TARGET_ROUTE_ORDER_SYMBOL_MISSING")
+
+        # Ignore unrelated instruments returned by the same DEX.
+        if coin != route:
+            if coin.casefold() == route.casefold():
+                raise RuntimeError("TARGET_ROUTE_SYMBOL_MISMATCH")
+            continue
+
+        raw_oid = order.get("oid")
+
+        if not (
+            type(raw_oid) is int
+            or (
+                type(raw_oid) is str
+                and raw_oid.isascii()
+                and raw_oid.isdecimal()
+            )
+        ):
+            raise RuntimeError("TARGET_ROUTE_ORDER_ID_INVALID")
+
+        normalized = _normalize_open_orders([item])
+
+        if len(normalized) != 1:
+            raise RuntimeError("TARGET_ROUTE_ORDER_INVALID")
+
+        row = normalized[0]
+        oid = row.get("oid")
+
+        if (
+            type(oid) is not int
+            or oid <= 0
+            or oid in seen
+            or row["symbol"] != route
+            or row["side"] not in {"buy", "sell"}
+            or not row["size"].is_finite()
+            or not row["price"].is_finite()
+        ):
+            raise RuntimeError("TARGET_ROUTE_ORDER_INVALID")
+
+        seen.add(oid)
+        row["dex"] = dex
+        result.append(row)
+
+    return result
+
+
+def _execute_confirmed_route_cancellation(account, request):
+    """Cancel only exact confirmed IDs on their confirmed route."""
+
+    data = {
+        "confirmed_route_scope": True,
+        "route": "",
+        "write_attempted": False,
+        "verification_complete": False,
+        "reported_cancelled": 0,
+    }
+
+    def failure(code, message, result=None):
+        return make_failure(
+            operation="cancel_order_group",
+            exchange=name,
+            account=account,
+            code=code,
+            message=message,
+            cancel_group=result,
+            data=data,
+        )
+
+    try:
+        route, dex = _management_route_parts(
+            request.get("symbol")
+        )
+    except ValueError:
+        return failure(
+            "CONFIRMED_ROUTE_INVALID",
+            "Invalid confirmed instrument route.",
+        )
+
+    data["route"] = route
+
+    side = str(request.get("side") or "").lower()
+    ids = request.get("order_ids")
+
+    if (
+        side not in {"buy", "sell"}
+        or request.get("classification") != "entry_limit"
+        or not isinstance(ids, (list, tuple))
+        or not ids
+        or any(type(i) is not int or i <= 0 for i in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        return failure(
+            "CONFIRMED_ORDER_SCOPE_INVALID",
+            "Exact confirmed entry-order IDs are required.",
+        )
+
+    target_ids = set(ids)
+
+    alias = _normalize_account_alias(account)
+    wallet, secret = _lookup_credentials(alias)
+
+    if wallet is None or secret is None:
+        return failure(
+            "ACCOUNT_NOT_CONFIGURED",
+            "Account is not configured.",
+        )
+
+    def read_target_orders():
+        try:
+            return _fetch_confirmed_route_orders(wallet, route)
+        except Exception as exc:
+            detail = _dex_failure(dex, exc)
+
+            data["dex_failures"] = [detail]
+
+            logging.warning(
+                "Hyperliquid target order read failed: "
+                "account=%s route=%s category=%s",
+                alias, route, detail.get("category"),
+            )
+            return None
+
+    # One target-route preflight. No clearinghouse state.
+    before = read_target_orders()
+
+    if before is None:
+        return failure(
+            "TARGET_ROUTE_ORDERS_UNAVAILABLE",
+            "Target instrument order data is unavailable.",
+        )
+
+    by_id = {row["oid"]: row for row in before}
+
+    if not target_ids.issubset(by_id):
+        return failure(
+            "CONFIRMED_ORDER_SCOPE_CHANGED",
+            "One or more confirmed order IDs changed or disappeared.",
+        )
+
+    targets = [by_id[oid] for oid in ids]
+
+    if any(
+        row["symbol"] != route
+        or row["side"] != side
+        or row.get("reduce_only")
+        or _order_classification(row) != "entry_limit"
+        for row in targets
+    ):
+        return failure(
+            "CONFIRMED_ORDER_SCOPE_CHANGED",
+            "Confirmed instrument, side or classification changed.",
+        )
+
+    # Only preserve other orders belonging to this instrument.
+    protected_ids = set(by_id) - target_ids
+
+    # Do not construct the SDK until the confirmed scope passes.
+    try:
+        client = _build_management_exchange_client(account, route)
+    except Exception as exc:
+        data["dex_failures"] = [_dex_failure(dex, exc)]
+        return failure(
+            "TARGET_ROUTE_CLIENT_UNAVAILABLE",
+            "Target instrument SDK client is unavailable.",
+        )
+
+    cancelled = 0
+    batches = []
+
+    for start in range(0, len(targets), CANCEL_BATCH_SIZE):
+        chunk = targets[start:start + CANCEL_BATCH_SIZE]
+
+        requests = [
+            CancelRequest(coin=route, oid=row["oid"])
+            for row in chunk
+        ]
+
+        data["write_attempted"] = True
+
+        try:
+            response = client.bulk_cancel(requests)
+
+            ok, accepted, code = _cancel_response_statuses(
+                response, len(requests)
+            )
+
+            cancelled += accepted
+
+            batches.append({
+                "submitted": len(requests),
+                "accepted": accepted,
+                "ok": ok,
+            })
+
+            if not ok:
+                break
+
+        except Exception as exc:
+            data["dex_failures"] = [_dex_failure(dex, exc)]
+
+            batches.append({
+                "submitted": len(requests),
+                "accepted": 0,
+                "ok": False,
+            })
+
+            break
+
+    data["reported_cancelled"] = cancelled
+
+    # Exactly one post-write target-route read.
+    # Never replay a cancellation after uncertainty.
+    after = read_target_orders()
+
+    if after is None:
+        return failure(
+            "TARGET_ROUTE_VERIFY_UNAVAILABLE",
+            "Target instrument cancellation could not be verified.",
+        )
+
+    data["verification_complete"] = True
+
+    remaining_ids = {row["oid"] for row in after}
+
+    remaining = len(target_ids & remaining_ids)
+    absent = len(target_ids) - remaining
+
+    preserved = protected_ids.issubset(remaining_ids)
+
+    verified = (
+        remaining == 0
+        and preserved
+    )
+
+    result = CanonicalCancelGroupResult(
+        symbol=route,
+        side=side,
+        targeted_order_count=len(ids),
+        cancelled_order_count=cancelled,
+        confirmed_absent_count=absent,
+        remaining_target_count=remaining,
+        verified=verified,
+        partial=not verified,
+        status=(
+            "success" if verified
+            else "partial" if absent or cancelled
+            else "failed"
+        ),
+        batch_count=len(batches),
+        batches=batches,
+        requested_cancel_count=len(ids),
+        verified_cancel_count=absent,
+    )
+
+    if verified:
+        return make_success(
+            operation="cancel_order_group",
+            exchange=name,
+            account=account,
+            cancel_group=result,
+            data=data,
+        )
+
+    if not preserved:
+        return failure(
+            "NON_TARGET_PRESERVATION_UNCONFIRMED",
+            "Other orders for the target instrument could not be verified.",
+            result,
+        )
+
+    return failure(
+        "TARGET_ROUTE_CANCEL_INCOMPLETE",
+        "Some confirmed orders remain open.",
+        result,
+    )
+
+
 def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalResponse:
+    if request.get("confirmed_route_scope") is True:
+        return _execute_confirmed_route_cancellation(
+            account, request
+        )
+
     alias = _normalize_account_alias(account)
     if not alias:
         return make_failure(

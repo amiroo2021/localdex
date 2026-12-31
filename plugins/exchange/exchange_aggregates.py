@@ -1135,9 +1135,287 @@ def cancellation_read_retry(
     return latest
 
 
+def _scoped_management_available(desk, exchange, operation):
+    capability = getattr(
+        desk, "supports_confirmed_management_scope", None
+    )
+
+    if not callable(capability):
+        return False
+
+    try:
+        return capability(exchange, operation) is True
+    except Exception:
+        return False
+
+
+def _execute_scoped_id_cancellation(
+    desk, exchange, current, *, progress=None
+):
+    """Delegate exact confirmed IDs without coordinator API reads."""
+
+    lines = [
+        "Cancellation Result",
+        "",
+        f"Exchange: {exchange}",
+        f"{direction_emoji(current.side)} "
+        f"{current.symbol} {current.side}",
+        "",
+    ]
+
+    verified_accounts = 0
+    verified_absent = 0
+    reported_cancelled = 0
+    attempted = 0
+    skipped = 0
+    stopped = False
+
+    for account in current.accounts:
+        ids = hyperliquid_entry_order_ids(
+            current, account
+        )
+
+        rows = [
+            row for owner, row in current.members
+            if owner == account
+        ]
+
+        route = current.instrument
+
+        if (
+            not ids
+            or not route
+            or route != current.symbol
+            or len(rows) != 1
+            or field_value(rows[0], "symbol") != route
+        ):
+            skipped += 1
+
+            _emit_management_progress(
+                progress, account, "skipped"
+            )
+
+            lines.append(
+                f"⚠️ {account_name(account)}: "
+                "Confirmed route or order IDs incomplete; skipped."
+            )
+            continue
+
+        request = account.request(
+            exchange, "cancel_order_group"
+        )
+
+        request.update({
+            "symbol": route,
+            "side": current.side,
+            "order_type": current.display_type,
+            "classification": "entry_limit",
+            "order_ids": ids,
+            "confirmed_route_scope": True,
+            "dry_run": False,
+        })
+
+        _emit_management_progress(
+            progress, account, "cancelling"
+        )
+
+        response = None
+
+        try:
+            # One request to the agent. Its own target-specific
+            # preflight and verification are authoritative.
+            response = desk.execute(request)
+        except Exception:
+            pass
+
+        data = field_value(response, "data") or {}
+
+        if not isinstance(data, dict):
+            data = {}
+
+        scoped_response = (
+            data.get("confirmed_route_scope") is True
+            and data.get("route") == route
+            and field_value(response, "operation")
+            == "cancel_order_group"
+            and str(field_value(response, "exchange") or "").casefold()
+            == exchange.casefold()
+            and str(field_value(response, "account") or "").casefold()
+            == account.alias.casefold()
+        )
+
+        no_write = (
+            scoped_response
+            and data.get("write_attempted") is False
+        )
+
+        error = field_value(response, "error")
+        code = str(field_value(error, "code") or "")
+
+        failures = [
+            item for item in (data.get("dex_failures") or [])
+            if isinstance(item, dict)
+        ]
+
+        categories = sorted({
+            str(item.get("category") or "")
+            for item in failures
+            if item.get("category")
+        })
+
+        if no_write:
+            skipped += 1
+        else:
+            attempted += 1
+
+        result = field_value(response, "cancel_group")
+
+        cancelled = (
+            data.get("reported_cancelled")
+            if scoped_response else None
+        )
+
+        if (
+            type(cancelled) is not int
+            or not 0 <= cancelled <= len(ids)
+        ):
+            cancelled = None
+
+        if cancelled is not None:
+            reported_cancelled += cancelled
+
+        complete_result = (
+            scoped_response
+            and data.get("verification_complete") is True
+            and field_value(result, "symbol") == route
+            and field_value(result, "side") == current.side
+            and field_value(result, "targeted_order_count") == len(ids)
+        )
+
+        absent = (
+            field_value(result, "confirmed_absent_count")
+            if complete_result else None
+        )
+
+        if (
+            type(absent) is not int
+            or not 0 <= absent <= len(ids)
+        ):
+            absent = None
+
+        if absent is not None:
+            verified_absent += absent
+
+        verified = (
+            complete_result
+            and getattr(response, "success", False)
+            and field_value(result, "verified") is True
+            and field_value(result, "status") == "success"
+            and field_value(result, "remaining_target_count") == 0
+            and absent == len(ids)
+        )
+
+        if verified:
+            verified_accounts += 1
+
+        _emit_management_progress(
+            progress,
+            account,
+            (
+                "done" if verified
+                else "skipped" if no_write
+                else "unverified"
+            ),
+        )
+
+        lines.extend([
+            f"{'✅' if verified else '⚠️'} "
+            f"{account_name(account)}",
+            f"Targeted: {len(ids)} | "
+            f"Reported cancelled: "
+            f"{cancelled if cancelled is not None else 'Unknown'}",
+            f"Verified absent: "
+            f"{absent if absent is not None else 'Unknown'}",
+            "Verification: "
+            + (
+                "Passed" if verified
+                else "Skipped before submission" if no_write
+                else "Not confirmed"
+            ),
+        ])
+
+        if code:
+            lines.append(f"Exchange result: {code}")
+
+        if categories:
+            lines.append(
+                "Target route error: " + ", ".join(categories)
+            )
+
+        if not verified and not no_write:
+            lines.append("No automatic cancellation retry.")
+
+        lines.append("")
+
+        error_flags = [
+            code.upper()
+        ] + [c.upper() for c in categories]
+
+        if not verified and any(
+            "RATE_LIMIT" in flag
+            or "RATE-LIMIT" in flag
+            or "TOO_MANY_REQUESTS" in flag
+            or flag in {"429", "HTTP_429"}
+            for flag in error_flags
+        ):
+            stopped = True
+
+            for pending in current.accounts[
+                current.accounts.index(account) + 1:
+            ]:
+                _emit_management_progress(
+                    progress, pending, "not_attempted"
+                )
+
+            break
+
+    lines.extend([
+        f"Verified accounts: "
+        f"{verified_accounts}/{len(current.accounts)}",
+        f"Reported cancelled orders: "
+        f"{reported_cancelled}/{current.count}",
+        f"Verified absent orders: "
+        f"{verified_absent}/{current.count}",
+        f"Accounts attempted: {attempted}",
+        f"Accounts skipped: {skipped}",
+    ])
+
+    if stopped:
+        lines.append(
+            "⚠️ Rate limit reported. Remaining accounts not attempted."
+        )
+
+    if verified_accounts != len(current.accounts):
+        lines.append(
+            "⚠️ Refresh before retrying incomplete accounts."
+        )
+
+    return "\n".join(lines)
+
+
 def execute_hyperliquid_cancellation(
     desk, exchange, current, *, progress=None,
 ):
+    if (
+        exchange.lower() == "hyperliquid"
+        and _scoped_management_available(
+            desk, exchange, "cancel_order_group"
+        )
+    ):
+        return _execute_scoped_id_cancellation(
+            desk, exchange, current, progress=progress
+        )
+
     """Process confirmed explicit IDs independently per account."""
     lines = [
         "Cancellation Result",
@@ -2255,7 +2533,238 @@ def _agent_verified_full_close(
     )
 
 
+def _execute_scoped_full_close(
+    desk, exchange, group, *, progress=None
+):
+    """Delegate confirmed closure without coordinator reads."""
+
+    lines = [
+        "Close Positions Result",
+        "",
+        f"Exchange: {exchange}",
+        f"Instrument: {group.symbol}",
+        "",
+    ]
+
+    verified = attempted = skipped = unverified = 0
+
+    for account, row in group.members:
+        route = group.instrument
+
+        size = decimal_value(field_value(row, "size"))
+        entry = decimal_value(field_value(row, "entry_price"))
+
+        if (
+            not route
+            or route != group.symbol
+            or field_value(row, "symbol") != route
+            or size is None
+            or not size.is_finite()
+            or abs(size) <= 0
+            or entry is None
+            or not entry.is_finite()
+            or entry <= 0
+            or group.side not in {"buy", "sell"}
+        ):
+            skipped += 1
+
+            _emit_management_progress(
+                progress, account, "skipped"
+            )
+
+            lines.append(
+                f"⚠️ {account_name(account)}: "
+                "Confirmed position scope incomplete; skipped."
+            )
+            continue
+
+        expected = type(group)(
+            group.symbol,
+            group.instrument,
+            group.side,
+            [(account, row)],
+        )
+
+        request = account.request(
+            exchange, "close_position"
+        )
+
+        request.update({
+            "symbol": route,
+            "side": group.side,
+            "expected_close_side": group.side,
+            "expected_close_size": str(abs(size)),
+            "expected_close_entry_price": str(entry),
+            "confirmed_route_scope": True,
+            "dry_run": False,
+        })
+
+        _emit_management_progress(
+            progress, account, "closing"
+        )
+
+        response = None
+
+        try:
+            response = desk.execute(request)
+        except Exception:
+            pass
+
+        data = field_value(response, "data") or {}
+
+        if not isinstance(data, dict):
+            data = {}
+
+        scoped_response = (
+            data.get("confirmed_route_scope") is True
+            and data.get("route") == route
+            and field_value(response, "operation") == "close_position"
+            and str(field_value(response, "exchange") or "").casefold()
+            == exchange.casefold()
+            and str(field_value(response, "account") or "").casefold()
+            == account.alias.casefold()
+        )
+
+        no_write = (
+            scoped_response
+            and data.get("write_attempted") is False
+        )
+
+        if no_write:
+            skipped += 1
+        else:
+            attempted += 1
+
+        action = field_value(response, "position_action")
+
+        done = (
+            scoped_response
+            and data.get("verification_complete") is True
+            and field_value(action, "symbol") == route
+            and _agent_verified_full_close(
+                response, exchange, account, expected
+            )
+        )
+
+        if done:
+            verified += 1
+
+            _emit_management_progress(
+                progress, account, "done"
+            )
+
+            lines.append(
+                f"✅ {account_name(account)}: "
+                "position closed and verified."
+            )
+            continue
+
+        if not no_write:
+            unverified += 1
+
+        _emit_management_progress(
+            progress, account,
+            "skipped" if no_write else "unverified",
+        )
+
+        lines.append(
+            f"⚠️ {account_name(account)}: "
+            + (
+                "position skipped before submission."
+                if no_write else "closure not verified."
+            )
+        )
+
+        code = str(
+            field_value(field_value(response, "error"), "code")
+            or ""
+        )
+
+        if code:
+            lines.append(f"Exchange result: {code}")
+
+        failures = [
+            item for item in (data.get("dex_failures") or [])
+            if isinstance(item, dict)
+        ]
+
+        categories = sorted({
+            str(item.get("category"))
+            for item in failures if item.get("category")
+        })
+
+        if categories:
+            lines.append(
+                "Target route error: " + ", ".join(categories)
+            )
+
+        if not no_write:
+            remaining = (
+                field_value(action, "current_size")
+                if scoped_response else None
+            )
+
+            if remaining is None:
+                lines.append("Remaining position unavailable.")
+            else:
+                direction = str(
+                    field_value(action, "current_side") or ""
+                ).upper()
+
+                lines.append(
+                    f"Remaining: {remaining} {direction}"
+                )
+
+            lines.append("No automatic close retry.")
+
+        flags = [code.upper()] + [
+            c.upper() for c in categories
+        ]
+
+        if any(
+            "RATE_LIMIT" in flag
+            or "RATE-LIMIT" in flag
+            or "TOO_MANY_REQUESTS" in flag
+            or flag in {"429", "HTTP_429"}
+            for flag in flags
+        ):
+            for pending in group.accounts[
+                group.accounts.index(account) + 1:
+            ]:
+                _emit_management_progress(
+                    progress, pending, "not_attempted"
+                )
+
+            lines.append(
+                "⚠️ Rate limit reported. Remaining accounts not attempted."
+            )
+            break
+
+    lines.extend([
+        "",
+        f"Verified closed accounts: {verified}/{len(group.accounts)}",
+        f"Accounts attempted: {attempted}",
+        f"Accounts skipped: {skipped}",
+        f"Accounts unverified: {unverified}",
+    ])
+
+    if verified != len(group.accounts):
+        lines.append("⚠️ Refresh positions before retrying.")
+
+    return "\n".join(lines)
+
+
 def execute_full_close(desk, exchange, group, *, progress=None):
+    if (
+        exchange.lower() == "hyperliquid"
+        and _scoped_management_available(
+            desk, exchange, "close_position"
+        )
+    ):
+        return _execute_scoped_full_close(
+            desk, exchange, group, progress=progress
+        )
+
     lines = [
         "Close Positions Result",
         "",
