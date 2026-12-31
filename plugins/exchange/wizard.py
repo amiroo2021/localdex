@@ -840,13 +840,19 @@ class ExchangeWizard:
             state.selected_group = None
             state.confirmation = None
 
-            text = await asyncio.to_thread(
+            text = await _run_exchange_management_progress(
+                query,
                 execute_group_cancellation,
-                get_futures_desk(),
+                (
+                    get_futures_desk(),
+                    state.exchange,
+                    list(state.accounts),
+                    selected,
+                    confirmation,
+                ),
                 state.exchange,
-                list(state.accounts),
                 selected,
-                confirmation,
+                "Cancelling Orders",
             )
 
             keyboard = InlineKeyboardMarkup([
@@ -982,15 +988,25 @@ class ExchangeWizard:
             state.position_price = None
             state.screen = "position_result"
 
-            text = await asyncio.to_thread(
+            text = await _run_exchange_management_progress(
+                query,
                 execute_position_operation,
-                get_futures_desk(),
+                (
+                    get_futures_desk(),
+                    state.exchange,
+                    list(state.accounts),
+                    selected,
+                    confirmation,
+                    operation,
+                    price,
+                ),
                 state.exchange,
-                list(state.accounts),
                 selected,
-                confirmation,
-                operation,
-                price,
+                (
+                    "Closing Positions"
+                    if operation == "close_position"
+                    else "Updating Protection"
+                ),
             )
 
             keyboard = InlineKeyboardMarkup([
@@ -1009,6 +1025,268 @@ class ExchangeWizard:
             text,
             reply_markup=keyboard,
         )
+
+
+class _ExchangeManagementProgress:
+    """Thread-safe observer with no Telegram I/O in the worker."""
+
+    STATUS = {
+        "pending": "⏳ Waiting",
+        "checking": "🔍 Checking",
+        "ready": "✓ Initial check passed",
+        "check_failed": "⚠️ Initial read unavailable",
+        "revalidating": "🔍 Revalidating",
+        "closing": "🔄 Closing...",
+        "cancelling": "🔄 Cancelling...",
+        "verifying": "🔍 Verifying...",
+        "applying": "🔄 Applying TP/SL...",
+        "write_returned": "⏳ Write returned; awaiting verification",
+        "verification_returned": "🔍 Verification read returned",
+        "failed": "❌ Failed",
+        "done": "✅ Done — verified",
+        "skipped": "⏭️ Skipped",
+        "unverified": "⚠️ Unverified",
+        "not_attempted": "⏹️ Not attempted",
+    }
+
+    TERMINAL = {
+        "done", "skipped", "unverified", "failed"
+    }
+
+    ACTIVE = {
+        "checking",
+        "revalidating",
+        "closing",
+        "cancelling",
+        "verifying",
+        "applying",
+    }
+
+    def __init__(self, exchange, selected, title):
+        import threading
+        import time
+
+        from .exchange_aggregates import account_name
+
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+
+        self.exchange = str(exchange)
+        self.symbol = str(
+            getattr(selected, "symbol", "") or ""
+        )
+
+        self.title = title
+
+        self.accounts = list(
+            getattr(selected, "accounts", []) or []
+        )
+
+        self.labels = {
+            account: account_name(account)[:100]
+            for account in self.accounts
+        }
+
+        self.states = {
+            account: "pending"
+            for account in self.accounts
+        }
+
+        self.stage = "waiting_lock"
+
+    def __call__(self, account, phase):
+        with self.lock:
+            if account is None:
+                self.stage = phase
+                return
+
+            if (
+                account in self.states
+                and phase in self.STATUS
+            ):
+                self.states[account] = phase
+
+                if phase in {
+                    "revalidating",
+                    "closing",
+                    "cancelling",
+                    "verifying",
+                    "applying",
+                }:
+                    self.stage = "processing"
+
+    def render(self):
+        import time
+
+        with self.lock:
+            states = dict(self.states)
+            stage = self.stage
+
+        total = len(self.accounts)
+
+        processed = sum(
+            state in self.TERMINAL
+            for state in states.values()
+        )
+
+        verified = sum(
+            state == "done"
+            for state in states.values()
+        )
+
+        pct = (
+            int(100 * processed / total)
+            if total else 0
+        )
+
+        filled = pct // 10
+        bar = "█" * filled + "░" * (10 - filled)
+
+        # Heartbeat every five seconds, even during a slow API call.
+        elapsed = int(
+            (time.monotonic() - self.started) // 5
+        ) * 5
+
+        minutes, seconds = divmod(elapsed, 60)
+
+        stage_text = {
+            "waiting_lock": "Waiting for execution coordinator",
+            "initial_check": "Checking confirmed accounts",
+            "processing": "Processing accounts",
+            "protection_preparation": "Preparing protection plan",
+            "protection_execution": "Executing protection job",
+        }.get(stage, "Processing")
+
+        lines = [
+            self.title,
+            "",
+            f"Exchange: {self.exchange}",
+            f"Instrument: {self.symbol}",
+            "",
+            f"{bar} {pct}%",
+            f"Processed: {processed}/{total}",
+            f"Verified: {verified}/{total}",
+            f"Elapsed: {minutes:02d}:{seconds:02d}",
+            "",
+            stage_text,
+            "",
+        ]
+
+        visible = list(self.accounts)
+
+        # Keep the active account visible for large account lists.
+        if len(visible) > 40:
+            active = [
+                account for account in visible
+                if states[account] in self.ACTIVE
+            ]
+
+            visible = (
+                active
+                + [
+                    account for account in visible
+                    if account not in active
+                ]
+            )[:40]
+
+        shown = 0
+
+        for account in visible:
+            line = (
+                f"{self.labels[account]}: "
+                f"{self.STATUS[states[account]]}"
+            )
+
+            if sum(len(x) + 1 for x in lines) + len(line) > 3500:
+                break
+
+            lines.append(line)
+            shown += 1
+
+        omitted = total - shown
+
+        if omitted > 0:
+            lines.append(f"... {omitted} more accounts")
+
+        return "\n".join(lines)
+
+
+async def _run_exchange_management_progress(
+    query, execute, args, exchange, selected, title
+):
+    """Run the existing operation while editing one progress message."""
+    observer = _ExchangeManagementProgress(
+        exchange, selected, title
+    )
+
+    loop = asyncio.get_running_loop()
+
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            execute,
+            *args,
+            progress=observer,
+        )
+    )
+
+    last_text = None
+    next_edit = 0.0
+    final_not_before = 0.0
+
+    while not worker.done():
+
+        if loop.time() >= next_edit:
+
+            text = observer.render()
+
+            if text != last_text:
+                try:
+                    await query.edit_message_text(
+                        text=text,
+                        reply_markup=None,
+                    )
+
+                    last_text = text
+                    next_edit = loop.time() + 2.5
+                    final_not_before = loop.time() + 1.0
+
+                except Exception as exc:
+                    # Telegram errors must not affect exchange execution.
+                    retry = getattr(exc, "retry_after", None)
+
+                    try:
+                        if hasattr(retry, "total_seconds"):
+                            retry = retry.total_seconds()
+
+                        delay = max(
+                            2.5, float(retry)
+                        ) if retry is not None else 5.0
+
+                    except (ValueError, TypeError):
+                        delay = 5.0
+
+                    next_edit = loop.time() + delay
+
+                    if retry is not None:
+                        final_not_before = next_edit
+
+            else:
+                next_edit = loop.time() + 0.5
+
+        if not worker.done():
+            await asyncio.wait(
+                {worker}, timeout=0.5
+            )
+
+    result = await worker
+
+    # No progress edits remain pending when the final result is shown.
+    delay = final_not_before - loop.time()
+
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+    return result
 
 
 EXCHANGE = ExchangeWizard()

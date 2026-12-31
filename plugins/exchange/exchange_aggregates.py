@@ -499,8 +499,18 @@ def read_account_snapshot(desk, exchange, account, coverage=None):
     return response
 
 
+def _emit_management_progress(progress, account, phase):
+    """Progress reporting must never affect trading execution."""
+    if callable(progress):
+        try:
+            progress(account, phase)
+        except Exception:
+            pass
+
+
 def collect_positions_orders(
-    desk, exchange, accounts, *, retry_coverage=None
+    desk, exchange, accounts, *,
+    retry_coverage=None, progress=None
 ):
     positions = {}
     orders = {}
@@ -510,6 +520,8 @@ def collect_positions_orders(
     order_count_complete = True
 
     for account in accounts:
+        _emit_management_progress(progress, account, "checking")
+
         response = read_account_snapshot(
             desk, exchange, account, retry_coverage
         )
@@ -518,6 +530,9 @@ def collect_positions_orders(
             position_failures.append(account)
             order_failures.append(account)
             order_count_complete = False
+            _emit_management_progress(
+                progress, account, "check_failed"
+            )
             continue
 
         data = response.data or {}
@@ -600,6 +615,20 @@ def collect_positions_orders(
                 orders[key] = OrderGroup(*key, [])
 
             orders[key].members.append((account, row))
+
+        failures = (
+            position_failures
+            if retry_coverage == "positions"
+            else order_failures
+            if retry_coverage == "orders"
+            else position_failures + order_failures
+        )
+
+        _emit_management_progress(
+            progress,
+            account,
+            "check_failed" if account in failures else "ready",
+        )
 
     return ExchangeSnapshot(
         exchange=exchange,
@@ -1078,7 +1107,7 @@ def cancellation_read_retry(
 
 
 def execute_hyperliquid_cancellation(
-    desk, exchange, current,
+    desk, exchange, current, *, progress=None,
 ):
     """Process confirmed explicit IDs independently per account."""
     lines = [
@@ -1096,6 +1125,10 @@ def execute_hyperliquid_cancellation(
     attempted_accounts = 0
 
     for account in current.accounts:
+        _emit_management_progress(
+            progress, account, "revalidating"
+        )
+
         expected = OrderGroup(
             *group_identity(current),
             [
@@ -1110,6 +1143,9 @@ def execute_hyperliquid_cancellation(
         )
 
         if not expected_ids:
+            _emit_management_progress(
+                progress, account, "skipped"
+            )
             lines.append(
                 f"⚠️ {account_name(account)}: "
                 "Incomplete confirmed IDs; skipped."
@@ -1145,6 +1181,9 @@ def execute_hyperliquid_cancellation(
         )
 
         if latest is None or not valid_preflight(latest):
+            _emit_management_progress(
+                progress, account, "skipped"
+            )
             lines.append(
                 f"⚠️ {account_name(account)}: "
                 "Orders changed or unavailable; skipped."
@@ -1176,6 +1215,10 @@ def execute_hyperliquid_cancellation(
 
         # Exactly one coordinator write per account.
         # An uncertain result must never trigger replay.
+        _emit_management_progress(
+            progress, account, "cancelling"
+        )
+
         try:
             response = desk.execute(request)
             result = response.cancel_group
@@ -1200,6 +1243,10 @@ def execute_hyperliquid_cancellation(
                 and not target_ids.intersection(ids)
                 and protected_ids.issubset(ids)
             )
+
+        _emit_management_progress(
+            progress, account, "verifying"
+        )
 
         post = cancellation_read_retry(
             desk, exchange, account, verified_snapshot
@@ -1227,6 +1274,11 @@ def execute_hyperliquid_cancellation(
 
         if verified:
             verified_accounts += 1
+
+        _emit_management_progress(
+            progress, account,
+            "done" if verified else "unverified",
+        )
 
         lines.extend([
             f"{'✅' if verified else '⚠️'} "
@@ -1276,9 +1328,14 @@ def execute_hyperliquid_cancellation(
 
 
 def execute_group_cancellation(
-    desk, exchange, accounts, selected, confirmation
+    desk, exchange, accounts, selected, confirmation,
+    *, progress=None
 ):
     from plugins.trade.runtime import get_runtime
+
+    _emit_management_progress(
+        progress, None, "waiting_lock"
+    )
 
     with get_runtime().operation():
         if "cancel_order_group" not in desk.capabilities(exchange):
@@ -1296,9 +1353,14 @@ def execute_group_cancellation(
         except ValueError as exc:
             return f"⚠️ {exc}"
 
+        _emit_management_progress(
+            progress, None, "initial_check"
+        )
+
         fresh = collect_positions_orders(
             desk, exchange, targets,
             retry_coverage="orders",
+            **({"progress": progress} if progress is not None else {}),
         )
 
         if fresh.order_failures:
@@ -1331,7 +1393,8 @@ def execute_group_cancellation(
 
         if exchange.lower() in EXPLICIT_ID_CANCEL_EXCHANGES:
             return execute_hyperliquid_cancellation(
-                desk, exchange, current
+                desk, exchange, current,
+                **({"progress": progress} if progress is not None else {}),
             )
 
         lines = [
@@ -1349,6 +1412,10 @@ def execute_group_cancellation(
         stopped = False
 
         for account in current.accounts:
+            _emit_management_progress(
+                progress, account, "revalidating"
+            )
+
             # Recheck each account immediately before its write.
             latest = collect_positions_orders(
                 desk, exchange, [account],
@@ -1380,6 +1447,9 @@ def execute_group_cancellation(
                 lines.append(
                     f"⚠️ {account_name(account)}: "
                     "orders changed or unavailable; stopped."
+                )
+                _emit_management_progress(
+                    progress, account, "skipped"
                 )
                 stopped = True
                 break
@@ -1431,6 +1501,9 @@ def execute_group_cancellation(
                         f"⚠️ {account_name(account)}: "
                         "Incomplete confirmed order identities; stopped."
                     )
+                    _emit_management_progress(
+                        progress, account, "skipped"
+                    )
                     stopped = True
                     break
 
@@ -1438,6 +1511,10 @@ def execute_group_cancellation(
                 request["symbol"] = instrument
 
             attempted_accounts += 1
+
+            _emit_management_progress(
+                progress, account, "cancelling"
+            )
 
             try:
                 response = desk.execute(request)
@@ -1447,10 +1524,20 @@ def execute_group_cancellation(
                     f"⚠️ {account_name(account)}: "
                     "execution outcome unknown; stopped."
                 )
+                _emit_management_progress(
+                    progress, account, "unverified"
+                )
                 stopped = True
                 break
 
+            _emit_management_progress(
+                progress, account, "verifying"
+            )
+
             if result is None:
+                _emit_management_progress(
+                    progress, account, "unverified"
+                )
                 lines.append(
                     f"⚠️ {account_name(account)}: "
                     "no cancellation result; stopped."
@@ -1482,6 +1569,11 @@ def execute_group_cancellation(
                 verified_accounts += 1
                 verified_orders += cancelled
 
+            _emit_management_progress(
+                progress, account,
+                "done" if verified else "unverified",
+            )
+
             lines.append(
                 f"{'✅' if verified else '⚠️'} "
                 f"{account_name(account)}"
@@ -1512,6 +1604,13 @@ def execute_group_cancellation(
         ])
 
         if stopped:
+            for pending in current.accounts[
+                current.accounts.index(account) + 1:
+            ]:
+                _emit_management_progress(
+                    progress, pending, "not_attempted"
+                )
+
             lines.extend([
                 "",
                 "⚠️ Execution stopped. Refresh before retrying.",
@@ -1883,10 +1982,31 @@ def prepare_protection_plan(
 
 
 def execute_protection(
-    desk, exchange, group, operation, price
+    desk, exchange, group, operation, price, *, progress=None
 ):
+    _emit_management_progress(
+        progress, None, "protection_preparation"
+    )
+
     plan = prepare_protection_plan(
         desk, exchange, group, operation, price
+    )
+
+    owners = {
+        (exchange, account.alias): account
+        for account in group.accounts
+    }
+
+    def observe(venue, alias, phase):
+        account = owners.get((venue, alias))
+
+        if account is not None:
+            _emit_management_progress(
+                progress, account, phase
+            )
+
+    _emit_management_progress(
+        progress, None, "protection_execution"
     )
 
     result = run_protection_job(
@@ -1894,7 +2014,71 @@ def execute_protection(
         plan,
         job_id=uuid.uuid4().hex,
         max_concurrency=1,
+        **(
+            {"account_progress": observe}
+            if callable(progress) else {}
+        ),
     )
+
+    # Only authoritative reconciled outcomes can mark an account done.
+    if callable(progress):
+        try:
+            confirmed = {id(o) for o in result.confirmed()}
+            failed = {id(o) for o in result.failed()}
+            skipped = {
+                id(o) for o in (
+                    result.skipped() + result.unsupported()
+                )
+            }
+
+            for account in group.accounts:
+                expected = [
+                    t for t in plan.targets
+                    if t.exchange == exchange
+                    and t.account == account.alias
+                ]
+
+                observed = [
+                    o for o in result.outcomes
+                    if o.exchange == exchange
+                    and o.account == account.alias
+                ]
+
+                complete = (
+                    bool(expected)
+                    and len(observed) == len(expected)
+                )
+
+                if complete and all(
+                    id(o) in confirmed and o.verified is True
+                    for o in observed
+                ):
+                    phase = "done"
+
+                elif (
+                    not expected and not observed
+                ) or (
+                    complete and all(
+                        id(o) in skipped for o in observed
+                    )
+                ):
+                    phase = "skipped"
+
+                elif complete and all(
+                    id(o) in failed for o in observed
+                ):
+                    phase = "failed"
+
+                else:
+                    phase = "unverified"
+
+                _emit_management_progress(
+                    progress, account, phase
+                )
+
+        except Exception:
+            # Progress is observational. Keep the actual job result.
+            pass
 
     removal = plan.operation in {"remove_tp", "remove_sl"}
     action = (
@@ -1970,7 +2154,7 @@ def close_instrument_groups(snapshot, selected):
     ]
 
 
-def execute_full_close(desk, exchange, group):
+def execute_full_close(desk, exchange, group, *, progress=None):
     lines = [
         "Close Positions Result",
         "",
@@ -1985,6 +2169,10 @@ def execute_full_close(desk, exchange, group):
     unverified = 0
 
     for account, row in group.members:
+        _emit_management_progress(
+            progress, account, "revalidating"
+        )
+
         expected = type(group)(
             group.symbol,
             group.instrument,
@@ -2024,6 +2212,9 @@ def execute_full_close(desk, exchange, group):
 
         if fresh is None or not valid_preflight(fresh):
             skipped += 1
+            _emit_management_progress(
+                progress, account, "skipped"
+            )
 
             lines.append(
                 f"⚠️ {account_name(account)}: "
@@ -2073,6 +2264,10 @@ def execute_full_close(desk, exchange, group):
         response_unknown = False
 
         # Exactly one close request per account.
+        _emit_management_progress(
+            progress, account, "closing"
+        )
+
         try:
             response = desk.execute(request)
         except Exception:
@@ -2086,12 +2281,19 @@ def execute_full_close(desk, exchange, group):
                 )
             )
 
+        _emit_management_progress(
+            progress, account, "verifying"
+        )
+
         after = close_read_retry(
             desk, exchange, account, flat_snapshot
         )
 
         if after is not None and flat_snapshot(after):
             verified += 1
+            _emit_management_progress(
+                progress, account, "done"
+            )
 
             lines.append(
                 f"✅ {account_name(account)}: "
@@ -2110,6 +2312,9 @@ def execute_full_close(desk, exchange, group):
             continue
 
         unverified += 1
+        _emit_management_progress(
+            progress, account, "unverified"
+        )
 
         lines.append(
             f"⚠️ {account_name(account)}: "
@@ -2182,7 +2387,7 @@ def execute_full_close(desk, exchange, group):
 
 def execute_position_operation(
     desk, exchange, accounts, selected,
-    confirmation, operation, price=None
+    confirmation, operation, price=None, *, progress=None
 ):
     if operation not in OPERATIONS:
         return "Unsupported position operation."
@@ -2194,6 +2399,10 @@ def execute_position_operation(
         get_runtime().operation()
         if operation == "close_position"
         else nullcontext()
+    )
+
+    _emit_management_progress(
+        progress, None, "waiting_lock"
     )
 
     with ownership:
@@ -2224,9 +2433,14 @@ def execute_position_operation(
                 if len(aliases) != 1 or aliases[0] != target:
                     raise ValueError("Ambiguous account identity.")
 
+            _emit_management_progress(
+                progress, None, "initial_check"
+            )
+
             snapshot = collect_positions_orders(
                 desk, exchange, targets,
                 retry_coverage="positions",
+                **({"progress": progress} if progress is not None else {}),
             )
 
             if snapshot.position_failures:
@@ -2251,12 +2465,18 @@ def execute_position_operation(
 
             if operation == "close_position":
                 return execute_full_close(
-                    desk, exchange, current
+                    desk, exchange, current,
+                    **({"progress": progress} if progress is not None else {}),
                 )
+
+            _emit_management_progress(
+                progress, None, "protection_execution"
+            )
 
             return execute_protection(
                 desk, exchange, current,
                 operation, price,
+                **({"progress": progress} if progress is not None else {}),
             )
 
         except ValueError as exc:

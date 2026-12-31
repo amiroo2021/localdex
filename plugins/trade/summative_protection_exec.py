@@ -630,6 +630,7 @@ def run_protection_job(
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     account_timeout_s: float = DEFAULT_ACCOUNT_TIMEOUT_S,
     registry: Optional[ProtectionJobRegistry] = None,
+    account_progress=None,
 ) -> ProtectionJobResult:
     """Execute a confirmed plan.
 
@@ -664,15 +665,30 @@ def run_protection_job(
     fresh: Dict[str, List[ProtectionTarget]] = {}
     read_errors: Dict[str, str] = {}
     for exchange, account, _label in accounts:
+        _emit_protection_account_progress(
+            account_progress, exchange, account,
+            "revalidating",
+        )
+
         chain = account_chains[(exchange, account)]
         targets, error = read_positions(
             desk, exchange, account,
             **({"chain": chain} if chain else {})
         )
         if error:
+            _emit_protection_account_progress(
+                account_progress, exchange, account,
+                "check_failed",
+            )
             read_errors[f"{exchange}/{account}"] = error
             continue
+
         fresh[f"{exchange}/{account}"] = targets
+
+        _emit_protection_account_progress(
+            account_progress, exchange, account,
+            "ready",
+        )
 
     for key, error in read_errors.items():
         result.errors.append(f"{key}: {error}")
@@ -829,13 +845,24 @@ def run_protection_job(
             progress=progress,
             max_concurrency=max_concurrency,
             account_timeout_s=account_timeout_s,
+            **(
+                {"account_progress": account_progress}
+                if account_progress is not None else {}
+            ),
         )
 
         # --- 5. verify ----------------------------------------------------
         # The verification read is authoritative: it REPLACES the write
         # outcome for the same target.  A target therefore ends with exactly
         # one outcome, never two.
-        verified = _verify_targets(desk, plan, safe, outcomes, progress=progress)
+        verified = _verify_targets(
+            desk, plan, safe, outcomes,
+            progress=progress,
+            **(
+                {"account_progress": account_progress}
+                if account_progress is not None else {}
+            ),
+        )
         result.outcomes.extend(
             _reconcile_protection_outcomes(outcomes, verified)
         )
@@ -889,6 +916,7 @@ def _execute_targets(
     progress: Optional[Callable[[Dict[str, Any]], None]],
     max_concurrency: int,
     account_timeout_s: float,
+    account_progress=None,
 ) -> List[ProtectionOutcome]:
     """Write the targets, honouring per-venue serialization and pacing.
 
@@ -907,6 +935,8 @@ def _execute_targets(
     Nado.  Only accounts of the SAME venue are affected.
     """
     outcomes: List[ProtectionOutcome] = []
+    write = _protection_progress_writer(account_progress)
+
     serialized = [
         t for t in targets if t.exchange in SERIALIZED_VENUE_OPERATIONS
     ]
@@ -931,7 +961,7 @@ def _execute_targets(
                     time.sleep(pause)
                 first = False
                 outcomes.append(
-                    write_target(desk, plan, target, timeout_s=account_timeout_s)
+                    write(desk, plan, target, timeout_s=account_timeout_s)
                 )
                 done += 1
                 if progress:
@@ -967,6 +997,10 @@ def _execute_targets(
                         venue_targets,
                         cap,
                         account_timeout_s,
+                        **(
+                            {"account_progress": account_progress}
+                            if account_progress is not None else {}
+                        ),
                     )
                 )
             for future in futures:
@@ -996,12 +1030,53 @@ def _execute_targets(
     return outcomes
 
 
+def _emit_protection_account_progress(
+    observer, exchange, account, phase
+):
+    """Observers cannot interrupt protection execution."""
+    if callable(observer):
+        try:
+            observer(exchange, account, phase)
+        except Exception:
+            pass
+
+
+def _protection_progress_writer(observer):
+    """Wrap the existing writer; preserve its execution semantics."""
+    if not callable(observer):
+        return write_target
+
+    def observed(desk, plan, target, *, timeout_s):
+        _emit_protection_account_progress(
+            observer,
+            target.exchange,
+            target.account,
+            "applying",
+        )
+
+        try:
+            return write_target(
+                desk, plan, target,
+                timeout_s=timeout_s,
+            )
+        finally:
+            _emit_protection_account_progress(
+                observer,
+                target.exchange,
+                target.account,
+                "write_returned",
+            )
+
+    return observed
+
+
 def _write_venue_group(
     desk: Any,
     plan: ProtectionPlan,
     targets: Sequence[ProtectionTarget],
     cap: int,
     account_timeout_s: float,
+    account_progress=None,
 ) -> List[ProtectionOutcome]:
     """Write the accounts of ONE venue, honouring that venue's cap.
 
@@ -1010,14 +1085,16 @@ def _write_venue_group(
     individual requests.
     """
     out: List[ProtectionOutcome] = []
+    write = _protection_progress_writer(account_progress)
+
     if cap <= 1:
         for target in targets:
-            out.append(write_target(desk, plan, target, timeout_s=account_timeout_s))
+            out.append(write(desk, plan, target, timeout_s=account_timeout_s))
         return out
     with ThreadPoolExecutor(max_workers=min(cap, len(targets))) as pool:
         futures = {
             pool.submit(
-                write_target, desk, plan, target, timeout_s=account_timeout_s
+                write, desk, plan, target, timeout_s=account_timeout_s
             ): target
             for target in targets
         }
@@ -1050,6 +1127,7 @@ def _verify_targets(
     outcomes: Sequence[ProtectionOutcome],
     *,
     progress: Optional[Callable[[Dict[str, Any]], None]],
+    account_progress=None,
 ) -> List[ProtectionOutcome]:
     """Re-read every written target and verify **both** legs.
 
@@ -1076,11 +1154,27 @@ def _verify_targets(
         # Each venue has its own tick size, so the expected price is the one
         # this target was actually written with.
         expected = None if removal else effective_price(plan, target)
+
+        _emit_protection_account_progress(
+            account_progress,
+            target.exchange,
+            target.account,
+            "verifying",
+        )
+
         after, error = read_positions(
             desk, target.exchange, target.account,
             **({"chain": target.chain} if target.chain else {})
         )
         done += 1
+
+        _emit_protection_account_progress(
+            account_progress,
+            target.exchange,
+            target.account,
+            "verification_returned",
+        )
+
         if progress:
             progress({"phase": "verify", "done": done, "total": total,
                       "current": f"{target.exchange}/{target.account}"})
