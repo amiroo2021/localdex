@@ -867,7 +867,7 @@ def _execute_get_tickers(request: Dict[str, Any]) -> CanonicalResponse:
             minimum_size=_optional_decimal_text(_first_present(cfg.get("min_order_size"), market.get("min_order_size"), market.get("minimum_size"))),
             minimum_notional=_optional_decimal_text(_first_present(cfg.get("min_notional"), market.get("min_notional"), market.get("minimum_notional"))),
             turnover_24h=_optional_decimal_text(_first_present(market.get("turnover_24h"), market.get("turnover24h"))),
-            volume_24h_quote=_optional_decimal_text(_first_present(market.get("volume_24h_quote"), market.get("quote_volume"), market.get("trading_volume_24h"))),
+            volume_24h_quote=_optional_decimal_text(_first_present(market.get("quote_volume_24h"), market.get("volume_24h_quote"), market.get("quote_volume"), market.get("trading_volume_24h"))),
             volume_24h_base=_optional_decimal_text(_first_present(market.get("volume_24h_base"), market.get("base_volume"))),
             change_24h_pct=_optional_decimal_text(_first_present(market.get("change_24h_pct"), market.get("price_change_24h_pct"), market.get("price24hPcnt"))),
             funding_rate=_optional_decimal_text(_first_present(market.get("funding_rate"), market.get("fundingRate"), market.get("funding"))),

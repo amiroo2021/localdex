@@ -173,10 +173,8 @@ def _apex_resolve_instrument(account: str, request: Dict[str, Any]) -> Canonical
                             code=error["code"], message=error["message"])
     assert credentials is not None
     try:
-        client = _client_for_credentials(credentials)
-        client.set_default_account_type("primary")
+        client = _public_market_client()
         client.configs_v3()
-        client.get_account_v3()
         all_contracts = _apex_fetch_supported_markets(client)
         meta = _apex_resolve_symbol(requested, all_contracts)
     except ValueError as exc:
@@ -217,8 +215,7 @@ def _apex_list_instruments(account: str, request: Dict[str, Any]) -> CanonicalRe
         )
     assert credentials is not None
     try:
-        client = _client_for_credentials(credentials)
-        client.set_default_account_type("primary")
+        client = _public_market_client()
         try:
             client.configs_v3()
         except Exception:  # noqa: BLE001
@@ -299,8 +296,7 @@ def _apex_market_price(account: str, request: Dict[str, Any]) -> CanonicalRespon
         )
     assert credentials is not None
     try:
-        client = _client_for_credentials(credentials)
-        client.set_default_account_type("primary")
+        client = _public_market_client()
         contracts = _apex_fetch_supported_markets(client)
         meta = _apex_resolve_symbol(requested, contracts)
     except ValueError as exc:
@@ -1170,8 +1166,7 @@ def _apex_get_tickers(account: str, request: Dict[str, Any]) -> CanonicalRespons
     assert credentials is not None
 
     try:
-        client = _client_for_credentials(credentials)
-        client.set_default_account_type("primary")
+        client = _public_market_client()
         try:
             client.configs_v3()
         except Exception:
@@ -1931,6 +1926,39 @@ def _lookup_credentials(account: str) -> Optional[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # SDK client construction
 # ---------------------------------------------------------------------------
+
+
+
+def _public_market_client() -> Any:
+    """Unauthenticated market-data client.
+
+    Never initialize private RWA signing or automatic account
+    registration for public instrument discovery.
+    """
+    from apexomni.constants import APEX_OMNI_HTTP_MAIN
+    from apexomni.http_public import HttpPublic
+
+    class MarketClient(HttpPublic):
+
+        def configs_v3(self, *args, **kwargs):
+            response = super().configs_v3(*args, **kwargs)
+
+            # Preserve the configuration cache expected by the
+            # existing Apex market metadata helpers.
+            if isinstance(response, dict):
+                config = response.get("data", response)
+
+                if (
+                    isinstance(config, dict)
+                    and isinstance(
+                        config.get("contractConfig"), dict
+                    )
+                ):
+                    self.configV3 = config
+
+            return response
+
+    return MarketClient(APEX_OMNI_HTTP_MAIN)
 
 
 def _client_for_credentials(credentials: Dict[str, Any]) -> Any:

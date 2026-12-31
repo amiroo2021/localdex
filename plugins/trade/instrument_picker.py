@@ -524,6 +524,204 @@ def enrich_candidate_prices(
 
 
 
+
+# Only qualified exchanges receive additional bulk ticker reads.
+# Hyperliquid already supplies normalized liquidity in its catalog.
+
+_BULK_LIQUIDITY_EXCHANGES = frozenset({
+    "apex",
+    "edgex",
+    "lighter",
+    "raydium",
+    "rise",
+})
+
+# Verified upstream base-asset OI units.
+_BASE_QUANTITY_OI_EXCHANGES = frozenset({
+    "raydium",
+})
+
+_USD_QUOTE_CURRENCIES = frozenset({
+    "USD", "USDC", "USDT",
+})
+
+
+def _bulk_liquidity_enabled(exchange, capabilities, market_type):
+    return (
+        str(exchange).lower() in _BULK_LIQUIDITY_EXCHANGES
+        and "get_tickers" in capabilities
+        and market_type == "perp"
+    )
+
+
+def _enrich_bulk_liquidity(
+    desk, exchange, account, rows, *, chain=""
+):
+    pending = [
+        row for row in rows
+        if row.get("open_interest_usd") is None
+        or row.get("volume_24h_usd") is None
+    ]
+
+    if not pending:
+        return
+
+    symbols = list(dict.fromkeys(
+        candidate_symbol(row)
+        for row in pending
+        if candidate_symbol(row)
+    ))
+
+    if not symbols:
+        return
+
+    request = {
+        "operation": "get_tickers",
+        "exchange": exchange,
+        "account": account,
+        "symbols": symbols,
+    }
+
+    if chain:
+        request["chain"] = chain
+
+    try:
+        response = desk.execute(request)
+
+        if (
+            not getattr(response, "success", False)
+            or getattr(response, "operation", None) != "get_tickers"
+            or getattr(response, "exchange", None) != exchange
+            or getattr(response, "account", None) != account
+        ):
+            return
+
+        batch = getattr(response, "tickers_batch", None)
+
+        if hasattr(batch, "to_dict"):
+            batch = batch.to_dict()
+
+        if not isinstance(batch, dict):
+            return
+
+        tickers = batch.get("tickers")
+
+        if not isinstance(tickers, dict):
+            return
+
+        stale = {
+            str(symbol).upper()
+            for symbol in (batch.get("stale_symbols") or [])
+        }
+
+        indexed = {
+            str(key).upper(): value
+            for key, value in tickers.items()
+        }
+
+        for row in pending:
+            native = candidate_symbol(row)
+            key = native.upper()
+
+            if key in stale:
+                continue
+
+            ticker = indexed.get(key)
+
+            if hasattr(ticker, "to_dict"):
+                ticker = ticker.to_dict()
+
+            if not isinstance(ticker, dict):
+                continue
+
+            ticker_native = str(
+                ticker.get("native_symbol")
+                or ticker.get("symbol")
+                or ""
+            ).upper()
+
+            # Never transfer liquidity between different markets.
+            if ticker_native != key:
+                continue
+
+            ticker_type = str(
+                ticker.get("market_type") or ""
+            ).lower()
+
+            if ticker_type in _SPOT_TYPES:
+                continue
+
+            price = _liquidity_decimal(
+                ticker.get("mark_price")
+            )
+
+            if price is not None and price > 0:
+                if not row.get("price"):
+                    row["price"] = str(price)
+
+            quote = str(
+                ticker.get("quote")
+                or row.get("quote")
+                or ""
+            ).upper()
+
+            oi = _liquidity_decimal(
+                ticker.get("open_interest")
+            )
+
+            if oi is not None:
+                row["open_interest"] = str(oi)
+
+            oi_usd = _liquidity_decimal(
+                ticker.get("open_interest_usd")
+            )
+
+            if oi_usd is None and oi == 0:
+                oi_usd = Decimal(0)
+
+            if (
+                oi_usd is None
+                and oi is not None
+                and price is not None
+                and price > 0
+                and quote in _USD_QUOTE_CURRENCIES
+                and str(exchange).lower()
+                    in _BASE_QUANTITY_OI_EXCHANGES
+            ):
+                oi_usd = oi * price
+
+            if oi_usd is not None:
+                row["open_interest_usd"] = str(oi_usd)
+
+            volume = _liquidity_decimal(
+                ticker.get("volume_24h_usd")
+            )
+
+            if (
+                volume is None
+                and quote in _USD_QUOTE_CURRENCIES
+            ):
+                volume = _liquidity_decimal(
+                    ticker.get("volume_24h_quote")
+                )
+
+                if volume is None:
+                    volume = _liquidity_decimal(
+                        ticker.get("turnover_24h")
+                    )
+
+            if volume is not None:
+                row["volume_24h_usd"] = str(volume)
+
+    except Exception as exc:
+        # Market-data failures must not break instrument discovery.
+        logger.warning(
+            "Bulk liquidity lookup failed: %s (%s)",
+            exchange,
+            type(exc).__name__,
+        )
+
+
 def build_priced_candidates(
     desk: Any,
     exchange: str,
@@ -613,7 +811,11 @@ def build_priced_candidates(
         if _picker_eligible(row, exchange, market_type)
     ]
 
-    liquidity_aware = any(
+    bulk_enabled = _bulk_liquidity_enabled(
+        exchange, caps, market_type
+    )
+
+    liquidity_aware = bulk_enabled or any(
         _liquidity_rank(row, market_type)[0] > 0
         for row in eligible_catalog
     )
@@ -649,6 +851,15 @@ def build_priced_candidates(
             row for row in rows
             if candidate_symbol(row).upper() == requested_key
         ]
+
+    if bulk_enabled:
+        _enrich_bulk_liquidity(
+            desk,
+            exchange,
+            account,
+            rows,
+            chain=chain,
+        )
 
     rows = [
         row for row in rows
