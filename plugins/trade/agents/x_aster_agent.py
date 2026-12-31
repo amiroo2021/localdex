@@ -1437,6 +1437,19 @@ def _canonical_instrument(row, requested):
     )
 
 
+
+def _aster_native_selection_instrument(*args, **kwargs):
+    """Preserve exact native identity during instrument selection."""
+    from dataclasses import replace
+
+    instrument = _canonical_instrument(*args, **kwargs)
+
+    return replace(
+        instrument,
+        symbol=instrument.native_symbol,
+    )
+
+
 def _handle_list_instruments(account, request):
     _require_credentials(account)
 
@@ -1465,7 +1478,7 @@ def _handle_list_instruments(account, request):
             continue
 
         try:
-            instrument = _canonical_instrument(
+            instrument = _aster_native_selection_instrument(
                 row, native
             )
 
@@ -1504,7 +1517,7 @@ def _handle_resolve_instrument(account, request):
         "resolve_instrument",
         name,
         account,
-        instrument=_canonical_instrument(
+        instrument=_aster_native_selection_instrument(
             row, requested
         ),
     )
@@ -1549,12 +1562,34 @@ def _handle_market_price(account, request):
 
     mark, payload = _mark_price(native)
 
-    ticker = _public_get(
-        "/fapi/v3/ticker/price",
-        {"symbol": native},
-    )
+    stats = None
 
-    price = _decimal(ticker["price"])
+    if request.get("include_liquidity") is True:
+        try:
+            candidate = _public_get(
+                "/fapi/v3/ticker/24hr",
+                {"symbol": native},
+            )
+
+            if (
+                isinstance(candidate, dict)
+                and str(candidate.get("symbol") or "").upper()
+                    == str(native).upper()
+                and _decimal(candidate["lastPrice"]) > 0
+            ):
+                stats = candidate
+
+        except Exception:
+            stats = None
+
+    if stats is not None:
+        price = _decimal(stats["lastPrice"])
+    else:
+        ticker = _public_get(
+            "/fapi/v3/ticker/price",
+            {"symbol": native},
+        )
+        price = _decimal(ticker["price"])
 
     fields = instrument.to_dict()
 
@@ -1572,6 +1607,15 @@ def _handle_market_price(account, request):
         fields["oracle_price"] = (
             _format_decimal(payload["indexPrice"])
         )
+
+    if stats is not None and stats.get("quoteVolume") is not None:
+        try:
+            volume = _decimal(stats["quoteVolume"])
+
+            if volume >= 0:
+                fields["volume_24h_quote"] = _format_decimal(volume)
+        except Exception:
+            pass
 
     if payload.get("lastFundingRate") is not None:
         fields["funding_rate"] = (

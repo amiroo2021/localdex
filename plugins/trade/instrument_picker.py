@@ -722,6 +722,181 @@ def _enrich_bulk_liquidity(
         )
 
 
+
+_PRICE_LIQUIDITY_EXCHANGES = frozenset({
+    "arch",
+    "aster",
+    "blinktest",
+    "imperial",
+    "popdex",
+})
+
+
+def _price_liquidity_enabled(exchange, capabilities, market_type):
+    return (
+        str(exchange).lower() in _PRICE_LIQUIDITY_EXCHANGES
+        and "market_price" in capabilities
+        and market_type == "perp"
+    )
+
+
+def _enrich_price_liquidity(
+    desk, exchange, account, rows, catalog, *, chain=""
+):
+    # Existing catalogs may provide a display symbol and a
+    # different venue-native symbol. Do not mix their liquidity.
+
+    identities = {}
+
+    for raw in catalog:
+        key = candidate_symbol(raw).upper()
+
+        native = str(
+            raw.get("native_symbol")
+            or candidate_symbol(raw)
+        ).strip()
+
+        if key and native:
+            identities.setdefault(key, set()).add(native)
+
+    for row in rows:
+
+        if row.get("volume_24h_usd") is not None:
+            continue
+
+        symbol = candidate_symbol(row)
+
+        if not symbol:
+            continue
+
+        native_ids = identities.get(
+            symbol.upper(), {symbol}
+        )
+
+        # A display alias that maps to multiple native markets
+        # cannot safely receive a single market's liquidity.
+        if len(native_ids) != 1:
+            continue
+
+        native = next(iter(native_ids))
+
+        request = {
+            "operation": "market_price",
+            "exchange": exchange,
+            "account": account,
+            "symbol": native,
+            "include_liquidity": True,
+        }
+
+        if chain:
+            request["chain"] = chain
+
+        try:
+            response = desk.execute(request)
+
+            if (
+                not getattr(response, "success", False)
+                or getattr(response, "operation", None)
+                    != "market_price"
+                or getattr(response, "exchange", None)
+                    != exchange
+                or getattr(response, "account", None)
+                    != account
+            ):
+                continue
+
+            snapshot = getattr(
+                response, "market_price", None
+            )
+
+            if hasattr(snapshot, "to_dict"):
+                snapshot = snapshot.to_dict()
+
+            if not isinstance(snapshot, dict):
+                continue
+
+            returned_native = str(
+                snapshot.get("native_symbol")
+                or snapshot.get("market")
+                or snapshot.get("symbol")
+                or ""
+            ).upper()
+
+            if returned_native != native.upper():
+                continue
+
+            kind = str(
+                snapshot.get("market_type") or ""
+            ).lower()
+
+            if kind in _SPOT_TYPES:
+                continue
+
+            price = _liquidity_decimal(
+                snapshot.get("mark_price")
+            )
+
+            if price is None or price <= 0:
+                price = _liquidity_decimal(
+                    snapshot.get("price")
+                )
+
+            if price is not None and price > 0:
+                row["price"] = str(price)
+
+            quote = str(
+                snapshot.get("quote")
+                or row.get("quote")
+                or ""
+            ).upper()
+
+            usd_quote = (
+                quote in _USD_QUOTE_CURRENCIES
+                or (
+                    str(exchange).lower() == "arch"
+                    and quote == "AUSD"
+                )
+            )
+
+            volume = _liquidity_decimal(
+                snapshot.get("volume_24h_usd")
+            )
+
+            if volume is None and usd_quote:
+                volume = _liquidity_decimal(
+                    snapshot.get("volume_24h_quote")
+                )
+
+                if volume is None:
+                    volume = _liquidity_decimal(
+                        snapshot.get("turnover_24h")
+                    )
+
+            if volume is not None:
+                row["volume_24h_usd"] = str(volume)
+
+            oi = _liquidity_decimal(
+                snapshot.get("open_interest")
+            )
+
+            if oi is not None:
+                row["open_interest"] = str(oi)
+
+            oi_usd = _liquidity_decimal(
+                snapshot.get("open_interest_usd")
+            )
+
+            if oi_usd is not None:
+                row["open_interest_usd"] = str(oi_usd)
+
+        except Exception as exc:
+            logger.warning(
+                "Market liquidity lookup failed: %s (%s)",
+                exchange,
+                type(exc).__name__,
+            )
+
+
 def build_priced_candidates(
     desk: Any,
     exchange: str,
@@ -815,7 +990,11 @@ def build_priced_candidates(
         exchange, caps, market_type
     )
 
-    liquidity_aware = bulk_enabled or any(
+    price_enabled = _price_liquidity_enabled(
+        exchange, caps, market_type
+    )
+
+    liquidity_aware = bulk_enabled or price_enabled or any(
         _liquidity_rank(row, market_type)[0] > 0
         for row in eligible_catalog
     )
@@ -858,6 +1037,16 @@ def build_priced_candidates(
             exchange,
             account,
             rows,
+            chain=chain,
+        )
+
+    elif price_enabled:
+        _enrich_price_liquidity(
+            desk,
+            exchange,
+            account,
+            rows,
+            catalog,
             chain=chain,
         )
 

@@ -796,6 +796,9 @@ def _market_price(client, market, requested):
         "volume_24h_quote": _optional_text(
             market.get("volume24hUsd")
         ),
+        "volume_24h_usd": _optional_text(
+            market.get("volume24hUsd")
+        ),
         "change_24h_pct": _optional_text(
             stats.get("dailyPriceChangePct")
         ),
