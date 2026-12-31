@@ -955,6 +955,280 @@ def _fetch_eip712_domain() -> Dict[str, Any]:
     return data
 
 
+from contextvars import ContextVar as _RiseContextVar
+from contextlib import contextmanager as _rise_contextmanager
+from pathlib import Path as _RisePath
+
+
+_RISE_WRITE_LOCK_DIR = _RisePath("/run/lock/localdex-rise")
+_RISE_PERMIT_SEQUENCE = _RiseContextVar(
+    "rise_permit_sequence", default=None
+)
+
+_RISE_WRITE_OPERATIONS = frozenset({
+    "new_order",
+    "ladder",
+    "cancel_order",
+    "cancel_order_group",
+    "close_position",
+    "set_tp",
+    "set_sl",
+    "market_immediate",
+})
+
+_RISE_SEQUENCE_OPERATIONS = frozenset({
+    "ladder",
+    "cancel_order_group",
+})
+
+
+class _RiseAccountBusy(RuntimeError):
+    pass
+
+
+class _RiseLockUnavailable(RuntimeError):
+    pass
+
+
+@_rise_contextmanager
+def _rise_wallet_write_lock(wallet):
+    """Serialize writes to the same wallet across local processes."""
+    import fcntl
+    import hashlib
+    import os
+    import stat
+
+    directory_fd = None
+    lock_fd = None
+
+    try:
+        try:
+            _RISE_WRITE_LOCK_DIR.mkdir(
+                mode=0o700, exist_ok=True
+            )
+
+            directory_fd = os.open(
+                str(_RISE_WRITE_LOCK_DIR),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+
+            info = os.fstat(directory_fd)
+
+            if (
+                info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                raise RuntimeError("Unsafe Rise lock directory")
+
+            key = hashlib.sha256(
+                str(wallet).strip().lower().encode()
+            ).hexdigest()
+
+            lock_fd = os.open(
+                key + ".lock",
+                os.O_RDWR | os.O_CREAT |
+                os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=directory_fd,
+            )
+
+            info = os.fstat(lock_fd)
+
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+            ):
+                raise RuntimeError("Unsafe Rise wallet lock")
+
+            try:
+                fcntl.flock(
+                    lock_fd,
+                    fcntl.LOCK_EX | fcntl.LOCK_NB
+                )
+            except BlockingIOError as exc:
+                raise _RiseAccountBusy(
+                    "Another Rise operation is already running "
+                    "for this wallet."
+                ) from exc
+
+        except _RiseAccountBusy:
+            raise
+
+        except Exception as exc:
+            raise _RiseLockUnavailable(
+                "Rise wallet write lock unavailable."
+            ) from exc
+
+        yield
+
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+class _RisePermitSequence:
+    """One nonce-state read per sequential execution job."""
+
+    def __init__(self, wallet):
+        self.wallet = str(wallet).strip().lower()
+        self.anchor = None
+        self.index = 0
+        self.pending = False
+        self.order_ids = set()
+
+    def take(self, wallet):
+        if str(wallet).strip().lower() != self.wallet:
+            raise RuntimeError("RISE_NONCE_WALLET_MISMATCH")
+
+        if self.pending:
+            raise RuntimeError(
+                "RISE_PREVIOUS_SUBMISSION_UNCERTAIN"
+            )
+
+        if self.anchor is None:
+            state = _fetch_nonce_state(wallet)
+
+            try:
+                anchor = int(str(state["nonce_anchor"]))
+                index = int(str(state["current_bitmap_index"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "RISE_INVALID_NONCE_STATE"
+                ) from exc
+
+            if (
+                not 0 <= anchor < (1 << 48) - 1
+                or not 0 <= index <= 208
+            ):
+                raise RuntimeError(
+                    "RISE_INVALID_NONCE_STATE"
+                )
+
+            # Fresh anchor as documented by Rise.
+            self.anchor = anchor + 1
+            self.index = 0
+
+        if self.index == 208:
+            self.anchor += 1
+            self.index = 0
+
+        if self.anchor >= (1 << 48):
+            raise RuntimeError("RISE_NONCE_ANCHOR_EXHAUSTED")
+
+        self.pending = True
+        return self.anchor, self.index
+
+    def acknowledge(self, wallet, order_id=None):
+        if str(wallet).strip().lower() != self.wallet:
+            raise RuntimeError("RISE_NONCE_WALLET_MISMATCH")
+
+        if not self.pending:
+            raise RuntimeError("RISE_NO_PENDING_PERMIT")
+
+        if order_id is not None:
+            key = str(order_id).strip().lower()
+
+            if not key or key in self.order_ids:
+                raise RuntimeError(
+                    "RISE_DUPLICATE_OR_MISSING_ORDER_ID"
+                )
+
+            self.order_ids.add(key)
+
+        self.index += 1
+        self.pending = False
+
+
+def _rise_take_order_nonce(wallet):
+    sequence = _RISE_PERMIT_SEQUENCE.get()
+
+    if sequence is not None:
+        return sequence.take(wallet)
+
+    # Preserve the existing single-operation behavior.
+    nonce_state = _fetch_nonce_state(wallet)
+    anchor = int(str(nonce_state.get("nonce_anchor") or 0))
+    index = int(str(nonce_state.get("current_bitmap_index") or 0))
+
+    if index > 207:
+        anchor += 1
+        index = 0
+
+    return anchor, index
+
+
+def _rise_ack_order_nonce(wallet, order_id=None):
+    sequence = _RISE_PERMIT_SEQUENCE.get()
+
+    if sequence is not None:
+        sequence.acknowledge(wallet, order_id)
+
+
+def _rise_receipt_layers(payload):
+    if not isinstance(payload, dict):
+        return []
+
+    layers = [payload]
+
+    if isinstance(payload.get("data"), dict):
+        layers.append(payload["data"])
+
+    return layers
+
+
+def _rise_response_failed(payload):
+    layers = _rise_receipt_layers(payload)
+
+    if not layers:
+        return True
+
+    return any(
+        layer.get("error")
+        or (
+            "success" in layer
+            and layer["success"] is not True
+        )
+        for layer in layers
+    )
+
+
+def _rise_cancel_acknowledged(payload):
+    if _rise_response_failed(payload):
+        return False
+
+    return any(
+        layer.get("success") is True
+        or str(layer.get("status") or "").lower() == "success"
+        for layer in _rise_receipt_layers(payload)
+    )
+
+
+def _rise_require_open_order_rows(payload):
+    data = payload.get("data") if isinstance(payload, dict) else None
+    rows = data.get("orders") if isinstance(data, dict) else None
+
+    if not isinstance(rows, list):
+        raise RuntimeError("RISE_INCOMPLETE_ORDER_SNAPSHOT")
+
+    ids = set()
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RuntimeError("RISE_INVALID_ORDER_ROW")
+
+        oid = str(row.get("order_id") or "").strip().lower()
+
+        if not oid or oid in ids:
+            raise RuntimeError("RISE_INVALID_ORDER_ID")
+
+        ids.add(oid)
+
+    return rows
+
+
 def _fetch_nonce_state(wallet: str) -> Dict[str, Any]:
     payload = _get_json(f"{_api_base()}/v1/nonce-state/{wallet}")
     if not isinstance(payload, dict):
@@ -2022,12 +2296,7 @@ def _submit_rise_limit_order(
     size_steps = _rise_steps(submitted_volume, step_size)
     price_ticks = _rise_steps(submitted_price, step_price)
 
-    nonce_state = _fetch_nonce_state(wallet)
-    nonce_anchor = int(str(nonce_state.get("nonce_anchor") or 0))
-    nonce_bitmap_index = int(str(nonce_state.get("current_bitmap_index") or 0))
-    if nonce_bitmap_index > 207:
-        nonce_anchor += 1
-        nonce_bitmap_index = 0
+    nonce_anchor, nonce_bitmap_index = _rise_take_order_nonce(wallet)
     deadline = _rise_order_deadline()
 
     action_hash = _rise_encode_order_action_hash(
@@ -2087,7 +2356,7 @@ def _submit_rise_limit_order(
             operation=operation,
             exchange=name,
             account=account,
-            code="ORDER_SUBMISSION_FAILED",
+            code="RISE_RATE_LIMITED" if exc.status == 429 else "ORDER_SUBMISSION_FAILED",
             message=f"HTTP {exc.status} on {exc.path}: {exc.body[:200]}",
             order=CanonicalOrderResult(
                 symbol=requested_symbol,
@@ -2102,7 +2371,40 @@ def _submit_rise_limit_order(
             ),
         ), payload, submitted_volume, submitted_price
 
+    except Exception:
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code="RISE_SUBMISSION_UNCERTAIN",
+            message="Order submission outcome uncertain. Refresh before retrying.",
+        ), payload, submitted_volume, submitted_price
+
     response_order_id = _extract_response_order_id(submission_payload)
+
+    if _RISE_PERMIT_SEQUENCE.get() is not None:
+        try:
+            if (
+                not response_order_id
+                or _rise_response_failed(submission_payload)
+                or not any(
+                    isinstance(layer.get("order_id"), str)
+                    and layer["order_id"].strip() == response_order_id
+                    for layer in _rise_receipt_layers(submission_payload)
+                )
+            ):
+                raise RuntimeError("RISE_SUBMISSION_UNCERTAIN")
+
+            _rise_ack_order_nonce(wallet, response_order_id)
+
+        except RuntimeError:
+            return make_failure(
+                operation=operation,
+                exchange=name,
+                account=account,
+                code="RISE_SUBMISSION_UNCERTAIN",
+                message="Order acknowledgement uncertain. No additional orders submitted.",
+            ), payload, submitted_volume, submitted_price
     if verify_after_submit:
         verified, exchange_order_id, _matched_order = _verify_new_order_submission(
             wallet=wallet,
@@ -2187,28 +2489,30 @@ def _verify_rise_cancel_submission(
     non_target_order_ids: List[str],
 ) -> Tuple[bool, int, int]:
     post_payload = _fetch_open_orders_payload(wallet)
-    post_orders = _normalize_open_orders(post_payload, market_cache)
-    target_keys = {
-        (
-            str(order.get("market_id") or ""),
-            str(order.get("order_id") or "").strip(),
-            str(order.get("resting_order_id") or "").strip(),
-        )
-        for order in expected_targets
+    rows = _rise_require_open_order_rows(post_payload)
+
+    post_ids = {
+        str(row["order_id"]).strip().lower()
+        for row in rows
     }
-    remaining_target_count = 0
-    for order in post_orders:
-        key = (
-            str(order.get("market_id") or ""),
-            str(order.get("order_id") or "").strip(),
-            str(order.get("resting_order_id") or "").strip(),
-        )
-        if key in target_keys:
-            remaining_target_count += 1
-    confirmed_absent_count = max(0, len(expected_targets) - remaining_target_count)
-    post_order_ids = {str(order.get("order_id") or "").strip() for order in post_orders}
-    non_target_preserved = all(order_id in post_order_ids for order_id in non_target_order_ids)
-    return non_target_preserved and remaining_target_count == 0, confirmed_absent_count, remaining_target_count
+
+    target_ids = {
+        str(row.get("order_id") or "").strip().lower()
+        for row in expected_targets
+    }
+
+    if "" in target_ids or len(target_ids) != len(expected_targets):
+        raise RuntimeError("RISE_INVALID_CANCELLATION_TARGETS")
+
+    remaining = len(target_ids & post_ids)
+    absent = len(target_ids) - remaining
+
+    unrelated_preserved = all(
+        str(oid).strip().lower() in post_ids
+        for oid in non_target_order_ids
+    )
+
+    return unrelated_preserved and remaining == 0, absent, remaining
 
 
 def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalResponse:
@@ -2243,7 +2547,11 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
             )
         canonical = str(market.get("symbol") or "").strip().upper()
         pre_open_payload = _fetch_open_orders_payload(wallet)
+        raw_orders = _rise_require_open_order_rows(pre_open_payload)
         pre_orders = _normalize_open_orders(pre_open_payload, cache)
+
+        if len(raw_orders) != len(pre_orders):
+            raise RuntimeError("RISE_INCOMPLETE_ORDER_NORMALIZATION")
         target_orders = [
             order
             for order in pre_orders
@@ -2294,12 +2602,7 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
                 batches.append({"submitted": 1, "accepted": 0, "ok": False, "reason": status_code})
                 break
 
-            nonce_state = _fetch_nonce_state(wallet)
-            nonce_anchor = int(str(nonce_state.get("nonce_anchor") or 0))
-            nonce_bitmap_index = int(str(nonce_state.get("current_bitmap_index") or 0))
-            if nonce_bitmap_index > 207:
-                nonce_anchor += 1
-                nonce_bitmap_index = 0
+            nonce_anchor, nonce_bitmap_index = _rise_take_order_nonce(wallet)
             deadline = _rise_order_deadline()
             action_hash = _rise_encode_cancel_action_hash(market_id=market_id, resting_order_id=int(resting_order_id))
             signature = _rise_sign_eip712_verify_witness(
@@ -2327,10 +2630,26 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
                 "permit": permit,
             }
             try:
-                _post_json(f"{_api_base()}/v1/orders/cancel", payload)
+                receipt = _post_json(
+                    f"{_api_base()}/v1/orders/cancel", payload
+                )
+
+                if not _rise_cancel_acknowledged(receipt):
+                    logger.warning(
+                        "Rise cancellation acknowledgement uncertain "
+                        "account=%s symbol=%s",
+                        account, requested_symbol,
+                    )
+                    raise RuntimeError("RISE_CANCEL_RECEIPT_UNCERTAIN")
+
+                _rise_ack_order_nonce(wallet)
             except _RiseHTTPError as exc:
                 partial = cancelled_count > 0
-                status_code = "CANCEL_FAILED"
+                status_code = (
+                    "RISE_RATE_LIMITED"
+                    if exc.status == 429
+                    else "CANCEL_FAILED"
+                )
                 status_message = f"HTTP {exc.status} on {exc.path}: {exc.body[:200]}"
                 batches.append({"submitted": 1, "accepted": 0, "ok": False, "reason": status_code})
                 break
@@ -2341,6 +2660,17 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
                 batches.append({"submitted": 1, "accepted": 0, "ok": False, "reason": status_code})
                 break
             cancelled_count += 1
+
+            if (
+                cancelled_count % 10 == 0
+                or cancelled_count == len(target_orders)
+            ):
+                logger.info(
+                    "Rise cancellation account=%s symbol=%s "
+                    "processed=%d/%d",
+                    account, requested_symbol,
+                    cancelled_count, len(target_orders),
+                )
             batches.append({"submitted": 1, "accepted": 1, "ok": True})
 
         verified, confirmed_absent_count, remaining_target_count = _verify_rise_cancel_submission(
@@ -4791,6 +5121,51 @@ def _execute_positions_management(account: str) -> CanonicalResponse:
 
 
 def execute(request: Dict[str, Any]) -> CanonicalResponse:
+    if not isinstance(request, dict):
+        return _execute_rise_unlocked(request)
+
+    normalized = _normalize_new_order_request(request)
+    operation = str(normalized.get("operation") or "").strip()
+    account = str(normalized.get("account") or "").strip()
+
+    if operation not in _RISE_WRITE_OPERATIONS or not account:
+        return _execute_rise_unlocked(request)
+
+    wallet, signer_private = _lookup_credentials(account)
+
+    if not wallet or not signer_private:
+        return _execute_rise_unlocked(request)
+
+    try:
+        with _rise_wallet_write_lock(wallet):
+            sequence = (
+                _RisePermitSequence(wallet)
+                if operation in _RISE_SEQUENCE_OPERATIONS
+                else None
+            )
+
+            token = _RISE_PERMIT_SEQUENCE.set(sequence)
+
+            try:
+                return _execute_rise_unlocked(normalized)
+            finally:
+                _RISE_PERMIT_SEQUENCE.reset(token)
+
+    except (_RiseAccountBusy, _RiseLockUnavailable) as exc:
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=account,
+            code=(
+                "RISE_ACCOUNT_BUSY"
+                if isinstance(exc, _RiseAccountBusy)
+                else "RISE_WRITE_LOCK_UNAVAILABLE"
+            ),
+            message=str(exc),
+        )
+
+
+def _execute_rise_unlocked(request: Dict[str, Any]) -> CanonicalResponse:
     if not isinstance(request, dict):
         return make_failure(
             operation="",
