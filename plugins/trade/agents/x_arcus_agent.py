@@ -1432,8 +1432,16 @@ def _fetch_open_orders_for_account(credentials: Dict[str, Any]) -> List[Dict[str
     payload = _public_get(credentials, "/v1/openOrders")
     orders = payload.get("orders") if isinstance(payload, dict) else None
     if not isinstance(orders, list):
-        return []
-    return [row for row in orders if isinstance(row, dict)]
+        raise RuntimeError(
+            "ARCUS_OPEN_ORDERS_INVALID: missing orders list"
+        )
+
+    if any(not isinstance(row, dict) for row in orders):
+        raise RuntimeError(
+            "ARCUS_OPEN_ORDERS_INVALID: malformed order row"
+        )
+
+    return orders
 
 
 # ===========================================================================
@@ -3241,9 +3249,16 @@ def _cancel_order_group(request: Dict[str, Any]) -> CanonicalResponse:
             cancel_group = CanonicalCancelGroupResult(symbol=symbol, side=side, targeted_order_count=len(targets), cancelled_order_count=cancelled, confirmed_absent_count=0, remaining_target_count=len(targets) - cancelled, verified=False, partial=cancelled > 0, status="partial" if cancelled > 0 else "failed", batch_count=len(batches), batches=batches)
             return make_failure(operation="cancel_order_group", exchange=name, account=credentials["account"], code="CANCEL_FAILED", message=reason_text, cancel_group=cancel_group)
 
-        # ONE authoritative post-cancel openOrders read (never one per child).
+        # Normally one post-cancel read. Allow one delayed
+        # read if the exchange still reports matching live orders.
+        # Never resubmit the cancellation.
         after = _fetch_open_orders_for_account(credentials)
         remaining = [row for row in after if _symbol_matches_identity(_row_market_symbol(row), identity) and str(row.get("side") or "").strip().lower() == side]
+
+        if remaining:
+            time.sleep(2)
+            after = _fetch_open_orders_for_account(credentials)
+            remaining = [row for row in after if _symbol_matches_identity(_row_market_symbol(row), identity) and str(row.get("side") or "").strip().lower() == side]
         confirmed_absent = len(targets) - len(remaining)
         verified = len(remaining) == 0
         cancel_group = CanonicalCancelGroupResult(symbol=symbol, side=side, targeted_order_count=len(targets), cancelled_order_count=cancelled, confirmed_absent_count=confirmed_absent, remaining_target_count=len(remaining), verified=verified, partial=not verified, status="success" if verified else "partial", batch_count=len(batches), batches=batches)

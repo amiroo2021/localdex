@@ -380,7 +380,7 @@ def test_ambiguous_group_blocks_cancellation():
     assert not cancellation_scope_safe(snapshot, group)
 
 
-def test_failed_account_stops_remaining_execution():
+def test_failed_account_continues_remaining_execution():
     desk, accounts, snapshot, group = cancellation_fixture()
 
     desk.fail_write = True
@@ -390,9 +390,13 @@ def test_failed_account_stops_remaining_execution():
         cancellation_fingerprint(group),
     )
 
-    assert len(desk.writes) == 1
-    assert "Verified cancelled orders: 0/187" in text
-    assert "Execution stopped" in text
+    written = [r["account"] for r in desk.writes]
+
+    assert written == [a.alias for a in group.accounts]
+    assert len(written) == len(set(written))
+    assert "Accounts attempted: 2" in text
+    assert "Execution stopped" not in text
+    assert "unverified" in text.lower()
 
 
 from plugins.exchange.exchange_aggregates import (
@@ -1059,7 +1063,7 @@ def test_hyperliquid_cancellation_reliability(
                 if alias == "a":
                     if (
                         scenario == "changed_orders"
-                        and self.reads[alias] >= 3
+                        and self.reads[alias] >= 2
                         and not written
                     ):
                         self.rows[alias][0] = replace(
@@ -1279,7 +1283,7 @@ def test_exchange_close_reliability(
                 if alias == "a":
                     if (
                         scenario == "changed_position"
-                        and self.reads[alias] >= 3
+                        and self.reads[alias] >= 2
                         and not written
                     ):
                         self.rows[alias][0] = replace(

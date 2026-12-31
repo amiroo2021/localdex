@@ -486,6 +486,35 @@ def read_account_snapshot(desk, exchange, account, coverage=None):
             error = getattr(response, "error", None)
             reason = field_value(error, "code") or "PARTIAL_COVERAGE"
 
+            code = str(reason).strip().upper()
+
+            if (
+                code in {
+                    "ACCOUNT_NOT_FOUND",
+                    "ACCOUNT_NOT_CONFIGURED",
+                    "MISSING_ACCOUNT",
+                    "INVALID_API_KEY",
+                    "API_KEY_INVALID",
+                    "API_KEY_MISSING",
+                    "INVALID_API_CREDENTIALS",
+                    "INVALID_CREDENTIALS",
+                    "AUTHENTICATION_FAILED",
+                    "AUTH_FAILED",
+                    "INVALID_SIGNATURE",
+                    "UNAUTHORIZED",
+                    "HTTP_401",
+                    "HTTP_403",
+                    "401",
+                    "403",
+                    "ARCUS_KEY_MISSING",
+                    "429",
+                    "HTTP_429",
+                }
+                or "RATE_LIMIT" in code
+                or "TOO_MANY_REQUESTS" in code
+            ):
+                break
+
         except Exception as exc:
             response = None
             reason = type(exc).__name__
@@ -1176,9 +1205,13 @@ def execute_hyperliquid_cancellation(
                 ) == cancellation_fingerprint(expected)
             )
 
-        latest = cancellation_read_retry(
-            desk, exchange, account, valid_preflight
-        )
+        try:
+            latest = collect_positions_orders(
+                desk, exchange, [account],
+                retry_coverage="orders",
+            )
+        except Exception:
+            latest = None
 
         if latest is None or not valid_preflight(latest):
             _emit_management_progress(
@@ -1353,43 +1386,15 @@ def execute_group_cancellation(
         except ValueError as exc:
             return f"⚠️ {exc}"
 
-        _emit_management_progress(
-            progress, None, "initial_check"
-        )
+        # Reuse the original confirmed snapshot.
+        # Each account retains its own scope check before writing.
+        if not targets:
+            return "No confirmed accounts."
 
-        fresh = collect_positions_orders(
-            desk, exchange, targets,
-            retry_coverage="orders",
-            **({"progress": progress} if progress is not None else {}),
-        )
+        if cancellation_fingerprint(selected) != confirmation:
+            return "⚠️ Confirmation changed. Refresh and confirm again."
 
-        if fresh.order_failures:
-            names = ", ".join(
-                account_name(a) for a in fresh.order_failures
-            )
-            return (
-                "⚠️ Order coverage incomplete: " + names
-                + ". No cancellation submitted."
-            )
-
-        matches = [
-            group for group in fresh.orders
-            if group_identity(group) == group_identity(selected)
-        ]
-
-        if len(matches) != 1:
-            return "⚠️ Order group changed. Refresh and confirm again."
-
-        current = matches[0]
-
-        if cancellation_fingerprint(current) != confirmation:
-            return "⚠️ Orders changed. Refresh and confirm again."
-
-        if not cancellation_scope_safe(fresh, current):
-            return (
-                "⚠️ Cancellation scope is incomplete or ambiguous. "
-                "No cancellation submitted."
-            )
+        current = selected
 
         if exchange.lower() in EXPLICIT_ID_CANCEL_EXCHANGES:
             return execute_hyperliquid_cancellation(
@@ -1417,10 +1422,20 @@ def execute_group_cancellation(
             )
 
             # Recheck each account immediately before its write.
-            latest = collect_positions_orders(
-                desk, exchange, [account],
-                retry_coverage="orders",
-            )
+            try:
+                latest = collect_positions_orders(
+                    desk, exchange, [account],
+                    retry_coverage="orders",
+                )
+            except Exception as exc:
+                lines.append(
+                    f"⚠️ {account_name(account)}: "
+                    f"account read failed ({type(exc).__name__}); skipped."
+                )
+                _emit_management_progress(
+                    progress, account, "skipped"
+                )
+                continue
 
             candidates = [
                 group for group in latest.orders
@@ -1446,13 +1461,12 @@ def execute_group_cancellation(
             ):
                 lines.append(
                     f"⚠️ {account_name(account)}: "
-                    "orders changed or unavailable; stopped."
+                    "Orders changed or unavailable; skipped."
                 )
                 _emit_management_progress(
                     progress, account, "skipped"
                 )
-                stopped = True
-                break
+                continue
 
             request = account.request(
                 exchange, "cancel_order_group"
@@ -1499,13 +1513,12 @@ def execute_group_cancellation(
                 if not valid:
                     lines.append(
                         f"⚠️ {account_name(account)}: "
-                        "Incomplete confirmed order identities; stopped."
+                        "Incomplete confirmed order identities; skipped."
                     )
                     _emit_management_progress(
                         progress, account, "skipped"
                     )
-                    stopped = True
-                    break
+                    continue
 
                 request["order_ids"] = list(ids)
                 request["symbol"] = instrument
@@ -1519,19 +1532,29 @@ def execute_group_cancellation(
             try:
                 response = desk.execute(request)
                 result = response.cancel_group
-            except Exception:
+            except Exception as exc:
                 lines.append(
                     f"⚠️ {account_name(account)}: "
-                    "execution outcome unknown; stopped."
+                    f"execution outcome unknown ({type(exc).__name__})."
                 )
+                lines.append("No automatic cancellation retry.")
                 _emit_management_progress(
                     progress, account, "unverified"
                 )
-                stopped = True
-                break
+                continue
 
             _emit_management_progress(
                 progress, account, "verifying"
+            )
+
+            error = getattr(response, "error", None)
+            code = str(field_value(error, "code") or "")
+            upper_code = code.upper()
+
+            rate_limited = (
+                "RATE_LIMIT" in upper_code
+                or "TOO_MANY_REQUESTS" in upper_code
+                or upper_code in {"429", "HTTP_429"}
             )
 
             if result is None:
@@ -1540,10 +1563,19 @@ def execute_group_cancellation(
                 )
                 lines.append(
                     f"⚠️ {account_name(account)}: "
-                    "no cancellation result; stopped."
+                    "no cancellation result."
                 )
-                stopped = True
-                break
+
+                if code:
+                    lines.append(f"Exchange result: {code}")
+
+                lines.append("No automatic cancellation retry.")
+
+                if rate_limited:
+                    stopped = True
+                    break
+
+                continue
 
             targeted = int(
                 result.requested_cancel_count
@@ -1589,9 +1621,14 @@ def execute_group_cancellation(
                 + ("Passed" if verified else "Not confirmed")
             )
 
+            if not verified and code:
+                lines.append(f"Exchange result: {code}")
+
             lines.append("")
 
-            if not verified:
+            # An isolated unverified result does not invalidate
+            # independent confirmed accounts.
+            if not verified and rate_limited:
                 stopped = True
                 break
 
@@ -1614,6 +1651,13 @@ def execute_group_cancellation(
             lines.extend([
                 "",
                 "⚠️ Execution stopped. Refresh before retrying.",
+            ])
+
+        elif verified_accounts != len(current.accounts):
+            lines.extend([
+                "",
+                "⚠️ Some accounts remain unverified or skipped.",
+                "Refresh before retrying.",
             ])
 
         return "\n".join(lines)
@@ -1778,13 +1822,26 @@ def validate_group(snapshot, group):
             "Failed accounts: " + names
         )
 
+    _validate_confirmed_position_group(
+        snapshot.accounts, group
+    )
+
+
+def _validate_confirmed_position_group(accounts, group):
+    """Validate confirmed data without requesting live positions."""
+
+    if group is None or not group.members:
+        raise ValueError("Position group no longer exists.")
+
+    confirmed_accounts(accounts, group)
+
     if group.side not in {"buy", "sell"}:
         raise ValueError("Unknown position direction.")
 
     seen = set()
 
     for account, row in group.members:
-        aliases = [a for a in snapshot.accounts if a.alias.casefold() == account.alias.casefold()]
+        aliases = [a for a in accounts if a.alias.casefold() == account.alias.casefold()]
         if len(aliases) != 1 or aliases[0] != account:
             raise ValueError("Ambiguous account identity.")
 
@@ -2118,10 +2175,20 @@ def execute_protection(
 
 
 def close_read_retry(
-    desk, exchange, account, predicate
+    desk, exchange, account, predicate,
+    *, retry_on_mismatch=True
 ):
     """Retry reads only. Never replay a close submission."""
     import time
+
+    if not retry_on_mismatch:
+        try:
+            return collect_positions_orders(
+                desk, exchange, [account],
+                retry_coverage="positions",
+            )
+        except Exception:
+            return None
 
     latest = None
 
@@ -2136,6 +2203,7 @@ def close_read_retry(
 
             if predicate(latest):
                 return latest
+
         except Exception:
             latest = None
 
@@ -2152,6 +2220,39 @@ def close_instrument_groups(snapshot, selected):
             or candidate.symbol == selected.symbol
         )
     ]
+
+
+def _agent_verified_full_close(
+    response, exchange, account, expected
+):
+    """Accept an audited agent's authoritative close verification."""
+
+    # Do not assume every agent uses identical verification semantics.
+    if exchange.lower() != "hyperliquid":
+        return False
+
+    if not getattr(response, "success", False):
+        return False
+
+    action = getattr(response, "position_action", None)
+
+    if action is None:
+        return False
+
+    return (
+        str(field_value(response, "exchange") or "").casefold()
+        == exchange.casefold()
+        and str(field_value(response, "account") or "").casefold()
+        == account.alias.casefold()
+        and field_value(response, "operation") == "close_position"
+        and field_value(action, "operation") == "close_position"
+        and field_value(action, "verified") is True
+        and field_value(action, "status") == "success"
+        and normalized_symbol(field_value(action, "symbol"))
+        == normalized_symbol(expected.symbol)
+        and normalized_side(field_value(action, "current_side"))
+        == expected.side
+    )
 
 
 def execute_full_close(desk, exchange, group, *, progress=None):
@@ -2207,7 +2308,8 @@ def execute_full_close(desk, exchange, group, *, progress=None):
             )
 
         fresh = close_read_retry(
-            desk, exchange, account, valid_preflight
+            desk, exchange, account, valid_preflight,
+            retry_on_mismatch=False,
         )
 
         if fresh is None or not valid_preflight(fresh):
@@ -2220,6 +2322,12 @@ def execute_full_close(desk, exchange, group, *, progress=None):
                 f"⚠️ {account_name(account)}: "
                 "position changed or unavailable; skipped."
             )
+
+            if fresh is None or fresh.position_failures:
+                lines.append(
+                    "Position coverage is incomplete."
+                )
+
             continue
 
         request = account.request(
@@ -2285,6 +2393,23 @@ def execute_full_close(desk, exchange, group, *, progress=None):
             progress, account, "verifying"
         )
 
+        if _agent_verified_full_close(
+            response, exchange, account, expected
+        ):
+            verified += 1
+
+            _emit_management_progress(
+                progress, account, "done"
+            )
+
+            lines.append(
+                f"✅ {account_name(account)}: "
+                "position closed and verified."
+            )
+            continue
+
+        # Only reconcile when authoritative agent verification
+        # is unavailable or the exchange is not yet qualified.
         after = close_read_retry(
             desk, exchange, account, flat_snapshot
         )
@@ -2433,34 +2558,18 @@ def execute_position_operation(
                 if len(aliases) != 1 or aliases[0] != target:
                     raise ValueError("Ambiguous account identity.")
 
-            _emit_management_progress(
-                progress, None, "initial_check"
+            # Reuse the confirmed aggregate.
+            # The close/protection engine performs its own
+            # targeted execution-time safety checks.
+            current = selected
+
+            _validate_confirmed_position_group(
+                accounts, current
             )
-
-            snapshot = collect_positions_orders(
-                desk, exchange, targets,
-                retry_coverage="positions",
-                **({"progress": progress} if progress is not None else {}),
-            )
-
-            if snapshot.position_failures:
-                names = ", ".join(
-                    account_name(a)
-                    for a in snapshot.position_failures
-                )
-
-                raise ValueError(
-                    "Position coverage is incomplete. "
-                    "Failed accounts: " + names
-                )
-
-            current = matching_group(snapshot, selected)
-
-            validate_group(snapshot, current)
 
             if position_fingerprint(current) != confirmation:
                 raise ValueError(
-                    "Positions changed. Refresh and confirm again."
+                    "Confirmation changed. Refresh and confirm again."
                 )
 
             if operation == "close_position":

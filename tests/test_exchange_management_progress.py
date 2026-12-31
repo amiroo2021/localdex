@@ -420,10 +420,12 @@ def test_generic_cancellation_progress():
     )
 
     writes = []
+    reads = []
     events = []
 
     def execute(request):
         if request["operation"] == "positions_orders":
+            reads.append(request)
             return SimpleNamespace(
                 success=True,
                 positions=[],
@@ -471,6 +473,7 @@ def test_generic_cancellation_progress():
         )
 
     assert len(writes) == 1
+    assert len(reads) == 1
 
     stages = [
         phase for account, phase in events
@@ -478,8 +481,6 @@ def test_generic_cancellation_progress():
     ]
 
     assert stages == [
-        "checking",
-        "ready",
         "revalidating",
         "cancelling",
         "verifying",
