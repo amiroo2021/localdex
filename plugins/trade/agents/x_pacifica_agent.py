@@ -1056,20 +1056,7 @@ def _get_positions(address: str) -> List[Dict[str, Any]]:
     return data
 
 
-def _get_mark_prices() -> Dict[str, Decimal]:
-    """Fetch ``GET /api/v1/info/prices`` and return ``{symbol: mark}``.
-
-    Pacifica's ``/positions`` endpoint deliberately omits the current mark
-    price — the UI has to call ``/info/prices`` separately to render
-    uPnL. We do the same here: the mark price is the *only* thing we
-    need from that endpoint.
-
-    The response is a flat list; we index it into a dict for O(1)
-    per-position lookups. Symbols that fail to parse as Decimal are
-    silently skipped — they would only matter if a position was opened
-    in a symbol Pacifica hadn't published a mark for, which never
-    happens on a live exchange.
-    """
+def _pacifica_price_snapshot():
     payload = _http_get_json(f"{_api_base()}/info/prices")
     if not isinstance(payload, dict):
         raise RuntimeError("Pacifica /info/prices returned a non-object payload")
@@ -1080,6 +1067,10 @@ def _get_mark_prices() -> Dict[str, Decimal]:
     rows = payload.get("data")
     if not isinstance(rows, list):
         raise RuntimeError("Pacifica /info/prices response missing data list")
+    return rows
+
+
+def _pacifica_marks_from_snapshot(rows):
     out: Dict[str, Decimal] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -1095,6 +1086,10 @@ def _get_mark_prices() -> Dict[str, Decimal]:
         except Exception:  # noqa: BLE001
             continue
     return out
+
+
+def _get_mark_prices() -> Dict[str, Decimal]:
+    return _pacifica_marks_from_snapshot(_pacifica_price_snapshot())
 
 
 # ---------------------------------------------------------------------------
@@ -4967,8 +4962,20 @@ def _execute_list_instruments(account: str, request: Dict[str, Any]) -> Canonica
     try:
         rows = _pacifica_all_market_rows()
         marks = {}
+        metrics = {}
+
         try:
-            marks = _get_mark_prices()
+            if request.get("include_liquidity"):
+                price_rows = _pacifica_price_snapshot()
+                marks = _pacifica_marks_from_snapshot(price_rows)
+
+                metrics = {
+                    str(r.get("symbol") or "").upper(): r
+                    for r in price_rows
+                    if isinstance(r, dict) and r.get("symbol")
+                }
+            else:
+                marks = _get_mark_prices()
         except Exception:  # noqa: BLE001
             marks = {}
     except Exception as exc:  # noqa: BLE001
@@ -5002,6 +5009,16 @@ def _execute_list_instruments(account: str, request: Dict[str, Any]) -> Canonica
                 entry["price"] = format(Decimal(str(mark)).normalize(), "f")
             except Exception:  # noqa: BLE001
                 pass
+        from plugins.trade.canonical import market_liquidity_metadata
+
+        raw = metrics.get(sym, {})
+
+        entry.update(market_liquidity_metadata(
+            open_interest=raw.get("open_interest"),
+            volume_24h_usd=raw.get("volume_24h"),
+            mark_price=raw.get("mark"),
+        ))
+
         instruments.append(entry)
     return make_success(
         operation="list_instruments",

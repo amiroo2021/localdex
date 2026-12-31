@@ -957,3 +957,85 @@ def native_funding_text(value, convert=None):
     except Exception:
         # Optional funding data must never break position reporting.
         return None
+
+
+def market_liquidity_metadata(
+    *,
+    open_interest=None,
+    open_interest_usd=None,
+    volume_24h_usd=None,
+    mark_price=None,
+    oi_is_base=False,
+):
+    """Normalize verified venue liquidity fields without guessing units."""
+    from decimal import Decimal
+
+    def metric(value):
+        try:
+            number = Decimal(str(value))
+            if number.is_finite() and number >= 0:
+                return number
+        except Exception:
+            pass
+        return None
+
+    oi = metric(open_interest)
+    usd_oi = metric(open_interest_usd)
+    volume = metric(volume_24h_usd)
+    mark = metric(mark_price)
+
+    if (
+        usd_oi is None
+        and oi_is_base
+        and oi is not None
+        and mark is not None
+        and mark > 0
+    ):
+        usd_oi = oi * mark
+
+    result = {}
+
+    if oi is not None:
+        result["open_interest"] = str(oi)
+
+    if usd_oi is not None:
+        result["open_interest_usd"] = str(usd_oi)
+
+    if volume is not None:
+        result["volume_24h_usd"] = str(volume)
+
+    if mark is not None and mark > 0:
+        result["price"] = str(mark)
+
+    return result
+
+
+def verified_quote_turnover(base_volume, quote_volume, low, high):
+    """Check compact ticker turnover against its trading-price range."""
+    from decimal import Decimal
+
+    try:
+        base, quote, lo, hi = (
+            Decimal(str(value))
+            for value in (base_volume, quote_volume, low, high)
+        )
+
+        if not all(
+            n.is_finite() and n >= 0
+            for n in (base, quote, lo, hi)
+        ):
+            return None
+
+        if base == 0 and quote == 0:
+            return "0"
+
+        if base <= 0 or lo <= 0 or hi < lo:
+            return None
+
+        if lo <= quote / base <= hi:
+            return str(quote)
+
+    except Exception:
+        pass
+
+    return None

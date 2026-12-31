@@ -1833,6 +1833,52 @@ def _handle_instruments(account, request, operation):
                 )
             ]
 
+            if request.get("include_liquidity") and instruments:
+                from plugins.trade.canonical import market_liquidity_metadata
+
+                def snapshot(endpoint):
+                    try:
+                        data = _get_json(session, endpoint)
+
+                        if isinstance(data, dict):
+                            data = [data]
+
+                        if isinstance(data, list):
+                            return {
+                                str(row.get("symbol") or "").upper(): row
+                                for row in data
+                                if isinstance(row, dict)
+                                and row.get("symbol")
+                            }
+
+                    except Exception:
+                        pass
+
+                    return {}
+
+                tickers = snapshot("/fapi/v1/ticker/24hr")
+                oi_rows = snapshot("/fapi/v1/openInterest")
+
+                for instrument in instruments:
+                    native = str(
+                        instrument.get("native_symbol")
+                        or instrument.get("symbol")
+                        or ""
+                    ).upper()
+
+                    ticker = tickers.get(native, {})
+                    oi = oi_rows.get(native, {})
+                    quote = str(instrument.get("quote") or "").upper()
+
+                    instrument.update(market_liquidity_metadata(
+                        open_interest=oi.get("openInterest"),
+                        volume_24h_usd=(
+                            ticker.get("quoteVolume")
+                            if quote in {"USD", "USDC", "USDT"}
+                            else None
+                        ),
+                    ))
+
             return make_success(
                 operation, name, account,
                 data={"instruments": instruments},

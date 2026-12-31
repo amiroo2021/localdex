@@ -161,7 +161,7 @@ def list_accounts() -> list[str]:
 
 
 def capabilities() -> list[str]:
-    return ["balance", "positions_orders", "positions_management", "new_order", "cancel_order_group", "resolve_instrument", "market_price", "candles", "ladder", "close_position", "set_tp", "set_sl"]
+    return ["balance", "positions_orders", "positions_management", "new_order", "cancel_order_group", "resolve_instrument", "list_instruments", "market_price", "candles", "ladder", "close_position", "set_tp", "set_sl"]
 
 
 def _lookup_credentials(account: str) -> Optional[Dict[str, str]]:
@@ -704,6 +704,99 @@ def _find_refdata_symbol(requested_symbol: str) -> Optional[dict[str, Any]]:
                 "min_quantity": row.get("min_quantity") or "",
             }
     return None
+
+
+
+def _list_instruments(account, request):
+    from plugins.trade.canonical import market_liquidity_metadata
+
+    try:
+        reference = _data_rows(
+            _public_request("/refdata")
+        )
+
+        metrics = {}
+
+        if request.get("include_liquidity"):
+            try:
+                contracts = _data_rows(
+                    _public_request("/md/contracts")
+                )
+
+                metrics = {
+                    str(r.get("ticker_id") or "").upper(): r
+                    for r in contracts
+                    if isinstance(r, dict) and r.get("ticker_id")
+                }
+
+            except Exception:
+                metrics = {}
+
+        instruments = []
+
+        for item in reference:
+            native = str(item.get("symbol") or "").upper()
+
+            if not native:
+                continue
+
+            raw = metrics.get(native, {})
+            quote = str(
+                raw.get("target_currency") or ""
+            ).upper()
+
+            row = {
+                "symbol": native,
+                "native_symbol": native,
+                "display_name": native,
+                "base": raw.get("base_currency") or _display_symbol(native),
+                "quote": quote,
+                "market_type": "perp",
+                "price_increment": item.get("tick_size"),
+                "size_increment": item.get("lot_size"),
+                "minimum_size": item.get("min_quantity"),
+            }
+
+            oi = raw.get("long_open_interest")
+            oi_usd = raw.get("long_open_interest_usd")
+
+            if oi is None:
+                oi = raw.get("open_interest")
+
+            if oi_usd is None:
+                oi_usd = raw.get("open_interest_usd")
+
+            row.update(market_liquidity_metadata(
+                open_interest=oi,
+                open_interest_usd=oi_usd,
+                volume_24h_usd=(
+                    raw.get("target_volume")
+                    if quote in {"USD", "USDC", "USDT"}
+                    else None
+                ),
+                mark_price=(
+                    raw.get("index_price")
+                    or raw.get("last_price")
+                ),
+            ))
+
+            instruments.append(row)
+
+        return make_success(
+            operation="list_instruments",
+            exchange=name,
+            account=account,
+            data={"instruments": instruments},
+        )
+
+    except Exception as exc:
+        return make_failure(
+            operation="list_instruments",
+            exchange=name,
+            account=account,
+            code="CATALOG_UNAVAILABLE",
+            message=sanitize_error_message(str(exc)),
+        )
 
 
 def _resolve_instrument(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
@@ -1934,6 +2027,8 @@ def _cancel_order_group(account: str, request: Mapping[str, Any]) -> CanonicalRe
 def execute(request: Mapping[str, Any]) -> CanonicalResponse:
     operation = str(request.get("operation") or "").strip().lower()
     account = str(request.get("account") or "").strip()
+    if operation == "list_instruments":
+        return _list_instruments(account, request)
     if operation == "resolve_instrument":
         return _resolve_instrument(account, request)
     if operation == "market_price":

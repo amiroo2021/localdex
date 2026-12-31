@@ -1460,6 +1460,37 @@ def _market_price(credentials: Mapping[str, str], account: str, request: Mapping
     price = _price_from_ticker(tick)
     if not price:
         return make_failure("market_price", name, account, "PRICE_UNAVAILABLE", f"Bulk price unavailable for {sym}")
+    from decimal import Decimal
+
+    liquidity = {}
+
+    def valid_metric(value):
+        try:
+            number = Decimal(str(value))
+            if number.is_finite() and number >= 0:
+                return number
+        except Exception:
+            pass
+        return None
+
+    if str(tick.get("symbol") or "").upper() == sym.upper():
+        oi = valid_metric(tick.get("openInterest"))
+        mark = valid_metric(tick.get("markPrice"))
+        volume = valid_metric(tick.get("quoteVolume"))
+
+        if oi is not None:
+            liquidity["open_interest"] = str(oi)
+
+        if volume is not None:
+            liquidity["volume_24h_quote"] = str(volume)
+
+        if sym.upper().endswith("-USD"):
+            if volume is not None:
+                liquidity["volume_24h_usd"] = str(volume)
+
+            if oi is not None and mark is not None and mark > 0:
+                liquidity["open_interest_usd"] = str(oi * mark)
+
     mp = CanonicalMarketPrice(
         requested_symbol=requested,
         market=sym,
@@ -1467,6 +1498,7 @@ def _market_price(credentials: Mapping[str, str], account: str, request: Mapping
         oracle_price=_plain_decimal(tick.get("oraclePrice")) if tick.get("oraclePrice") is not None else None,
         last_external_price=_plain_decimal(tick.get("lastPrice")) if tick.get("lastPrice") is not None else price,
         price=price,
+        **liquidity,
     )
     return make_success("market_price", name, account, market_price=mp, data={"symbol": sym, "price": price, "mark_price": price})
 

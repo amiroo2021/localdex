@@ -1079,10 +1079,30 @@ def _list_instruments(account: str) -> CanonicalResponse:
     assert creds is not None
     try:
         markets = _markets(force=True)
-        instruments = [_instrument_from_market(sym, m) for sym, m in sorted(markets.items())]
+        from plugins.trade.canonical import market_liquidity_metadata
+
+        instruments = []
+
+        for sym, market in sorted(markets.items()):
+            row = _instrument_from_market(sym, market).to_dict()
+
+            if str(market.get("symbol") or "") == sym:
+                quote = str(row.get("quote") or "").upper()
+
+                row.update(market_liquidity_metadata(
+                    open_interest=market.get("oiQty"),
+                    volume_24h_usd=(
+                        market.get("volume24h")
+                        if quote in {"RUSD", "USD", "USDC", "USDT"}
+                        else None
+                    ),
+                    mark_price=market.get("markPrice"),
+                ))
+
+            instruments.append(row)
         return make_success(
             operation="list_instruments", exchange=name, account=creds["account"],
-            data={"instruments": [i.to_dict() for i in instruments], "count": len(instruments)},
+            data={"instruments": instruments, "count": len(instruments)},
         )
     except Exception as exc:  # noqa: BLE001
         return make_failure(

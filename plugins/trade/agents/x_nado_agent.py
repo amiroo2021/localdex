@@ -3056,6 +3056,60 @@ def _resolve_instrument(account: str, request: Mapping[str, Any]) -> CanonicalRe
         )
 
 
+
+def _nado_picker_archive_liquidity(credentials):
+    from urllib.parse import urlsplit
+    import requests
+
+    gateway = str(
+        credentials.get("gateway_url")
+        or DEFAULT_GATEWAY_REST
+    )
+
+    # Never attach mainnet statistics to a custom or testnet venue.
+    if urlsplit(gateway).hostname not in {
+        "gateway.prod.nado.xyz",
+        "api.prod.nado.xyz",
+    }:
+        return {}
+
+    try:
+        response = requests.get(
+            "https://api.prod.nado.xyz/archive/v2/contracts",
+            params={"edge": "false"},
+            timeout=8,
+        )
+
+        response.raise_for_status()
+        payload = response.json()
+
+        if isinstance(payload, dict):
+            payload = (
+                payload.get("data")
+                or payload.get("result")
+                or payload.get("contracts")
+                or list(payload.values())
+            )
+
+        if isinstance(payload, dict):
+            payload = list(payload.values())
+
+        if not isinstance(payload, list):
+            return {}
+
+        return {
+            str(row["product_id"]): row
+            for row in payload
+            if isinstance(row, dict)
+            and row.get("product_id") is not None
+            and str(row.get("product_type") or "").lower()
+                == "perpetual"
+        }
+
+    except Exception:
+        return {}
+
+
 def _list_instruments(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     credentials = _lookup_credentials(account)
     if credentials is None:
@@ -3096,13 +3150,48 @@ def _list_instruments(account: str, request: Mapping[str, Any]) -> CanonicalResp
                     minimum_notional=str(meta["min_notional"]),
                 )
             )
-            if len(out) >= 50:
+            if len(out) >= 50 and not request.get("include_liquidity"):
                 break
+        from plugins.trade.canonical import market_liquidity_metadata
+
+        archive = (
+            _nado_picker_archive_liquidity(credentials)
+            if request.get("include_liquidity")
+            else {}
+        )
+
+        instruments = []
+
+        for instrument in out:
+            row = instrument.to_dict()
+            native = str(row["symbol"]).upper()
+            meta = by_symbol.get(native) or {}
+
+            raw = archive.get(
+                str(meta.get("product_id")), {}
+            )
+
+            if str(raw.get("base_currency") or "").upper() == native:
+                row.update(market_liquidity_metadata(
+                    open_interest=raw.get("long_open_interest"),
+                    open_interest_usd=raw.get("long_open_interest_usd"),
+                    volume_24h_usd=(
+                        raw.get("quote_volume")
+                        if raw.get("quote_currency") in {
+                            "USD", "USDC", "USDT", "USDT0"
+                        }
+                        else None
+                    ),
+                    mark_price=raw.get("mark_price"),
+                ))
+
+            instruments.append(row)
+
         return make_success(
             operation="list_instruments",
             exchange=name,
             account=credentials["account"],
-            data={"instruments": [instrument.to_dict() for instrument in out]},
+            data={"instruments": instruments},
         )
     except Exception as exc:  # noqa: BLE001
         return make_failure(

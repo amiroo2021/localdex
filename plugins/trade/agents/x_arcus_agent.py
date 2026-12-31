@@ -1270,6 +1270,24 @@ def _execute_list_instruments(
     for entry in catalog:
         norm = _normalize_arcus_market(entry)
         if norm.get("instrument"):
+            from plugins.trade.canonical import market_liquidity_metadata
+
+            quote = str(entry.get("quoteAsset") or "").upper()
+            kind = str(entry.get("type") or entry.get("marketType") or "").upper()
+
+            if kind in {"PERP", "PERPETUAL"}:
+                usd_quote = quote in {"USD", "USDC", "USDT"}
+
+                norm.update(market_liquidity_metadata(
+                    open_interest=entry.get("openInterest"),
+                    volume_24h_usd=(
+                        entry.get("volume24hNotional")
+                        if usd_quote else None
+                    ),
+                    mark_price=entry.get("markPrice"),
+                    oi_is_base=usd_quote,
+                ))
+
             instruments.append(norm)
     return make_success(
         operation="list_instruments",

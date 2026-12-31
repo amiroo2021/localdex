@@ -1244,6 +1244,18 @@ def _handle_market_price(account: str, request: Mapping[str, Any]):
             raise ValueError("AZverse mark price is invalid.")
         if last is None and mark is None:
             raise ValueError("AZverse market price omitted last and mark.")
+        from plugins.trade.canonical import verified_quote_turnover
+
+        turnover = None
+
+        if str(ticker.get("s") or "").upper() == native.upper():
+            turnover = verified_quote_turnover(
+                ticker.get("v"),
+                ticker.get("uv"),
+                ticker.get("l"),
+                ticker.get("h"),
+            )
+
         instrument = _canonical_instrument(row, requested)
         return make_success(
             "market_price",
@@ -1263,6 +1275,7 @@ def _handle_market_price(account: str, request: Mapping[str, Any]):
                 size_increment=instrument.size_increment,
                 minimum_size=instrument.minimum_size,
                 minimum_notional=instrument.minimum_notional,
+                volume_24h_quote=turnover,
                 mark_price=_format_decimal(mark) if mark is not None else None,
                 price=_format_decimal(last) if last is not None else (_format_decimal(mark) if mark is not None else None),
             ),

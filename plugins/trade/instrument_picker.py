@@ -137,6 +137,9 @@ def list_instruments(
         "account": account,
         "limit": int(limit) if limit else 500,
     }
+    if str(exchange).lower() in {"pacifica", "ondoperps", "nado", "bullet", "qfex"}:
+        req["include_liquidity"] = True
+
     if chain:
         req["chain"] = chain
 
@@ -724,6 +727,8 @@ def _enrich_bulk_liquidity(
 
 
 _PRICE_LIQUIDITY_EXCHANGES = frozenset({
+    "azverse",
+    "bulk",
     "arch",
     "aster",
     "blinktest",

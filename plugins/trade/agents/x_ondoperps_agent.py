@@ -4885,10 +4885,45 @@ def _execute_list_instruments(
             code="CATALOG_UNAVAILABLE",
             message=_redact(sanitize_error_message(str(exc))),
         )
+    from plugins.trade.canonical import market_liquidity_metadata
+
+    liquidity = {}
+
+    if request.get("include_liquidity") and pairs:
+        try:
+            payload = _signed_get(
+                credentials,
+                "/v1/perps/open_interest",
+            )
+
+            if isinstance(payload, dict):
+                if payload.get("success") is False:
+                    payload = []
+                else:
+                    payload = payload.get("result")
+
+            if isinstance(payload, list):
+                liquidity = {
+                    str(r.get("market") or "").upper(): r
+                    for r in payload
+                    if isinstance(r, dict) and r.get("market")
+                }
+        except Exception:
+            # Optional liquidity must never break instrument discovery.
+            liquidity = {}
+
     instruments: List[Dict[str, Any]] = []
     for entry in pairs:
         norm = _normalize_ondoperps_market(entry)
         if norm.get("instrument"):
+            native = str(norm["instrument"]).upper()
+            raw = liquidity.get(native, {})
+
+            norm.update(market_liquidity_metadata(
+                open_interest=raw.get("openInterest"),
+                open_interest_usd=raw.get("notionalValue"),
+            ))
+
             instruments.append(norm)
     return make_success(
         operation="list_instruments",
