@@ -95,6 +95,8 @@ _ALIAS_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 # ``_build_exchange_client`` so order/close construction stays hermetic and
 # unit tests never require live connectivity.
 _perp_dex_names_cache: Optional[List[str]] = None
+_perp_dex_names_cache_at = 0.0
+_PERP_DEX_NAMES_TTL_SECONDS = 300.0
 _perp_market_candidates_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
 _PERP_MARKET_CANDIDATES_TTL_SECONDS = 60.0
 
@@ -535,14 +537,22 @@ def _resolve_exact_symbol_alias(symbol: str) -> str:
 def _fetch_perp_dex_names() -> List[str]:
     """Return the native dex ("") plus every HIP-3 perp DEX name.
 
-    Memoized because perp DEX membership is static within a process lifetime
+    Cached briefly because HIP-3 DEX membership can change
     and this is called from discovery and from Exchange construction; caching
     avoids repeated network round-trips. The cache is only populated by
     callers that may hit the network (discovery/resolve); ``_build_exchange_client``
     reads it without forcing a network fetch so unit tests stay hermetic.
     """
     global _perp_dex_names_cache
-    if _perp_dex_names_cache is not None:
+    global _perp_dex_names_cache_at
+
+    now = time.time()
+
+    if (
+        _perp_dex_names_cache is not None
+        and now - _perp_dex_names_cache_at
+            < _PERP_DEX_NAMES_TTL_SECONDS
+    ):
         return list(_perp_dex_names_cache)
     raw = _post_info({"type": "perpDexs"})
     names: List[str] = [""]
@@ -554,6 +564,7 @@ def _fetch_perp_dex_names() -> List[str]:
             if dex_name and dex_name not in names:
                 names.append(dex_name)
     _perp_dex_names_cache = names[:]
+    _perp_dex_names_cache_at = now
     return list(_perp_dex_names_cache)
 
 
@@ -605,6 +616,31 @@ def _fetch_perp_market_candidates() -> List[Dict[str, Any]]:
                 mark = _decimal_or_none(ctx.get(key))
                 if mark is not None and mark > 0:
                     break
+            oi = _decimal_or_none(ctx.get("openInterest"))
+            oi_mark = _decimal_or_none(ctx.get("markPx"))
+            volume_usd = _decimal_or_none(ctx.get("dayNtlVlm"))
+
+            if oi is not None and (
+                not oi.is_finite() or oi < 0
+            ):
+                oi = None
+
+            if oi_mark is not None and (
+                not oi_mark.is_finite() or oi_mark <= 0
+            ):
+                oi_mark = None
+
+            if volume_usd is not None and (
+                not volume_usd.is_finite() or volume_usd < 0
+            ):
+                volume_usd = None
+
+            oi_usd = (
+                oi * oi_mark
+                if oi is not None and oi_mark is not None
+                else None
+            )
+
             candidates.append(
                 {
                     "dex": dex,
@@ -625,6 +661,18 @@ def _fetch_perp_market_candidates() -> List[Dict[str, Any]]:
                     "sz_decimals": instrument.get("szDecimals"),
                     "mark_price": _decimal_text(mark) if mark is not None else None,
                     "volume_24h": ctx.get("dayNtlVlm") or ctx.get("volume24h") or ctx.get("volume"),
+                    "open_interest": (
+                        _decimal_text(oi)
+                        if oi is not None else None
+                    ),
+                    "open_interest_usd": (
+                        _decimal_text(oi_usd)
+                        if oi_usd is not None else None
+                    ),
+                    "volume_24h_usd": (
+                        _decimal_text(volume_usd)
+                        if volume_usd is not None else None
+                    ),
                     "change_24h": ctx.get("priceChange24h") or ctx.get("price24hPcnt"),
                     "funding": ctx.get("funding") or ctx.get("fundingRate"),
                 }
@@ -682,6 +730,15 @@ def _normalize_hyperliquid_market(candidate: Dict[str, Any]) -> Dict[str, Any]:
         value = candidate.get(source_key)
         if value is not None and str(value).strip() != "":
             out[out_key] = str(value).strip()
+    for key in (
+        "open_interest",
+        "open_interest_usd",
+        "volume_24h_usd",
+    ):
+        value = candidate.get(key)
+        if value is not None and str(value).strip() != "":
+            out[key] = str(value).strip()
+
     dex = str(candidate.get("dex") or "").strip()
     # All surviving entries are perpetuals.
     out["market_type"] = "perp"
@@ -825,8 +882,8 @@ def _execute_get_tickers(account: str, request: Dict[str, Any]) -> CanonicalResp
           ``failed_symbols`` instead of failing the whole batch.
 
     ``None`` is used for any field the upstream did not report —
-    never fabricated. ``open_interest`` is unavailable on HL today
-    so it is always ``None``.
+    never fabricated. Open interest and USD notional liquidity
+    are extracted from the native asset contexts.
     """
     raw_symbols = request.get("symbols")
     if isinstance(raw_symbols, str):
@@ -892,7 +949,7 @@ def _execute_get_tickers(account: str, request: Dict[str, Any]) -> CanonicalResp
             continue
         mark = _decimal_or_none(cand.get("mark_price"))
         text = _decimal_text(mark) if mark is not None and mark > 0 else None
-        # HL meta does not report oracle_price, open_interest, last_external,
+        # The remaining unsupported fields are left unavailable.
         # last_updated_time, or quote/base split. None is the correct
         # answer here — never fabricate.
         vol = _str_or_none(cand.get("volume_24h"))
@@ -921,7 +978,9 @@ def _execute_get_tickers(account: str, request: Dict[str, Any]) -> CanonicalResp
             change_24h_pct=chg,
             funding_rate=fund,
             oracle_price=None,            # genuinely unavailable in metaAndAssetCtxs
-            open_interest=None,           # genuinely unavailable in metaAndAssetCtxs
+            open_interest=_str_or_none(cand.get("open_interest")),
+            open_interest_usd=_str_or_none(cand.get("open_interest_usd")),
+            volume_24h_usd=_str_or_none(cand.get("volume_24h_usd")),
             last_external_price=None,
             last_updated_time=None,
         )

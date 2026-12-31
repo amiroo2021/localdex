@@ -1542,6 +1542,27 @@ def futures_leverage_result_page(
     )
 
 
+
+def _instrument_picker_label(candidate, native):
+    from plugins.trade.instrument_picker import (
+        candidate_liquidity_label,
+    )
+
+    label = str(native)
+
+    if isinstance(candidate, dict):
+        price = candidate.get("price")
+        if price not in (None, ""):
+            label += " · " + str(price)
+
+        liquidity = candidate_liquidity_label(candidate)
+
+        if liquidity:
+            label += " · " + liquidity
+
+    return label
+
+
 def instrument_resolution_page(
     session, desk, selection, symbol, flow="new_order"
 ):
@@ -1588,6 +1609,63 @@ def instrument_resolution_page(
 
         candidates = info.get("candidates") or []
 
+        if selection["exchange"].lower() != "mt5":
+            from plugins.trade.instrument_picker import (
+                build_priced_candidates,
+                candidate_symbol,
+                is_instrument_lookup_unavailable,
+            )
+
+            caps = list(
+                desk.capabilities(selection["exchange"]) or []
+            )
+
+            error = getattr(response, "error", None)
+
+            if is_instrument_lookup_unavailable(
+                getattr(error, "code", None),
+                getattr(response, "data", None),
+            ):
+                return render(
+                    502,
+                    '<p class="error">'
+                    'Instrument lookup unavailable.</p>'
+                )
+
+            if candidates or "list_instruments" in caps:
+                primary = (
+                    info.get("symbol")
+                    if response.success else None
+                )
+
+                ranked = build_priced_candidates(
+                    desk,
+                    selection["exchange"],
+                    selection["account"],
+                    symbol,
+                    primary_native=primary,
+                    agent_candidates=candidates,
+                    capabilities=caps,
+                    chain=selection.get("chain", ""),
+                    market_type="perp",
+                )
+
+                if not ranked:
+                    return render(
+                        422,
+                        '<p class="error">'
+                        'No eligible instrument found.</p>'
+                    )
+
+                if (
+                    len(ranked) == 1
+                    and primary
+                    and candidate_symbol(ranked[0]) == primary
+                ):
+                    candidates = []
+                else:
+                    candidates = ranked
+
         if candidates:
             content = '<h3>Matching instruments</h3>'
 
@@ -1608,7 +1686,7 @@ def instrument_resolution_page(
                             "symbol": native,
                         })
                         + '<button type="submit">'
-                        + esc(native)
+                        + esc(_instrument_picker_label(candidate, native))
                         + '</button></form>'
                     )
 
@@ -6690,7 +6768,46 @@ def spot_instrument_page(session, desk, selection, symbol, flow="new_order"):
         )
     )
 
-    candidates = info.get("candidates")
+    candidates = info.get("candidates") or []
+
+    from plugins.trade.instrument_picker import (
+        build_priced_candidates,
+        candidate_symbol,
+    )
+
+    caps = list(
+        desk.capabilities(selection["exchange"]) or []
+    )
+
+    if candidates or "list_instruments" in caps:
+        primary = (
+            info.get("symbol") if not candidates else None
+        )
+
+        ranked = build_priced_candidates(
+            desk,
+            selection["exchange"],
+            selection["account"],
+            symbol,
+            primary_native=primary,
+            agent_candidates=candidates,
+            capabilities=caps,
+            chain=selection.get("chain", ""),
+            market_type="spot",
+            fetch_missing_prices=False,
+        )
+
+        if not ranked:
+            raise ValueError("No eligible spot instrument found")
+
+        if (
+            len(ranked) == 1
+            and primary
+            and candidate_symbol(ranked[0]) == primary
+        ):
+            candidates = []
+        else:
+            candidates = ranked
 
     if candidates:
         content += '<h3>Select exact trading pair</h3>'
@@ -6722,7 +6839,7 @@ def spot_instrument_page(session, desk, selection, symbol, flow="new_order"):
                     "symbol": pair,
                 })
                 + '<button type="submit">'
-                + esc(pair)
+                + esc(_instrument_picker_label(candidate, pair))
                 + '</button></form>'
             )
 

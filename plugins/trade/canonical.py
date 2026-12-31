@@ -291,6 +291,8 @@ class CanonicalMarketPrice:
     change_24h_pct: Optional[str] = None
     funding_rate: Optional[str] = None
     open_interest: Optional[str] = None
+    open_interest_usd: Optional[str] = None
+    volume_24h_usd: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -318,6 +320,8 @@ class CanonicalMarketPrice:
             "change_24h_pct": self.change_24h_pct,
             "funding_rate": self.funding_rate,
             "open_interest": self.open_interest,
+            "open_interest_usd": self.open_interest_usd,
+            "volume_24h_usd": self.volume_24h_usd,
         }
 
 

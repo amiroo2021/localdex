@@ -20,6 +20,8 @@ INSTRUMENT_LOOKUP_INFRASTRUCTURE_ERRORS = frozenset(
         "AGENT_EXCEPTION",
         "ACCOUNT_MISMATCH",
         "INVALID_AGENT_RESPONSE",
+        "INSTRUMENT_RESOLUTION_UNAVAILABLE",
+        "MARKET_CATALOG_UNAVAILABLE",
         "UNKNOWN_EXCHANGE",
         "ACCOUNT_NOT_CONFIGURED",
     }
@@ -120,6 +122,7 @@ def list_instruments(
     account: str,
     *,
     query: Optional[str] = None,
+    chain: str = "",
     limit: int = 500,
 ) -> List[Dict[str, Any]]:
     """Fetch venue instruments for ``account`` (never cross-account).
@@ -134,6 +137,9 @@ def list_instruments(
         "account": account,
         "limit": int(limit) if limit else 500,
     }
+    if chain:
+        req["chain"] = chain
+
     q = str(query or "").strip()
     if q:
         req["query"] = q
@@ -176,7 +182,7 @@ def list_instruments(
     return out
 
 
-def market_price_text(desk: Any, exchange: str, account: str, symbol: str) -> Optional[str]:
+def market_price_text(desk: Any, exchange: str, account: str, symbol: str, *, chain: str = "") -> Optional[str]:
     try:
         response = desk.execute(
             {
@@ -184,6 +190,7 @@ def market_price_text(desk: Any, exchange: str, account: str, symbol: str) -> Op
                 "exchange": exchange,
                 "account": account,
                 "symbol": symbol,
+                **({"chain": chain} if chain else {}),
             }
         )
     except Exception as exc:  # noqa: BLE001
@@ -226,7 +233,117 @@ def market_price_text(desk: Any, exchange: str, account: str, symbol: str) -> Op
     return None
 
 
-def rank_catalog_candidates(catalog: List[Dict[str, Any]], requested: str) -> List[Dict[str, Any]]:
+
+_PERP_TYPES = {"perp", "perpetual", "futures", "future", "swap"}
+_SPOT_TYPES = {"spot", "cash"}
+
+
+def _liquidity_decimal(value):
+    if value is None or isinstance(value, bool):
+        return None
+
+    try:
+        number = Decimal(str(value).strip())
+    except Exception:
+        return None
+
+    if not number.is_finite() or number < 0:
+        return None
+
+    return number
+
+
+def _picker_eligible(row, exchange, market_type):
+    kind = str(row.get("market_type") or "").lower()
+
+    if market_type == "spot" and kind in _PERP_TYPES:
+        return False
+
+    if market_type == "perp" and kind in _SPOT_TYPES:
+        return False
+
+    if market_type == "spot" or kind in _SPOT_TYPES:
+        return True
+
+    oi = _liquidity_decimal(row.get("open_interest_usd"))
+    native_oi = _liquidity_decimal(row.get("open_interest"))
+
+    if oi == 0 or native_oi == 0:
+        return False
+
+    if str(exchange).lower() == "hyperliquid":
+        return oi is not None and oi > 0
+
+    return True
+
+
+def _liquidity_rank(row, market_type):
+    oi = _liquidity_decimal(row.get("open_interest_usd"))
+    volume = _liquidity_decimal(row.get("volume_24h_usd"))
+    missing = Decimal("-1")
+
+    if market_type != "spot" and oi is not None and oi > 0:
+        return (
+            2,
+            oi,
+            volume if volume is not None else missing,
+        )
+
+    if volume is not None:
+        return (1, Decimal(0), volume)
+
+    return (0, Decimal(0), missing)
+
+
+def _strong_instrument_match(row, requested):
+    hints = set(symbol_search_hints(requested))
+
+    symbol = candidate_symbol(row).split(":")[-1]
+    tokens = set(_tokenize_instrument(symbol))
+
+    for key in ("display_name", "display_symbol", "base"):
+        tokens.update(
+            _tokenize_instrument(str(row.get(key) or ""))
+        )
+
+    return bool(hints & tokens)
+
+
+def _compact_usd(number):
+    for scale, suffix in (
+        (Decimal("1000000000"), "B"),
+        (Decimal("1000000"), "M"),
+        (Decimal("1000"), "K"),
+    ):
+        if number >= scale:
+            return f"${number / scale:,.2f}{suffix}"
+
+    return f"${number:,.2f}"
+
+
+def candidate_liquidity_label(row):
+    if not isinstance(row, dict):
+        return ""
+
+    oi = _liquidity_decimal(row.get("open_interest_usd"))
+    volume = _liquidity_decimal(row.get("volume_24h_usd"))
+    kind = str(row.get("market_type") or "").lower()
+
+    if kind not in _SPOT_TYPES and oi is not None:
+        return "OI " + _compact_usd(oi)
+
+    if volume is not None:
+        return "24h Vol " + _compact_usd(volume)
+
+    return ""
+
+
+def rank_catalog_candidates(
+    catalog: List[Dict[str, Any]],
+    requested: str,
+    *,
+    liquidity_aware: bool = False,
+) -> List[Dict[str, Any]]:
     if not catalog:
         return []
     req = str(requested or "").strip().upper()
@@ -321,6 +438,7 @@ def rank_catalog_candidates(catalog: List[Dict[str, Any]], requested: str) -> Li
             if score <= 0:
                 continue
             entry = {
+                **raw,
                 "symbol": sym,
                 "display_name": str(raw.get("display_name") or raw.get("displayName") or "").strip(),
                 "score": score,
@@ -333,6 +451,14 @@ def rank_catalog_candidates(catalog: List[Dict[str, Any]], requested: str) -> Li
         scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
         if not scored:
             return []
+        if liquidity_aware:
+            strong = [
+                t for t in scored
+                if _strong_instrument_match(t[3], requested)
+            ]
+            if strong:
+                return [t[3] for t in strong]
+
         best = scored[0][0]
         # Keep strong matches; always retain exact/prefix tier if present.
         floor = max(80, int(best * 0.5)) if best >= 100 else (40 if best >= 40 else max(15, int(best * 0.5)))
@@ -361,9 +487,13 @@ def enrich_candidate_prices(
     *,
     limit: int = INSTRUMENT_PICK_MAX_TELEGRAM,
     capabilities: Optional[Sequence[str]] = None,
+    chain: str = "",
+    fetch_missing_prices: bool = True,
 ) -> List[Dict[str, Any]]:
     caps = set(capabilities or [])
-    supports_price = (not caps) or ("market_price" in caps)
+    supports_price = fetch_missing_prices and (
+        (not caps) or ("market_price" in caps)
+    )
     out: List[Dict[str, Any]] = []
     seen: set[str] = set()
     for item in candidates:
@@ -381,7 +511,7 @@ def enrich_candidate_prices(
         if entry.get("display_name") in (None, ""):
             entry["display_name"] = sym
         if not entry.get("price") and supports_price:
-            price = market_price_text(desk, exchange, account, sym)
+            price = market_price_text(desk, exchange, account, sym, chain=chain)
             if price:
                 entry["price"] = price
                 entry["last_price"] = price
@@ -391,6 +521,7 @@ def enrich_candidate_prices(
         if len(out) >= limit:
             break
     return out
+
 
 
 def build_priced_candidates(
@@ -403,61 +534,150 @@ def build_priced_candidates(
     agent_candidates: Optional[List[Any]] = None,
     limit: int = INSTRUMENT_PICK_MAX_TELEGRAM,
     capabilities: Optional[Sequence[str]] = None,
+    chain: str = "",
+    market_type: str = "perp",
+    fetch_missing_prices: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Same merge order as TradeWizard._build_priced_candidates."""
+
+    if limit <= 0:
+        return []
+
     caps = set(capabilities or [])
+
     if not caps:
         try:
             caps = set(desk.capabilities(exchange) or [])
-        except Exception:  # noqa: BLE001
+        except Exception:
             caps = set()
 
-    merged: List[Dict[str, Any]] = []
-    seen: set[str] = set()
+    merged = {}
+    requested_key = str(requested or "").strip().upper()
 
-    def _push(sym: str, **extra: Any) -> None:
-        key = sym.upper()
-        if not sym or key in seen:
+    def push(item, score=0, authoritative=False, primary=False):
+        sym = candidate_symbol(item)
+
+        if not sym:
             return
-        seen.add(key)
-        row = {"symbol": sym, "native_symbol": sym}
-        row.update({k: v for k, v in extra.items() if v is not None and v != ""})
-        merged.append(row)
+
+        key = sym.upper()
+
+        if key not in merged:
+            merged[key] = {
+                "symbol": sym,
+                "native_symbol": sym,
+                "score": score,
+            }
+
+        row = merged[key]
+
+        if primary:
+            row["primary"] = True
+
+        if isinstance(item, dict):
+            for field, value in item.items():
+                if field in (
+                    "symbol", "native_symbol", "score", "primary"
+                ):
+                    continue
+
+                if value is None or value == "":
+                    continue
+
+                if authoritative or row.get(field) in (None, ""):
+                    row[field] = value
 
     if primary_native:
-        _push(str(primary_native).strip(), score=1000, primary=True)
+        push(primary_native, score=1000, primary=True)
 
     for item in agent_candidates or []:
-        sym = candidate_symbol(item)
-        if not sym:
-            continue
-        extra: Dict[str, Any] = {}
-        if isinstance(item, dict):
-            if item.get("price") is not None:
-                extra["price"] = item.get("price")
-            if item.get("display_name"):
-                extra["display_name"] = item.get("display_name")
-            if item.get("price_increment") is not None:
-                extra["price_increment"] = item.get("price_increment")
-            if item.get("size_increment") is not None:
-                extra["size_increment"] = item.get("size_increment")
-        _push(sym, score=900, **extra)
+        push(item, score=900)
+
+    catalog = []
 
     if "list_instruments" in caps:
-        catalog = list_instruments(desk, exchange, account, query=requested)
-        for ranked in rank_catalog_candidates(catalog, requested):
-            _push(
-                str(ranked.get("symbol") or "").strip(),
-                score=ranked.get("score"),
-                display_name=ranked.get("display_name"),
-                price=ranked.get("price"),
-            )
+        catalog = list_instruments(
+            desk, exchange, account,
+            query=requested,
+            chain=chain,
+        )
 
-    if not merged and primary_native:
-        _push(str(primary_native).strip(), score=1000, primary=True)
+    # Merge catalog liquidity into agent-provided candidates
+    # before excluding zero-OI instruments.
+
+    for raw in catalog:
+        if candidate_symbol(raw).upper() in merged:
+            push(raw, authoritative=True)
+
+    eligible_catalog = [
+        row for row in catalog
+        if _picker_eligible(row, exchange, market_type)
+    ]
+
+    liquidity_aware = any(
+        _liquidity_rank(row, market_type)[0] > 0
+        for row in eligible_catalog
+    )
+
+    for ranked in rank_catalog_candidates(
+        eligible_catalog,
+        requested,
+        liquidity_aware=liquidity_aware,
+    ):
+        push(
+            ranked,
+            score=ranked.get("score", 0),
+            authoritative=True,
+        )
+
+    rows = list(merged.values())
+
+    # Preserve exact native identity.
+
+    qualified = (
+        ":" in requested_key
+        and str(exchange).lower() == "hyperliquid"
+        and market_type != "spot"
+    )
+
+    exact_primary = (
+        primary_native
+        and str(primary_native).upper() == requested_key
+    )
+
+    if qualified or exact_primary:
+        rows = [
+            row for row in rows
+            if candidate_symbol(row).upper() == requested_key
+        ]
+
+    rows = [
+        row for row in rows
+        if _picker_eligible(row, exchange, market_type)
+    ]
+
+    if liquidity_aware:
+        strong = [
+            row for row in rows
+            if _strong_instrument_match(row, requested)
+        ]
+
+        if strong:
+            rows = strong
+
+    for row in rows:
+        row.setdefault("market_type", market_type)
+
+    rows.sort(
+        key=lambda row: _liquidity_rank(row, market_type),
+        reverse=True,
+    )
 
     return enrich_candidate_prices(
-        desk, exchange, account, merged, limit=limit, capabilities=list(caps)
+        desk, exchange, account, rows,
+        limit=limit,
+        capabilities=list(caps),
+        chain=chain,
+        fetch_missing_prices=fetch_missing_prices,
     )
 
 
@@ -556,6 +776,23 @@ def resolve_with_candidates(
             limit=limit,
             capabilities=caps,
         )
+        if (
+            len(candidates) != 1
+            or candidate_symbol(candidates[0]) != primary_native
+        ):
+            return {
+                "success": False,
+                "status": "ambiguous" if candidates else "not_found",
+                "query": requested,
+                "requested_symbol": requested,
+                "native_symbol": None,
+                "error": {
+                    "code": "INSTRUMENT_SELECTION_REQUIRED",
+                    "message": "Select an eligible instrument.",
+                },
+                "candidates": candidates,
+            }
+
         return {
             "success": True,
             "status": "resolved",

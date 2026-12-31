@@ -152,7 +152,9 @@ BUTTON_RESOLVE_AGREE = ("Agree", "resolve:agree")
 BUTTON_RESOLVE_OTHER = ("Other...", "resolve:other")
 BUTTON_RESOLVE_RETRY = ("Retry", "resolve:retry")
 # Max priced instrument buttons on the picker (plus Other...).
-_INSTRUMENT_PICK_MAX = 5
+from plugins.trade.instrument_picker import (
+    INSTRUMENT_PICK_MAX as _INSTRUMENT_PICK_MAX,
+)
 
 
 def _button_row(label: str, callback_suffix: str) -> Dict[str, str]:
@@ -1880,11 +1882,12 @@ class TradeWizard:
         state.instrument_candidates = list(candidates)
 
         if candidates:
-            if primary_native:
-                payload["symbol"] = primary_native
-            else:
-                # Catalog-only hit — stage first candidate as default Agree target.
-                payload["symbol"] = self._candidate_symbol(candidates[0])
+            selected = self._candidate_symbol(candidates[0])
+
+            if selected != primary_native:
+                payload = {"requested_symbol": requested}
+
+            payload["symbol"] = selected
             payload["candidates"] = candidates
             state.resolved_instrument = payload
             return self._render_instrument_confirm(chat_key)
@@ -1931,6 +1934,15 @@ class TradeWizard:
                     extra = f"  bid {_comma_format(bid)}  ask {_comma_format(ask)}"
                 if contract not in (None, ""):
                     extra += f"  csz {contract}"
+                from plugins.trade.instrument_picker import (
+                    candidate_liquidity_label,
+                )
+
+                liquidity = candidate_liquidity_label(entry)
+
+                if liquidity:
+                    extra += f"  ·  {liquidity}"
+
                 lines.append(f"{idx}. {sym}{extra}")
         else:
             resolved = str(info.get("symbol") or "").strip()
